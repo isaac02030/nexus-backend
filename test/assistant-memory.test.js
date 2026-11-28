@@ -28,6 +28,7 @@ let providerReply = null;
 let saved = null;
 let deletedExpired = 0;
 let foraDoPrazo = false;
+let tabelaAusente = false;
 
 const missao = {
   id: missionId,
@@ -51,7 +52,15 @@ const notas = [
 
 function handleQuery(sql, params = []) {
   const texto = String(sql);
-  if (/FROM missions/i.test(texto)) return { rows: [missao] };
+  if (tabelaAusente && /assistant_contexts/i.test(texto)) {
+    const err = new Error('relation "assistant_contexts" does not exist');
+    err.code = '42P01';
+    throw err;
+  }
+  if (/FROM missions/i.test(texto)) {
+    const soSolo = /mode = 'solo'/i.test(texto);
+    return { rows: soSolo && missao.mode !== 'solo' ? [] : [missao] };
+  }
   if (/FROM checkins/i.test(texto)) return { rows: notas };
   if (/DELETE FROM assistant_contexts/i.test(texto)) {
     deletedExpired += 1;
@@ -68,14 +77,14 @@ function handleQuery(sql, params = []) {
   return { rows: [] };
 }
 
-function token() {
-  return jwt.sign({ userId }, process.env.JWT_SECRET);
+function token(id = userId) {
+  return jwt.sign({ userId: id }, process.env.JWT_SECRET);
 }
 
-async function ask(question) {
+async function ask(question, id = userId) {
   const response = await fetch(`${baseUrl}/api/assistant/mission`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${token()}`, 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${token(id)}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ mission_id: missionId, question })
   });
   const raw = await response.text();
@@ -117,6 +126,7 @@ describe('assistente: memória da missão por até 30 dias', { concurrency: 1 },
     saved = null;
     deletedExpired = 0;
     foraDoPrazo = false;
+    tabelaAusente = false;
     providerReply = { status: 200, raw: JSON.stringify({ output_text: 'hoje fecha 5 palavras' }) };
   });
 
@@ -172,5 +182,26 @@ describe('assistente: memória da missão por até 30 dias', { concurrency: 1 },
     await ask('continuo?');
     assert.equal(deletedExpired, 1);
     assert.equal(saved.summary.includes('velho'), false);
+  });
+
+  test('negado: missão Duo não abre o assistente', async () => {
+    missao.mode = 'duo';
+    try {
+      const res = await ask('continuo?', 42);
+      assert.equal(res.status, 404);
+      assert.equal(res.body.error, 'Missao nao encontrada.');
+      assert.equal(sent.length, 0);
+    } finally {
+      missao.mode = 'solo';
+    }
+  });
+
+  test('sem a tabela 019 o assistente responde sem memória, sem 500', async () => {
+    tabelaAusente = true;
+    const res = await ask('continuo?', 43);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.source, 'openai');
+    assert.equal(saved, null);
+    assert.equal(sent.length, 1);
   });
 });

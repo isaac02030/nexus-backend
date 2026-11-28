@@ -58,6 +58,12 @@ function devolverUso(userId) {
   if (atual > 0) usoDiario.set(chave, atual - 1);
 }
 
+// A migração 019 pode ainda não estar aplicada no ambiente. Nesse caso o
+// assistente segue sem memória: nem a leitura nem a gravação viram 500.
+function tabelaContextoAusente(err) {
+  return !!err && (err.code === '42P01' || /relation .*assistant_contexts.* does not exist/i.test(String(err.message || '')));
+}
+
 function assistantCrisisLevel(mission, question, extras = []) {
   const texts = [question, ...MISSION_FREE_TEXT_FIELDS.map(field => mission[field]), ...extras];
   let level = null;
@@ -404,6 +410,7 @@ router.post('/mission', auth, async (req, res) => {
       `SELECT *
        FROM missions
        WHERE id = $1
+         AND mode = 'solo'
          AND (user_id = $2 OR partner_id = $2)
        LIMIT 1`,
       [missionId, userId]
@@ -425,19 +432,27 @@ router.post('/mission', auth, async (req, res) => {
     );
 
     // Migração 019: o contexto expirado é apagado antes de qualquer leitura.
-    await db.query(
-      `DELETE FROM assistant_contexts
-       WHERE user_id = $1 AND mission_id = $2 AND expires_at <= NOW()`,
-      [userId, missionId]
-    );
-    const contextRes = await db.query(
-      `SELECT summary
-       FROM assistant_contexts
-       WHERE user_id = $1 AND mission_id = $2
-       LIMIT 1`,
-      [userId, missionId]
-    );
-    const previousSummary = contextRes.rows[0] && contextRes.rows[0].summary ? contextRes.rows[0].summary : '';
+    // Sem a tabela, segue sem memória em vez de derrubar o assistente.
+    let previousSummary = '';
+    let contextoDisponivel = true;
+    try {
+      await db.query(
+        `DELETE FROM assistant_contexts
+         WHERE user_id = $1 AND mission_id = $2 AND expires_at <= NOW()`,
+        [userId, missionId]
+      );
+      const contextRes = await db.query(
+        `SELECT summary
+         FROM assistant_contexts
+         WHERE user_id = $1 AND mission_id = $2
+         LIMIT 1`,
+        [userId, missionId]
+      );
+      previousSummary = contextRes.rows[0] && contextRes.rows[0].summary ? contextRes.rows[0].summary : '';
+    } catch (err) {
+      if (!tabelaContextoAusente(err)) throw err;
+      contextoDisponivel = false;
+    }
     const notasAtuais = notasParaContexto(checkinsRes.rows);
 
     // Antes de tudo (com ou sem chave): com alerta, nada sai do servidor,
@@ -496,19 +511,24 @@ router.post('/mission', auth, async (req, res) => {
       }
       // Só depois do filtro na resposta: uma troca com crise nunca vira memória.
       const proximoContexto = buildContextSummary(previousSummary, checkinsRes.rows, question, result.text);
-      try {
-        await db.query(
-          `INSERT INTO assistant_contexts (user_id, mission_id, summary, expires_at, updated_at)
-           VALUES ($1, $2, $3, $4, NOW())
-           ON CONFLICT (user_id, mission_id)
-           DO UPDATE SET summary = EXCLUDED.summary,
-                         expires_at = EXCLUDED.expires_at,
-                         updated_at = NOW()`,
-          [userId, missionId, proximoContexto, contextExpiry(mission)]
-        );
-      } catch (err) {
-        // Sem texto no log: se a gravação falhar, a resposta ainda sai.
-        console.error('Assistant context save error:', (err && (err.code || err.name)) || 'unknown');
+      if (contextoDisponivel) {
+        try {
+          await db.query(
+            `INSERT INTO assistant_contexts (user_id, mission_id, summary, expires_at, updated_at)
+             VALUES ($1, $2, $3, $4, NOW())
+             ON CONFLICT (user_id, mission_id)
+             DO UPDATE SET summary = EXCLUDED.summary,
+                           expires_at = EXCLUDED.expires_at,
+                           updated_at = NOW()`,
+            [userId, missionId, proximoContexto, contextExpiry(mission)]
+          );
+        } catch (err) {
+          // Sem texto no log: se a gravação falhar, a resposta ainda sai.
+          // Tabela ausente é esperada antes da migração: nem log de erro.
+          if (!tabelaContextoAusente(err)) {
+            console.error('Assistant context save error:', (err && (err.code || err.name)) || 'unknown');
+          }
+        }
       }
 
       return res.json({

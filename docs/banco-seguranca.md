@@ -30,7 +30,7 @@ Regras:
 - Se `DATABASE_SSL` e o `sslmode` da URL pedirem modos diferentes, o servidor recusa.
 - `DATABASE_SSL_CA`: o certificado do provedor (texto PEM). Pode ir numa linha só, com `\n` no lugar das quebras.
 
-A conferir no provedor escolhido: se a rede interna dele (servidor e banco no mesmo projeto) aceita TLS. Se não aceitar, o servidor não sobe em produção, e a saída é usar o endereço público com TLS. [DESCONHECIDO para o Railway.]
+Conferido no Railway em 28/11: a rede interna (`postgres.railway.internal`) aceita TLS. O servidor conectou com `nexus_app` e `DATABASE_SSL=verify-ca`, usando a CA do provedor em `DATABASE_SSL_CA` (ela pode vir com `\n` no lugar das quebras; `lib/db-config.js` converte antes de conectar). Se outro provedor não aceitar TLS na rede interna, o servidor não sobe em produção e a saída é o endereço público com TLS.
 
 ## 3. Segredos distintos
 
@@ -60,24 +60,25 @@ O banco tem dois usuários (papéis):
 
 Assim, se alguém achar uma falha no servidor, não consegue apagar tabelas nem mudar a estrutura do banco.
 
-O usuário das migrações precisa poder criar papéis (CREATEROLE). O usuário que o provedor entrega costuma ter. [A conferir no provedor escolhido.]
+O usuário das migrações precisa poder criar papéis (CREATEROLE). No Railway isso foi conferido em 28/11: o papel `nexus_app` foi criado pelo usuário do provedor. Em outro provedor, conferir antes.
 
 ### Passo a passo (banco novo)
 
-1. Com o endereço do usuário das migrações, rode as migrações em ordem (`001` a `009`).
-2. Rode o script do papel do app:
+1. Com o endereço do usuário das migrações, rode **todas** as migrações que existem em `migrations/`, em ordem: `001` a `015`, depois `017`, `018` e `019` (não existe `016`). O `database.sql` aplica só `001` a `006`: é um começo, não um banco completo. Sem a `008`, cadastro e reaceite fecham com 503; sem a `019`, a IA fica sem a memória de 30 dias.
+2. A `019` está escrita e aprovada, mas **não foi aplicada** em produção nem no banco de teste em 28/11. Aplicar exige sim escrito citando o número do PR/deploy.
+3. Rode o script do papel do app:
 
    ```bash
    psql "<endereço do usuário das migrações>" -v ON_ERROR_STOP=1 -f scripts/sql/papel-do-app.sql
    ```
 
-3. No mesmo psql, ponha a senha (o psql pergunta, nada fica escrito):
+4. No mesmo psql, ponha a senha (o psql pergunta, nada fica escrito):
 
    ```
    \password nexus_app
    ```
 
-4. No provedor, a `DATABASE_URL` do servidor passa a usar `nexus_app` e essa senha. O endereço do usuário das migrações não fica no servidor.
+5. No provedor, a `DATABASE_URL` do servidor passa a usar `nexus_app` e essa senha. O endereço do usuário das migrações não fica no servidor.
 
 O script pode rodar de novo sem problema. Rode de novo **depois de cada migração nova** e **depois de cada restauração de backup**. Ele também confere se o `nexus_app` não ganhou poder a mais (e para se tiver).
 

@@ -132,7 +132,30 @@ router.post('/register', async (req, res) => {
 // LOGIN
 // POST /api/users/login
 // Body: { email, password }
+//
+// Depois de 5 senhas erradas no mesmo e-mail, o login fica travado por
+// 15 minutos (429 com Retry-After). A senha certa zera a contagem. A chave
+// é o e-mail exatamente como foi digitado — o mesmo valor que vai ao banco —,
+// então caixa diferente ou espaços nas pontas não travam a conta original.
+// E-mail que não existe responde o mesmo 401 e também conta como tentativa;
+// passa pelo bcrypt com um hash descartável para o tempo não entregar nada.
+// O contador vive na memória do processo e zera se o servidor reiniciar.
 // ============================================
+const LOGIN_TOO_MANY_MESSAGE = 'Muitas tentativas com a senha errada. Tente de novo em 15 minutos.';
+
+// Gerado uma vez ao carregar o módulo. Não é senha de nenhuma conta e não
+// sai em log nem em resposta: só deixa o caminho "conta inexistente" levar
+// o mesmo tempo que o caminho "senha errada".
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync('texto-descartavel-sem-conta', 10);
+
+function loginAttemptKey(email) {
+  return `login:${String(email)}`;
+}
+
+function tooManyLogin(res, seconds) {
+  res.set('Retry-After', String(seconds));
+  return res.status(429).json({ error: LOGIN_TOO_MANY_MESSAGE, code: 'too_many_attempts' });
+}
 // Campos da pessoa que voltam no login e no /me (lista fechada).
 const PUBLIC_USER_FIELDS = ['id', 'username', 'email', 'bio', 'avatar_url', 'created_at', 'updated_at', 'adult_confirmed'];
 
@@ -151,6 +174,11 @@ router.post('/login', async (req, res) => {
     return res.status(400).json({ error: 'Email e password são obrigatórios.' });
   }
 
+  // Freio antes de consultar o banco: quem já está travado não gera leitura.
+  const attemptKey = loginAttemptKey(email);
+  const lockedBefore = lockedForSeconds(attemptKey);
+  if (lockedBefore) return tooManyLogin(res, lockedBefore);
+
   try {
     // Lista fechada de campos (achado do Argos no PR 28): nada de
     // SELECT *, para coluna nova (consentimentos, aceites, lembretes) não
@@ -166,15 +194,23 @@ router.post('/login', async (req, res) => {
 
     const user = result.rows[0];
 
-    if (!user) {
+    // Mesmo erro e mesmo trabalho tanto para e-mail inexistente como para
+    // senha errada. O hash descartável não pertence a nenhuma conta.
+    const valid = await bcrypt.compare(password, user ? user.password : DUMMY_PASSWORD_HASH);
+
+    // Segunda checagem: outra tentativa pode ter travado a conta enquanto
+    // esperávamos o banco e o bcrypt (pedidos ao mesmo tempo).
+    const lockedNow = lockedForSeconds(attemptKey);
+    if (lockedNow) return tooManyLogin(res, lockedNow);
+
+    if (!user || !valid) {
+      const lockedAfter = recordWrong(attemptKey);
+      if (lockedAfter) return tooManyLogin(res, lockedAfter);
       return res.status(401).json({ error: 'Credenciais inválidas.' });
     }
 
-    // Comparar a password com o hash guardado
-    const valid = await bcrypt.compare(password, user.password);
-    if (!valid) {
-      return res.status(401).json({ error: 'Credenciais inválidas.' });
-    }
+    // Senha certa: apaga a contagem desse e-mail.
+    clearAttempts(attemptKey);
 
     // Gerar novo token
     const token = jwt.sign(

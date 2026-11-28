@@ -24,7 +24,7 @@ if (require.main === module) {
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
-// Fora de producao entra http://localhost:8080. Com NODE_ENV=production, nao.
+// Em producao, so o site publicado. Fora dela, entram as origens locais.
 const ALLOWED_ORIGINS = buildAllowedOrigins(process.env.NODE_ENV);
 
 // ============================================

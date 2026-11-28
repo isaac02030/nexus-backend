@@ -373,6 +373,14 @@ describe('aceite dos termos e da privacidade', { concurrency: 1 }, () => {
     assert.equal(login.body.user.legal.needs_acceptance, true);
   });
 
+  test('sem a migração 008, a rota de reaceite responde 503 e não é travada pelo auth', async () => {
+    seedUser(1);
+    db.migrated = false;
+    const res = await reaccept(1);
+    assert.equal(res.status, 503);
+    assert.equal(res.body.code, 'legal_unavailable');
+  });
+
   // ---------- reaceitar ----------
   test('reaceitar grava as versões atuais e a hora; o /me deixa de pedir', async () => {
     seedUser(1, { terms_version: 'beta-0', terms_accepted_at: new Date(), privacy_version: 'beta-0', privacy_accepted_at: new Date() });

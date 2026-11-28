@@ -11,7 +11,11 @@ const okProd = () => ({
   NODE_ENV: 'production',
   DATABASE_URL: 'postgresql://app:senha-falsa@db.exemplo.invalid:5432/nexus',
   JWT_SECRET: strong(),
-  VERTICE_SECRET: strong()
+  VERTICE_SECRET: strong(),
+  OPENAI_API_KEY: 'chave-falsa-so-para-teste',
+  VAPID_PUBLIC_KEY: 'publica-falsa-so-para-teste',
+  VAPID_PRIVATE_KEY: 'privada-falsa-so-para-teste',
+  VAPID_EMAIL: 'mailto:teste@exemplo.invalid'
 });
 
 describe('segredos em produção', () => {
@@ -62,6 +66,43 @@ describe('segredos em produção', () => {
     const secret = 'z'.repeat(5);
     const problems = checkSecrets({ JWT_SECRET: secret, VERTICE_SECRET: secret });
     for (const p of problems) assert.ok(!p.includes(secret));
+  });
+});
+
+describe('serviços opcionais na subida', () => {
+  test('sem chave da IA e sem VAPID: aviso, nunca erro, em produção', () => {
+    const env = okProd();
+    delete env.OPENAI_API_KEY;
+    delete env.VAPID_PUBLIC_KEY;
+    const result = checkStartupConfig(env);
+    assert.deepEqual(result.errors, []);
+    assert.match(result.warnings.join('\n'), /Faltam OPENAI_API_KEY; VAPID_PUBLIC_KEY/);
+    assert.match(result.warnings.join('\n'), /o servidor sobe/);
+  });
+
+  test('o aviso não mostra valores e não derruba fora de produção', () => {
+    const env = { NODE_ENV: 'development', DATABASE_URL: 'postgresql://app:senha-falsa@db.exemplo.invalid:5432/nexus', JWT_SECRET: strong(), VERTICE_SECRET: strong() };
+    const result = checkStartupConfig(env);
+    assert.deepEqual(result.errors, []);
+    const texto = result.warnings.join('\n');
+    assert.match(texto, /OPENAI_API_KEY/);
+    assert.ok(!texto.includes(env.JWT_SECRET));
+    assert.ok(!texto.includes('senha-falsa'));
+  });
+
+  test('sem VAPID, carregar a rota de notificações não derruba o servidor', () => {
+    const env = okProd();
+    delete env.VAPID_PUBLIC_KEY;
+    delete env.VAPID_PRIVATE_KEY;
+    delete env.VAPID_EMAIL;
+    const res = spawnSync(process.execPath, ['-e', "const n = require('./routes/notifications'); n.stopReminderScheduler(); console.log('rota carregada')"], {
+      cwd: path.join(__dirname, '..'),
+      env: { PATH: process.env.PATH || '', ...env },
+      encoding: 'utf8',
+      timeout: 10000
+    });
+    assert.equal(res.status, 0, (res.stderr || '').slice(0, 400));
+    assert.match(res.stdout, /rota carregada/);
   });
 });
 

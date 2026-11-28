@@ -32,7 +32,13 @@ const { allowedSqlFor, remindersAllowedSql } = require('../lib/notification-pref
 
 const router = express.Router();
 
-if (process.env.NODE_ENV !== 'test') {
+// Sem as três chaves, a biblioteca lançaria ao carregar a rota e o servidor
+// cairia. O aviso na subida já diz o que falta; aqui só não configuramos.
+// Os envios sem configuração são registrados e descartados sem derrubar nada.
+const vapidConfigured = Boolean(
+  process.env.VAPID_EMAIL && process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY
+);
+if (process.env.NODE_ENV !== 'test' && vapidConfigured) {
   webpush.setVapidDetails(
     process.env.VAPID_EMAIL,
     process.env.VAPID_PUBLIC_KEY,

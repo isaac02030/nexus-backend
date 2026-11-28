@@ -1,4 +1,5 @@
-// A nota do check-in é só do autor e não vai para a IA (decisão de 22/11).
+// A nota do check-in é só do autor. Desde 28/11 ela entra no contexto da IA
+// da missão Solo (decisão aprovada pelo Isaac; revoga a de 22/11).
 // Banco simulado; a chamada à OpenAI é interceptada (nada sai da máquina).
 const { describe, test, mock, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -189,7 +190,7 @@ describe('nota do check-in é só do autor', { concurrency: 1 }, () => {
   });
 });
 
-describe('a IA não recebe as notas do check-in', { concurrency: 1 }, () => {
+describe('a IA recebe as notas do check-in como contexto da missão', { concurrency: 1 }, () => {
   const sentBodies = [];
   const originalKey = process.env.OPENAI_API_KEY;
 
@@ -226,7 +227,7 @@ describe('a IA não recebe as notas do check-in', { concurrency: 1 }, () => {
     if (server) await new Promise((resolve) => server.close(resolve));
   });
 
-  test('o pedido à OpenAI leva título e porquê, mas nenhuma nota', async () => {
+  test('o pedido à OpenAI leva título, porquê e as notas da missão', async () => {
     state.missions = [mission({ partner_id: null, mode: 'solo' })];
     state.pair = null;
     state.checkins = [checkin(10, 1, 1, NOTA_DO_AUTOR), checkin(10, 1, 2, NOTA_DO_AUTOR + '-dia2')];
@@ -242,16 +243,25 @@ describe('a IA não recebe as notas do check-in', { concurrency: 1 }, () => {
     assert.equal(sentBodies.length, 1);
     assert.equal(sentBodies[0].host, 'api.openai.com');
     const sent = sentBodies[0].body;
-    assert.equal(sent.includes('nota-secreta'), false);
-    assert.equal(/Notas\/check-ins/i.test(sent), false);
+    assert.equal(sent.includes('nota-secreta'), true);
+    assert.equal(/notas do check-in/i.test(sent), true);
     assert.equal(sent.includes('caminhar'), true);
     assert.equal(sent.includes('porque-sim'), true);
   });
 
-  test('o prompt montado não depende dos check-ins', () => {
-    const prompt = assistantRouter.buildMissionContext(mission(), 'pergunta');
-    assert.equal(prompt.includes('caminhar'), true);
-    assert.equal(prompt.includes('porque-sim'), true);
-    assert.equal(/nota/i.test(prompt), false);
+  test('o prompt mostra as notas só quando elas são passadas', () => {
+    const semNotas = assistantRouter.buildMissionContext(mission(), 'pergunta');
+    assert.equal(semNotas.includes('caminhar'), true);
+    assert.equal(semNotas.includes('porque-sim'), true);
+    assert.equal(semNotas.includes('sem notas'), true);
+
+    const comNotas = assistantRouter.buildMissionContext(
+      mission(),
+      'pergunta',
+      '',
+      [checkin(10, 1, 2, NOTA_DO_AUTOR)]
+    );
+    assert.equal(comNotas.includes(NOTA_DO_AUTOR), true);
+    assert.equal(comNotas.includes('Dia 2'), true);
   });
 });

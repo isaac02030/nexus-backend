@@ -10,7 +10,7 @@ function consentRows(granted) {
       granted: granted === true,
       choice: granted == null ? null : String(granted),
       decided_at: granted == null ? null : '2026-11-22T12:00:00+00:00',
-      version: granted == null ? null : 'nota-beta-1'
+      version: granted == null ? null : 'nota-beta-2'
     }],
     rowCount: 1
   };

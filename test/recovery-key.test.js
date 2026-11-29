@@ -30,9 +30,12 @@ const SESSAO = jwt.sign({ userId: estado.id }, process.env.JWT_SECRET, { expires
 function handle(sql, params = []) {
   const texto = String(sql).replace(/\s+/g, ' ').trim();
   if (/^SELECT id, email, password FROM users WHERE id = \$1$/.test(texto)) {
+    if (Number(params[0]) !== estado.id) return { rows: [] };
     return { rows: [{ id: estado.id, email: estado.email, password: estado.hash }] };
   }
   if (/^UPDATE users SET password = \$1/.test(texto)) {
+    // Só troca se o hash ainda for o da chave, como no UPDATE de produção.
+    if (Number(params[1]) !== estado.id || params[2] !== estado.hash) return { rows: [] };
     estado.hash = params[0];
     return { rows: [{ id: params[1] }] };
   }
@@ -136,6 +139,10 @@ describe('recuperação de senha por chave', { concurrency: 1 }, () => {
     const igual = await pedir('/api/users/recover', { email: EMAIL, key: chave, password: SENHA });
     assert.equal(igual.status, 400);
     assert.equal(igual.dados.code, 'same_password');
+
+    const longa = await pedir('/api/users/recover', { email: EMAIL, key: chave, password: 'x'.repeat(201) });
+    assert.equal(longa.status, 400);
+    assert.equal(longa.dados.error, 'Password deve ter no máximo 200 caracteres.');
 
     const falsa = await pedir('/api/users/recover', { email: EMAIL, key: 'abc.def.ghi', password: NOVA });
     assert.equal(falsa.status, 400);

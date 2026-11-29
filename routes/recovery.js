@@ -72,6 +72,9 @@ router.post('/recover', async (req, res) => {
   if (senha.length < 6) {
     return res.status(400).json({ error: 'Password deve ter pelo menos 6 caracteres.' });
   }
+  if (senha.length > 200) {
+    return res.status(400).json({ error: 'Password deve ter no máximo 200 caracteres.' });
+  }
 
   const tentativa = chaveDeTentativa(email);
   const travado = lockedForSeconds(tentativa);

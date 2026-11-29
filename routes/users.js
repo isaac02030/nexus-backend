@@ -512,7 +512,7 @@ router.delete('/me/note-consent', auth, async (req, res) => {
 });
 
 router.put('/profile', auth, async (req, res) => {
-  const { username, bio, avatar_url } = req.body;
+  const { username, bio, avatar_url, birth_date } = req.body;
   const userId = req.user.userId;
 
   if (!username?.trim()) {
@@ -534,11 +534,44 @@ router.put('/profile', auth, async (req, res) => {
       return res.status(400).json({ error: 'A foto precisa ser um link http ou https.' });
     }
 
+    // Contas antigas foram criadas antes da confirmação de idade. Elas
+    // confirmam aqui, na rota que já existe: a data serve só para conferir
+    // 18+, nunca é guardada nem logada. Quem já confirmou não repete.
+    const atual = await db.query(
+      `SELECT bio, avatar_url,
+              (to_jsonb(users) ->> 'adult_confirmed_at') IS NOT NULL AS adult_confirmed
+       FROM users WHERE id = $1`,
+      [userId]
+    );
+    const linha = atual.rows[0] || {};
+    let adultConfirmed = linha.adult_confirmed === true;
+
+    if (birth_date !== undefined && !adultConfirmed) {
+      const adult = checkAdult(birth_date);
+      if (!adult.ok) {
+        return res.status(adult.status).json({
+          error: adult.error,
+          ...(adult.under_age ? { under_age: true } : {})
+        });
+      }
+      adultConfirmed = true;
+    }
+
+    /* Campo omitido mantém o valor atual: confirmar a idade não apaga
+       bio nem foto de quem já tinha perfil preenchido. */
+    const bioFinal = bio === undefined ? (linha.bio ?? null) : (bio?.trim() || null);
+    const avatarFinal = avatar_url === undefined ? (linha.avatar_url ?? null) : safeAvatarUrl;
+
     const result = await db.query(
-      `UPDATE users SET username = $1, bio = $2, avatar_url = $3, updated_at = NOW()
-       WHERE id = $4
-       RETURNING id, username, email, bio, avatar_url, created_at, updated_at`,
-      [username.trim(), bio?.trim() || null, safeAvatarUrl, userId]
+      `UPDATE users SET username = $1, bio = $2, avatar_url = $3,
+                        adult_confirmed_at = CASE WHEN $4
+                          THEN COALESCE(adult_confirmed_at, NOW())
+                          ELSE adult_confirmed_at END,
+                        updated_at = NOW()
+       WHERE id = $5
+       RETURNING id, username, email, bio, avatar_url, created_at, updated_at,
+                 adult_confirmed_at IS NOT NULL AS adult_confirmed`,
+      [username.trim(), bioFinal, avatarFinal, adultConfirmed, userId]
     );
 
     const user = result.rows[0];

@@ -60,6 +60,14 @@ app.use('/api/users', userRoutes);
 // POST /api/users/register  → criar conta
 // POST /api/users/login     → entrar
 
+// --- RECUPERAÇÃO DE SENHA (preparada, sem publicar) ---
+// A chave é baixada em Ajustes e usada na tela de entrar.
+// Sem e-mail, sem pacote novo e sem migração nova.
+const recoveryRoutes = require('./routes/recovery');
+app.use('/api/users', recoveryRoutes);
+// POST /api/users/recovery-key → baixar a chave (com sessão)
+// POST /api/users/recover      → trocar a senha com a chave
+
 // --- MISSÕES ---
 const missionRoutes = require('./routes/missions');
 app.use('/api/missions', missionRoutes);

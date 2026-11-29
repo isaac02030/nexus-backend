@@ -32,12 +32,13 @@ function handle(sql, params = []) {
 
   if (/^SELECT id FROM users WHERE username/i.test(text)) return { rows: [] };
 
-  if (/^SELECT bio, avatar_url,/i.test(text)) {
+  if (/^SELECT username, bio, avatar_url,/i.test(text)) {
     return { rows: [db.user] };
   }
 
   if (/^UPDATE users SET username/i.test(text)) {
     db.user = {
+      username: params[0],
       bio: params[1],
       avatar_url: params[2],
       adult_confirmed: params[3] === true && db.user.adult_confirmed !== true
@@ -107,7 +108,7 @@ describe('perfil: confirmação de idade de conta antiga', { concurrency: 1 }, (
 
   beforeEach(() => {
     db.queries = [];
-    db.user = { bio: 'Minha bio', avatar_url: 'https://exemplo.test/eu.png', adult_confirmed: false };
+    db.user = { username: 'antigo', bio: 'Minha bio', avatar_url: 'https://exemplo.test/eu.png', adult_confirmed: false };
   });
 
   test('conta antiga confirma 18+ sem gravar a data e sem apagar bio nem foto', async () => {
@@ -152,5 +153,12 @@ describe('perfil: confirmação de idade de conta antiga', { concurrency: 1 }, (
     assert.equal(res.status, 200);
     assert.equal(res.body.user.adult_confirmed, true);
     assert.equal(updateQuery().params[3], true);
+  });
+
+  test('sem username no pedido, o nome do banco é mantido', async () => {
+    const res = await request({ birth_date: yearsAgo(30) });
+    assert.equal(res.status, 200);
+    assert.equal(updateQuery().params[0], 'antigo');
+    assert.equal(res.body.user.username, 'antigo');
   });
 });

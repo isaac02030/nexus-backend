@@ -515,15 +515,29 @@ router.put('/profile', auth, async (req, res) => {
   const { username, bio, avatar_url, birth_date } = req.body;
   const userId = req.user.userId;
 
-  if (!username?.trim()) {
-    return res.status(400).json({ error: 'Username não pode estar vazio.' });
-  }
-
   try {
+    // Contas antigas foram criadas antes da confirmação de idade. Elas
+    // confirmam aqui, na rota que já existe: a data serve só para conferir
+    // 18+, nunca é guardada nem logada. Quem já confirmou não repete.
+    const atual = await db.query(
+      `SELECT username, bio, avatar_url,
+              (to_jsonb(users) ->> 'adult_confirmed_at') IS NOT NULL AS adult_confirmed
+       FROM users WHERE id = $1`,
+      [userId]
+    );
+    const linha = atual.rows[0] || {};
+
+    /* Quem só confirma a idade não precisa reenviar o username: usamos o
+       nome que já está no banco, sem deixar o cache do aparelho decidir. */
+    const usernameFinal = (typeof username === 'string' && username.trim()) || linha.username;
+    if (!usernameFinal) {
+      return res.status(400).json({ error: 'Username não pode estar vazio.' });
+    }
+
     // Verificar se username já está em uso por outro utilizador
     const existing = await db.query(
       'SELECT id FROM users WHERE username = $1 AND id != $2',
-      [username.trim(), userId]
+      [usernameFinal, userId]
     );
     if (existing.rows.length > 0) {
       return res.status(400).json({ error: 'Este username já está em uso.' });
@@ -534,16 +548,6 @@ router.put('/profile', auth, async (req, res) => {
       return res.status(400).json({ error: 'A foto precisa ser um link http ou https.' });
     }
 
-    // Contas antigas foram criadas antes da confirmação de idade. Elas
-    // confirmam aqui, na rota que já existe: a data serve só para conferir
-    // 18+, nunca é guardada nem logada. Quem já confirmou não repete.
-    const atual = await db.query(
-      `SELECT bio, avatar_url,
-              (to_jsonb(users) ->> 'adult_confirmed_at') IS NOT NULL AS adult_confirmed
-       FROM users WHERE id = $1`,
-      [userId]
-    );
-    const linha = atual.rows[0] || {};
     let adultConfirmed = linha.adult_confirmed === true;
 
     if (birth_date !== undefined && !adultConfirmed) {
@@ -571,7 +575,7 @@ router.put('/profile', auth, async (req, res) => {
        WHERE id = $5
        RETURNING id, username, email, bio, avatar_url, created_at, updated_at,
                  adult_confirmed_at IS NOT NULL AS adult_confirmed`,
-      [username.trim(), bioFinal, avatarFinal, adultConfirmed, userId]
+      [usernameFinal, bioFinal, avatarFinal, adultConfirmed, userId]
     );
 
     const user = result.rows[0];

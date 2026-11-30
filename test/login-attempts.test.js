@@ -1,8 +1,11 @@
 // Limite de tentativas no login (banco simulado, sem banco real nem segredos).
 const { describe, test, mock, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const http = require('node:http');
 const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
@@ -76,6 +79,13 @@ describe('limite de tentativas no login', { concurrency: 1 }, () => {
     db.queries = [];
   });
 
+  test('cadastro, login e perfil usam a mesma validade de 30 dias', () => {
+    const codigo = fs.readFileSync(path.join(__dirname, '..', 'routes', 'users.js'), 'utf8');
+    const encontrados = codigo.match(/expiresIn: '\d+d'/g) || [];
+    assert.equal(encontrados.length, 3);
+    assert.deepEqual([...new Set(encontrados)], ["expiresIn: '30d'"]);
+  });
+
   test('5 erradas travam: a 5ª já responde 429 com Retry-After', async () => {
     for (let i = 1; i < MAX_WRONG; i += 1) {
       const res = await request(EMAIL, 'errada');
@@ -108,6 +118,14 @@ describe('limite de tentativas no login', { concurrency: 1 }, () => {
       const res = await request(EMAIL, 'errada');
       assert.equal(res.status, 401, `depois do acerto, tentativa ${i + 1}`);
     }
+  });
+
+  test('o token dura os 30 dias do ciclo', async () => {
+    const res = await request(EMAIL, SENHA);
+    assert.equal(res.status, 200);
+    const dados = jwt.decode(res.body.token);
+    assert.ok(dados && typeof dados.exp === 'number' && typeof dados.iat === 'number');
+    assert.equal(Math.round((dados.exp - dados.iat) / 86400), 30);
   });
 
   test('outra conta não é travada pela primeira', async () => {

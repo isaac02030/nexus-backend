@@ -107,11 +107,13 @@ router.post('/register', async (req, res) => {
     } = row;
     user.legal = legalStatus(row);
 
-    // Criar token JWT — é como um "cartão de identificação" digital
+    // Criar token JWT — é como um "cartão de identificação" digital.
+    // Validade de 30 dias: acompanha o ciclo da missão, para o aviso e a
+    // sessão não caírem no meio do caminho. Sem rota nova nem migração.
     const token = jwt.sign(
       { userId: user.id, username: user.username },
       process.env.JWT_SECRET,
-      { expiresIn: '7d' }
+      { expiresIn: '30d' }
     );
 
     res.status(201).json({ user, token });
@@ -216,7 +218,7 @@ router.post('/login', async (req, res) => {
     const token = jwt.sign(
       { userId: user.id, username: user.username },
       process.env.JWT_SECRET,
-      { expiresIn: '7d' }
+      { expiresIn: '30d' }
     );
 
     // Os mesmos campos do /me. legal.needs_acceptance: o site mostra a
@@ -585,7 +587,7 @@ router.put('/profile', auth, async (req, res) => {
     const token = jwt.sign(
       { userId: user.id, username: user.username },
       process.env.JWT_SECRET,
-      { expiresIn: '7d' }
+      { expiresIn: '30d' }
     );
 
     res.json({ user, token, message: 'Perfil atualizado!' });

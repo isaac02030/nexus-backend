@@ -9,6 +9,7 @@ const auth = require('../middleware/auth');
 const { validateMissionWeekdays } = require('../lib/mission-days');
 const { parseArea, parseSubject } = require('../lib/community-access');
 const { classifyNote } = require('../lib/crisis-filter');
+const { publicMission } = require('../lib/mission-public');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
 // de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).
@@ -317,7 +318,7 @@ router.post('/', auth, async (req, res) => {
     if (match) mission = match.currentMission;
 
     return res.status(201).json({
-      mission,
+      mission: publicMission(mission),
       matched: !!match,
       matchedWith: match ? match.partnerMission.user_id : null,
       matchingEnabled,
@@ -364,7 +365,7 @@ router.get('/:id', auth, async (req, res) => {
       return res.status(404).json({ error: 'Missao nao encontrada.' });
     }
 
-    res.json(result.rows[0]);
+    res.json(publicMission(result.rows[0]));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao obter missao.' });
   }
@@ -427,7 +428,7 @@ router.get('/', auth, async (req, res) => {
       [req.user.userId]
     );
 
-    res.json(result.rows.map(mission => ({
+    res.json(result.rows.map(mission => publicMission({
       ...mission,
       matching_enabled: isMatchingEnabled()
     })));

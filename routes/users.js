@@ -495,6 +495,17 @@ router.delete('/me/note-consent', auth, async (req, res) => {
        WHERE user_id = $1 AND note IS NOT NULL`,
       [req.user.userId]
     );
+    // A memória do assistente (migração 019) guarda trechos das notas: sai
+    // junto (auditoria do Argos, item 6). Antes da 019 a tabela não existe:
+    // SAVEPOINT, e só esse passo é desfeito.
+    await client.query('SAVEPOINT memoria_assistente');
+    try {
+      await client.query('DELETE FROM assistant_contexts WHERE user_id = $1', [req.user.userId]);
+      await client.query('RELEASE SAVEPOINT memoria_assistente');
+    } catch (err) {
+      if (!err || err.code !== '42P01') throw err;
+      await client.query('ROLLBACK TO SAVEPOINT memoria_assistente');
+    }
     await client.query('COMMIT');
     return res.json({
       ...consentPayload(result.rows[0]),

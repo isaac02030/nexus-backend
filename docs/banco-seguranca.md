@@ -64,7 +64,8 @@ O usuário das migrações precisa poder criar papéis (CREATEROLE). No Railway 
 
 ### Passo a passo (banco novo)
 
-1. Com o endereço do usuário das migrações, rode **todas** as migrações que existem em `migrations/`, em ordem: `001` a `015`, depois `017`, `018` e `019` (não existe `016`). O `database.sql` aplica só `001` a `006`: é um começo, não um banco completo. Sem a `008`, cadastro e reaceite fecham com 503; sem a `019`, a IA fica sem a memória de 30 dias.
+1. Com o endereço do usuário das migrações, rode **todas** as migrações que existem em `migrations/`, em ordem: `001` a `015`, depois `017`, `018`, `019` e `020` (não existe `016`). O `database.sql` aplica só `001` a `006`: é um começo, não um banco completo. Sem a `008`, cadastro e reaceite fecham com 503; sem a `019`, a IA fica sem a memória de 30 dias.
+   - A `020` alinha o banco de produção ANTIGO com as migrações (30/11): só acrescenta, e num banco novo não muda nada. **Não foi aplicada**; aplicar exige backup antes e sim escrito citando o número do PR.
 2. A `019` está escrita e aprovada, mas **não foi aplicada** em produção nem no banco de teste em 28/11. Aplicar exige sim escrito citando o número do PR/deploy.
 3. Rode o script do papel do app:
 

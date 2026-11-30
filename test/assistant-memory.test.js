@@ -189,7 +189,7 @@ describe('assistente: memória da missão por até 30 dias', { concurrency: 1 },
     try {
       const res = await ask('continuo?', 42);
       assert.equal(res.status, 404);
-      assert.equal(res.body.error, 'Missao nao encontrada.');
+      assert.equal(res.body.error, 'Missão não encontrada.');
       assert.equal(sent.length, 0);
     } finally {
       missao.mode = 'solo';

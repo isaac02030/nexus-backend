@@ -71,7 +71,8 @@ async function call(method, p, { token = tokenFor(1), body } = {}) {
 }
 
 const FCM = 'https://fcm.googleapis.com/fcm/send/abc123';
-const KEYS = { p256dh: 'BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM', auth: 'tBHItJI5svbpez7KI4CCXg' };
+// Chaves de mentira, só com o formato aceito (nenhuma chave real).
+const KEYS = { p256dh: 'chave-p256dh-de-teste', auth: 'chave-auth-de-teste' };
 
 describe('auditoria 30/11, pacote 1 (servidor)', { concurrency: 1 }, () => {
   before(async () => {

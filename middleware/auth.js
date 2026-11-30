@@ -29,16 +29,19 @@ async function auth(req, res, next) {
     return res.status(401).json({ error: 'Acesso negado. Token não fornecido.' });
   }
 
+  // Token vencido, com outro segredo ou estragado: a sessão acabou. 401 com
+  // code 'session_ended', que o site trata levando ao login (auditoria do
+  // Argos, 30/11, item 1). Antes era 403 e a pessoa ficava presa no erro.
   let decoded;
   try {
     decoded = jwt.verify(token, process.env.JWT_SECRET);
   } catch (err) {
-    return res.status(403).json({ error: 'Token inválido ou expirado.' });
+    return res.status(401).json({ error: SESSION_ENDED_MESSAGE, code: 'session_ended' });
   }
 
   const userId = validUserId(decoded && decoded.userId);
   if (!userId) {
-    return res.status(401).json({ error: SESSION_ENDED_MESSAGE });
+    return res.status(401).json({ error: SESSION_ENDED_MESSAGE, code: 'session_ended' });
   }
 
   let exists;

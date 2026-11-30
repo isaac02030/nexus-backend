@@ -54,26 +54,90 @@ router.get('/vapid-key', (req, res) => {
   res.json({ publicKey: process.env.VAPID_PUBLIC_KEY });
 });
 
+// Auditoria do Argos (30/11), itens 2 e 9:
+// - o endpoint precisa ser https:// de um serviço de push conhecido (nada de
+//   o servidor mandar POST para uma URL qualquer);
+// - um endpoint é de UMA conta só: ao inscrever, sai o mesmo endpoint de
+//   outra conta (aparelho compartilhado: o aviso de A não chega para B);
+// - keys faltando: 400, não 500;
+// - DELETE /subscribe apaga só o endpoint da própria pessoa (ao sair).
+const PUSH_HOSTS = ['fcm.googleapis.com', 'updates.push.services.mozilla.com'];
+const PUSH_HOST_SUFFIXES = ['.push.apple.com', '.notify.windows.com'];
+const PUSH_ENDPOINT_MAX = 1000;
+const PUSH_KEY_MAX = 200;
+const SUBSCRIPTION_INVALID_MESSAGE = 'Não foi possível ativar os avisos neste aparelho. Tente de novo.';
+
+function pushEndpointOk(value) {
+  if (typeof value !== 'string' || !value || value.length > PUSH_ENDPOINT_MAX) return false;
+  let url;
+  try {
+    url = new URL(value);
+  } catch (err) {
+    return false;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return false;
+  const host = url.hostname.toLowerCase();
+  return PUSH_HOSTS.includes(host) || PUSH_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
+function pushKeyOk(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= PUSH_KEY_MAX && /^[A-Za-z0-9_=-]+$/.test(value);
+}
+
 router.post('/subscribe', auth, async (req, res) => {
-  const { subscription } = req.body;
+  const subscription = req.body && req.body.subscription;
   const userId = req.user.userId;
 
-  if (!subscription?.endpoint) {
-    return res.status(400).json({ error: 'Subscricao invalida.' });
+  if (!subscription || typeof subscription !== 'object' || !pushEndpointOk(subscription.endpoint)
+    || !subscription.keys || typeof subscription.keys !== 'object'
+    || !pushKeyOk(subscription.keys.p256dh) || !pushKeyOk(subscription.keys.auth)) {
+    return res.status(400).json({ error: SUBSCRIPTION_INVALID_MESSAGE, code: 'invalid_subscription' });
   }
 
+  let client;
   try {
-    await db.query(
+    client = await db.connect();
+    await client.query('BEGIN');
+    // Trava por endpoint: duas contas no mesmo aparelho ao mesmo tempo não
+    // ficam as duas com ele.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [subscription.endpoint]);
+    await client.query(
+      'DELETE FROM push_subscriptions WHERE endpoint = $1 AND user_id <> $2',
+      [subscription.endpoint, userId]
+    );
+    await client.query(
       `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (user_id, endpoint)
        DO UPDATE SET p256dh = $3, auth = $4`,
       [userId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth]
     );
-
+    await client.query('COMMIT');
     res.json({ success: true, message: 'Notificacoes ativadas.' });
   } catch (err) {
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
+    }
     res.status(500).json({ error: 'Erro ao registar subscricao.' });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// Sair da conta: apaga só a inscrição desta pessoa neste aparelho.
+router.delete('/subscribe', auth, async (req, res) => {
+  const endpoint = req.body && req.body.endpoint;
+  if (typeof endpoint !== 'string' || !endpoint || endpoint.length > PUSH_ENDPOINT_MAX) {
+    return res.status(400).json({ error: SUBSCRIPTION_INVALID_MESSAGE, code: 'invalid_subscription' });
+  }
+  try {
+    const result = await db.query(
+      'DELETE FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2',
+      [req.user.userId, endpoint]
+    );
+    res.json({ removed: result.rowCount > 0 });
+  } catch (err) {
+    res.status(500).json({ error: 'Erro ao remover subscricao.' });
   }
 });
 
@@ -114,20 +178,6 @@ async function sendNotification(userId, title, body, url = '/nexus/nexus-dashboa
     console.error('Erro ao enviar notificacao:', (err && (err.code || err.name)) || 'unknown');
   }
   return attempted;
-}
-
-function buildCheckinNotification(mission, actorName) {
-  if (mission.mode === 'duo') {
-    return {
-      title: 'O teu parceiro ja cumpriu.',
-      body: `${actorName} ja fechou o dia. Falta o teu registo para manterem o pacto.`
-    };
-  }
-
-  return {
-    title: 'O teu rival mexeu-se primeiro.',
-    body: `${actorName} ja registou o dia. Se nao responderes hoje, ele ganha terreno.`
-  };
 }
 
 function buildReminderCopy(kind, mission, dayNumber, options = {}) {
@@ -394,64 +444,17 @@ function stopReminderScheduler() {
   reminderSchedulerStarted = false;
 }
 
-router.post('/checkin', auth, async (req, res) => {
-  const { mission_id } = req.body;
-  const userId = req.user.userId;
-
-  try {
-    const missionRes = await db.query(
-      `SELECT m.*, u.username AS user_name
-       FROM missions m
-       JOIN users u ON u.id = $2
-       WHERE m.id = $1 AND (m.user_id = $2 OR m.partner_id = $2)`,
-      [mission_id, userId]
-    );
-
-    const mission = missionRes.rows[0];
-    if (!mission || !mission.partner_id) return res.json({ sent: false });
-
-    const rivalId = mission.user_id === userId ? mission.partner_id : mission.user_id;
-    const copy = buildCheckinNotification(mission, mission.user_name);
-
-    await sendNotification(
-      rivalId,
-      copy.title,
-      copy.body,
-      '/nexus/nexus-dashboard.html'
-    );
-
-    res.json({ sent: true });
-  } catch (err) {
-    res.status(500).json({ error: 'Erro ao notificar.' });
-  }
+// /checkin e /message: só o app antigo (nexus/) chamava. O nexus-v2 não usa
+// (conferido no main do site, 30/11). Mandavam push ao par com texto e nome
+// vindos do corpo, sem bloqueio, filtro de crise nem limite (auditoria do
+// Argos, item 5). Desligadas: 410, sem consultar nada nem enviar push.
+const OLD_ROUTE_GONE_MESSAGE = 'Esta rota foi desativada.';
+router.post('/checkin', auth, (req, res) => {
+  res.status(410).json({ error: OLD_ROUTE_GONE_MESSAGE, code: 'gone' });
 });
 
-router.post('/message', auth, async (req, res) => {
-  const { mission_id, sender_name } = req.body;
-  const userId = req.user.userId;
-
-  try {
-    const missionRes = await db.query(
-      'SELECT * FROM missions WHERE id = $1 AND (user_id = $2 OR partner_id = $2)',
-      [mission_id, userId]
-    );
-
-    const mission = missionRes.rows[0];
-    if (!mission || !mission.partner_id) return res.json({ sent: false });
-
-    const rivalId = mission.user_id === userId ? mission.partner_id : mission.user_id;
-
-    await sendNotification(
-      rivalId,
-      'Ha uma resposta a tua espera.',
-      `${sender_name} mexeu no chat da missao. Se deixares passar, perdes o ritmo da conversa.`,
-      '/nexus/nexus-dashboard.html'
-    );
-
-    res.json({ sent: true });
-  } catch (err) {
-    res.status(500).json({ error: 'Erro ao notificar.' });
-  }
+router.post('/message', auth, (req, res) => {
+  res.status(410).json({ error: OLD_ROUTE_GONE_MESSAGE, code: 'gone' });
 });
 
 if (process.env.NODE_ENV !== 'test') {

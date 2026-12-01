@@ -10,6 +10,7 @@ const { validateMissionWeekdays } = require('../lib/mission-days');
 const { parseArea, parseSubject } = require('../lib/community-access');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission } = require('../lib/mission-public');
+const { reserveContextSave, releaseContextSave, markContextSaved } = require('../lib/context-gate');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
 // de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).
@@ -18,8 +19,28 @@ const { publicMission } = require('../lib/mission-public');
 const MISSION_CRISIS_MESSAGE = 'A missão não foi criada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
 const MISSION_TEXT_FIELDS = Object.freeze([
   'title', 'category', 'description', 'daily_minimum', 'commitment_window', 'why_it_matters',
-  'fallback_plan', 'study_focus', 'study_current_stage', 'study_target_outcome', 'subject'
+  'fallback_plan', 'study_focus', 'study_current_stage', 'study_target_outcome', 'subject', 'context'
 ]);
+
+// Contexto da missão (migração 021, decisão de 01/12): até 280 caracteres,
+// opcional, editável. Textos para o sim do dono do projeto.
+const CONTEXT_MAX = 280;
+const CONTEXT_TOO_LONG_MESSAGE = `O contexto passou de ${CONTEXT_MAX} caracteres. Encurte um pouco e envie de novo.`;
+const CONTEXT_NOT_TEXT_MESSAGE = 'O contexto precisa ser um texto. Escreva de novo e envie.';
+const CONTEXT_UNAVAILABLE_MESSAGE = 'Ainda não dá para guardar o contexto. Tente de novo mais tarde.';
+const CONTEXT_SAVED_MESSAGE = 'Contexto guardado.';
+const CONTEXT_LIMIT_MESSAGE = 'Você já atualizou o contexto 5 vezes hoje. Amanhã dá para mudar de novo.';
+const CONTEXT_CRISIS_MESSAGE = 'O contexto não foi guardado. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
+
+// Vazio vira null (apaga o contexto). Não texto ou longo demais: erro.
+function parseContext(value) {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false, error: CONTEXT_NOT_TEXT_MESSAGE, code: 'invalid_context' };
+  const text = value.replace(/\s+/g, ' ').trim();
+  if (!text) return { ok: true, value: null };
+  if (Array.from(text).length > CONTEXT_MAX) return { ok: false, error: CONTEXT_TOO_LONG_MESSAGE, code: 'context_too_long' };
+  return { ok: true, value: text };
+}
 
 // Nível e modo de prova: listas fechadas (os valores do site novo e do app
 // antigo; o servidor já entende estes, em missionLevelRank e na prova do
@@ -190,7 +211,8 @@ router.post('/', auth, async (req, res) => {
     study_target_outcome,
     mission_weekdays,
     area,
-    subject
+    subject,
+    context
   } = req.body;
   const userId = req.user.userId;
 
@@ -232,6 +254,10 @@ router.post('/', auth, async (req, res) => {
   if (!subjectChoice.ok) {
     return res.status(400).json({ error: subjectChoice.error, code: 'invalid_subject' });
   }
+  const contextChoice = parseContext(context);
+  if (!contextChoice.ok) {
+    return res.status(400).json({ error: contextChoice.error, code: contextChoice.code });
+  }
 
   try {
     await healPairedMissionParticipants();
@@ -261,6 +287,13 @@ router.post('/', auth, async (req, res) => {
     if (subjectChoice.value !== null) {
       extraColumns.push('subject');
       extraParams.push(subjectChoice.value);
+      extraValues.push(`$${14 + extraParams.length}`);
+    }
+    // Contexto (migração 021): só entra no INSERT quando veio.
+    const withContext = contextChoice.value !== null;
+    if (withContext) {
+      extraColumns.push('context');
+      extraParams.push(contextChoice.value);
       extraValues.push(`$${14 + extraParams.length}`);
     }
     const result = await db.query(
@@ -293,7 +326,9 @@ router.post('/', auth, async (req, res) => {
       // ainda não foi aplicada. O INSERT falhou inteiro, então nada foi criado.
       // A mensagem do Postgres diz qual coluna faltou.
       if (err && err.code === '42703') {
-        const areaColumn = /"(area|subject)"/.test(String(err.message || ''));
+        const message = String(err.message || '');
+        if (withContext && /"context"/.test(message)) err.missionContextMissing = true;
+        const areaColumn = /"(area|subject)"/.test(message);
         if (withArea && (areaColumn || !withWeekdays)) err.missionAreaMissing = true;
         else if (withWeekdays) err.missionWeekdaysMissing = true;
       }
@@ -329,6 +364,9 @@ router.post('/', auth, async (req, res) => {
           : 'Missao solo criada.'
     });
   } catch (err) {
+    if (err && err.missionContextMissing === true) {
+      return res.status(503).json({ error: CONTEXT_UNAVAILABLE_MESSAGE, code: 'context_unavailable' });
+    }
     if (err && err.missionAreaMissing === true) {
       return res.status(503).json({
         error: 'A escolha da área da missão ainda não está disponível. Crie a missão sem escolher a área ou tente mais tarde.',
@@ -434,6 +472,56 @@ router.get('/', auth, async (req, res) => {
     })));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao listar missoes.' });
+  }
+});
+
+// ============================================
+// CONTEXTO DA MISSÃO (decisão de 01/12)
+// PATCH /api/missions/:id/context   Body: { context }  (vazio apaga)
+// Só quem participa (dono ou parceiro do Duo). Filtro de crise antes de tudo:
+// com alerta, nada é gravado. Gravar o contexto não gasta as 4 respostas do
+// Grande Irmão (é outra rota). Antes da 021: 503 calmo.
+// ============================================
+router.patch('/:id/context', auth, async (req, res) => {
+  const userId = req.user.userId;
+  const raw = req.body ? req.body.context : undefined;
+  const crisis = typeof raw === 'string' ? classifyNote(raw) : null;
+  if (crisis) {
+    return res.status(200).json({ saved: false, crisis: true, crisis_level: crisis, message: CONTEXT_CRISIS_MESSAGE });
+  }
+  if (raw === undefined) return res.status(400).json({ error: CONTEXT_NOT_TEXT_MESSAGE, code: 'invalid_context' });
+  const choice = parseContext(raw);
+  if (!choice.ok) return res.status(400).json({ error: choice.error, code: choice.code });
+  const missionId = Number(req.params.id);
+  if (!Number.isInteger(missionId) || missionId < 1 || missionId > 2147483647) {
+    return res.status(404).json({ error: 'Missão não encontrada.' });
+  }
+  // Teto do dia (5 gravações): gravar não gasta as respostas do assistente,
+  // mas também não pode virar chat de graça.
+  if (!reserveContextSave(userId)) {
+    return res.status(429).json({ error: CONTEXT_LIMIT_MESSAGE, code: 'context_limit' });
+  }
+  let saved = false;
+  try {
+    const result = await db.query(
+      `UPDATE missions m SET context = $3
+       WHERE m.id = $1 AND ${missionParticipantWhere('m', '$2')}
+       RETURNING m.id, m.context`,
+      [missionId, userId, choice.value]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: 'Missão não encontrada.' });
+    saved = true;
+    // A próxima pergunta não pede o contexto de novo (sem loop).
+    markContextSaved(userId, missionId);
+    res.json({ saved: true, context: result.rows[0].context, message: CONTEXT_SAVED_MESSAGE });
+  } catch (err) {
+    if (err && err.code === '42703') {
+      return res.status(503).json({ error: CONTEXT_UNAVAILABLE_MESSAGE, code: 'context_unavailable' });
+    }
+    res.status(500).json({ error: 'Não deu para guardar o contexto agora. Tente de novo daqui a pouco.' });
+  } finally {
+    // Só conta no teto o que foi gravado de verdade.
+    if (!saved) releaseContextSave(userId);
   }
 });
 

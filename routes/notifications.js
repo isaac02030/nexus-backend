@@ -29,6 +29,7 @@ const {
 } = require('../lib/reminder-schedule');
 const { missionDayChecker, startWeekdayFor } = require('../lib/mission-days');
 const { allowedSqlFor, remindersAllowedSql } = require('../lib/notification-preferences');
+const { sweepMissionContexts } = require('../lib/mission-context-cleanup');
 
 const router = express.Router();
 
@@ -435,6 +436,23 @@ function startReminderScheduler() {
 
   reminderTimers.push(setTimeout(runReminderSweep, 20000));
   reminderTimers.push(setInterval(runReminderSweep, 15 * 60 * 1000));
+  // Mesma rotina, outro trabalho: apaga o contexto de missões terminadas
+  // (decisão de 01/12; lib/mission-context-cleanup). De hora em hora.
+  reminderTimers.push(setTimeout(runMissionContextSweep, 30000));
+  reminderTimers.push(setInterval(runMissionContextSweep, 60 * 60 * 1000));
+}
+
+let contextSweepRunning = false;
+async function runMissionContextSweep() {
+  if (contextSweepRunning) return;
+  contextSweepRunning = true;
+  try {
+    await sweepMissionContexts(db);
+  } catch (err) {
+    console.error('Erro na limpeza do contexto das missões:', err && err.code ? err.code : 'erro');
+  } finally {
+    contextSweepRunning = false;
+  }
 }
 
 // Para os lembretes no desligamento (antes de fechar o Pool).
@@ -461,4 +479,4 @@ if (process.env.NODE_ENV !== 'test') {
   startReminderScheduler();
 }
 
-module.exports = { router, sendNotification, runReminderSweep, stopReminderScheduler };
+module.exports = { router, sendNotification, runReminderSweep, runMissionContextSweep, stopReminderScheduler };

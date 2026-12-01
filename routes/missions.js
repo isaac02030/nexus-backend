@@ -11,6 +11,7 @@ const { parseArea, parseSubject } = require('../lib/community-access');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission } = require('../lib/mission-public');
 const { reserveContextSave, releaseContextSave, markContextSaved } = require('../lib/context-gate');
+const { clearEndedMissionContext, clearLeftDuoMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
 // de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).
@@ -25,12 +26,17 @@ const MISSION_TEXT_FIELDS = Object.freeze([
 // Contexto da missão (migração 021, decisão de 01/12): até 280 caracteres,
 // opcional, editável. Textos para o sim do dono do projeto.
 const CONTEXT_MAX = 280;
-const CONTEXT_TOO_LONG_MESSAGE = `O contexto passou de ${CONTEXT_MAX} caracteres. Encurte um pouco e envie de novo.`;
-const CONTEXT_NOT_TEXT_MESSAGE = 'O contexto precisa ser um texto. Escreva de novo e envie.';
-const CONTEXT_UNAVAILABLE_MESSAGE = 'Ainda não dá para guardar o contexto. Tente de novo mais tarde.';
-const CONTEXT_SAVED_MESSAGE = 'Contexto guardado.';
-const CONTEXT_LIMIT_MESSAGE = 'Você já atualizou o contexto 5 vezes hoje. Amanhã dá para mudar de novo.';
-const CONTEXT_CRISIS_MESSAGE = 'O contexto não foi guardado. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
+const CONTEXT_TOO_LONG_MESSAGE = `A descrição passou do limite de ${CONTEXT_MAX} letras. Encurte um pouco e guarde de novo.`;
+const CONTEXT_NOT_TEXT_MESSAGE = 'A descrição precisa ser um texto. Escreva de novo e guarde.';
+const CONTEXT_UNAVAILABLE_MESSAGE = 'Ainda não dá para guardar a descrição. Tente de novo mais tarde.';
+// O que a pessoa lê diz «descrição» (decisão de 01/12, tabela da Clara);
+// o código, a rota e o campo continuam «context».
+const CONTEXT_SAVED_MESSAGE = 'Descrição guardada.';
+const CONTEXT_CLEARED_MESSAGE = 'Descrição apagada.';
+const CONTEXT_LIMIT_MESSAGE = 'Você já mudou a descrição 5 vezes hoje. Amanhã dá para mudar de novo.';
+const CONTEXT_ENDED_MESSAGE = 'Esta missão já terminou, então a descrição não é guardada. Para o Grande Irmão te acompanhar, comece uma missão nova.';
+const FINAL_STATUS_SQL = FINAL_MISSION_STATUSES.map((s) => `'${s}'`).join(', ');
+const CONTEXT_CRISIS_MESSAGE = 'A descrição não foi guardada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
 
 // Vazio vira null (apaga o contexto). Não texto ou longo demais: erro.
 function parseContext(value) {
@@ -503,22 +509,42 @@ router.patch('/:id/context', auth, async (req, res) => {
   }
   let saved = false;
   try {
+    // Missão terminada não guarda contexto novo (decisão de 01/12: o
+    // contexto sai no fim da missão). Esvaziar ($4) vale sempre.
+    const clearing = choice.value === null;
     const result = await db.query(
       `UPDATE missions m SET context = $3
        WHERE m.id = $1 AND ${missionParticipantWhere('m', '$2')}
+         AND ($4::boolean OR m.status NOT IN (${FINAL_STATUS_SQL}))
        RETURNING m.id, m.context`,
-      [missionId, userId, choice.value]
+      [missionId, userId, choice.value, clearing]
     );
-    if (!result.rows[0]) return res.status(404).json({ error: 'Missão não encontrada.' });
+    if (!result.rows[0]) {
+      if (!clearing) {
+        const ended = await db.query(
+          `SELECT 1 FROM missions m
+           WHERE m.id = $1 AND ${missionParticipantWhere('m', '$2')}
+             AND m.status IN (${FINAL_STATUS_SQL})
+           LIMIT 1`,
+          [missionId, userId]
+        );
+        if (ended.rows[0]) return res.status(409).json({ error: CONTEXT_ENDED_MESSAGE, code: 'mission_ended' });
+      }
+      return res.status(404).json({ error: 'Missão não encontrada.' });
+    }
     saved = true;
     // A próxima pergunta não pede o contexto de novo (sem loop).
     markContextSaved(userId, missionId);
-    res.json({ saved: true, context: result.rows[0].context, message: CONTEXT_SAVED_MESSAGE });
+    res.json({
+      saved: true,
+      context: result.rows[0].context,
+      message: result.rows[0].context === null ? CONTEXT_CLEARED_MESSAGE : CONTEXT_SAVED_MESSAGE
+    });
   } catch (err) {
     if (err && err.code === '42703') {
       return res.status(503).json({ error: CONTEXT_UNAVAILABLE_MESSAGE, code: 'context_unavailable' });
     }
-    res.status(500).json({ error: 'Não deu para guardar o contexto agora. Tente de novo daqui a pouco.' });
+    res.status(500).json({ error: 'Não deu para guardar a descrição agora. Tente de novo daqui a pouco.' });
   } finally {
     // Só conta no teto o que foi gravado de verdade.
     if (!saved) releaseContextSave(userId);
@@ -592,6 +618,8 @@ router.post('/:id/abandon', auth, async (req, res) => {
     }
 
     if (await endLinkedMissionMatch(missionId, userId, { abandon: true })) {
+      // A missão de quem saiu virou 'abandoned': o contexto sai (01/12).
+      await clearEndedMissionContext(db, { missionId, userId });
       return res.json({ success: true, message: 'Saíste da missão. A outra pessoa continua em solo.' });
     }
 
@@ -607,6 +635,8 @@ router.post('/:id/abandon', auth, async (req, res) => {
          WHERE id = $1`,
         [missionId]
       );
+      // Missão encerrada: o contexto e o resumo do assistente saem (01/12).
+      await clearEndedMissionContext(db, { missionId, userId });
 
       return res.json({
         success: true,
@@ -632,6 +662,10 @@ router.post('/:id/abandon', auth, async (req, res) => {
         [missionId]
       );
     }
+
+    // Duo antigo: quem fica continua a missão, sem a descrição (contexto)
+    // nem o resumo do assistente (decisão de 01/12, item 2).
+    await clearLeftDuoMissionContext(db, missionId);
 
     res.json({
       success: true,
@@ -692,6 +726,10 @@ router.post('/:id/continue-solo', auth, async (req, res) => {
         [missionId, userId]
       );
     }
+
+    // Duo antigo: a outra pessoa sai da missão; a descrição (contexto) e o
+    // resumo do assistente saem com ela (decisão de 01/12, item 2).
+    await clearLeftDuoMissionContext(db, missionId);
 
     res.json({
       success: true,

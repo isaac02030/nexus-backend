@@ -56,6 +56,7 @@ function getProofValidation(proofMode, note) {
 // Pontos do Rival (decisão de 26/11): 10 por dia cumprido, sem bônus.
 const { POINTS_PER_DAY, rivalPoints } = require('../lib/rival-points');
 const { missionDayContext } = require('../lib/mission-today');
+const { clearEndedMissionContext } = require('../lib/mission-context-cleanup');
 
 function isDifficultDay(row) {
   return row.is_difficult === true;
@@ -478,8 +479,14 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote 
     if (!alreadyDone) {
       await updateScore(locked, userId, client);
     }
-    await checkMissionCompletion({ ...mission, ...locked }, userId, client, isMissionDay);
+    const completedNow = await checkMissionCompletion({ ...mission, ...locked }, userId, client, isMissionDay);
     await client.query('COMMIT');
+    // Missão concluída: o contexto e o resumo do assistente saem (decisão de
+    // 01/12). Depois do COMMIT e sem derrubar o check-in; se falhar, a
+    // limpeza periódica pega (lib/mission-context-cleanup).
+    if (completedNow) {
+      await clearEndedMissionContext(db, { missionId: mission.id, userId });
+    }
 
     return {
       status: 201,
@@ -591,8 +598,9 @@ async function checkMissionCompletion(mission, userId, db, isMissionDay = () => 
     );
     if (result.rows[0]) {
       await db.query(`UPDATE missions SET status = 'completed' WHERE id = $1`, [mission.id]);
+      return true;
     }
-    return;
+    return false;
   }
 
   const otherId = sameId(mission.user_id, userId) ? mission.partner_id : mission.user_id;
@@ -607,7 +615,9 @@ async function checkMissionCompletion(mission, userId, db, isMissionDay = () => 
   );
   if (finished(userId, ownFinal) && finished(otherId, otherFinal)) {
     await db.query(`UPDATE missions SET status = 'completed' WHERE id = $1`, [mission.id]);
+    return true;
   }
+  return false;
 }
 
 function getLeader(mission, scores) {

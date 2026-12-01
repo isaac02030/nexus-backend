@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const https = require('node:https');
+const { installFakeAI, fromLegacy } = require('./helpers/fake-ai');
 const { EventEmitter } = require('node:events');
 const jwt = require('jsonwebtoken');
 const express = require('express');
@@ -67,7 +67,7 @@ const sent = [];
 let reply = null;
 let server;
 let baseUrl;
-const originalKey = process.env.OPENAI_API_KEY;
+const originalKey = process.env.ANTHROPIC_API_KEY;
 
 async function call(method, p, body, { user = 1, token } = {}) {
   const r = await fetch(`${baseUrl}${p}`, {
@@ -83,30 +83,14 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
   before(async () => {
     reset();
     mock.method(Pool.prototype, 'query', withAuthDb(async (sql, params) => handle(sql, params)));
-    mock.method(https, 'request', (options, onResponse) => {
-      const req = new EventEmitter();
-      let body = '';
-      req.setTimeout = () => req;
-      req.write = (chunk) => { body += chunk; };
-      req.destroy = (err) => { req.emit('close'); if (err) req.emit('error', err); };
-      req.end = () => {
-        sent.push(body);
-        if (reply === 'hang') return; // nunca responde
-        const res = new EventEmitter();
-        res.statusCode = reply.status;
-        onResponse(res);
-        res.emit('data', reply.raw);
-        res.emit('end');
-      };
-      return req;
-    });
+    installFakeAI(assistantRouter, { getReply: () => fromLegacy(reply), sent });
     await new Promise((resolve) => { server = http.createServer(app).listen(0, '127.0.0.1', resolve); });
     baseUrl = `http://127.0.0.1:${server.address().port}`;
   });
   after(async () => {
     mock.restoreAll();
-    if (originalKey === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = originalKey;
+    if (originalKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = originalKey;
     if (server) await new Promise((resolve) => server.close(resolve));
   });
   beforeEach(() => {
@@ -114,7 +98,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     resetContextGate();
     sent.length = 0;
     reply = { status: 200, raw: JSON.stringify({ output_text: 'Pesquise "técnica de Feynman". Hoje: 10 minutos.' }) };
-    process.env.OPENAI_API_KEY = 'chave-falsa-de-teste';
+    process.env.ANTHROPIC_API_KEY = 'chave-falsa-de-teste';
   });
 
   // ---------- Prompt ----------
@@ -134,6 +118,41 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     assert.doesNotMatch(livre, /Termine com uma linha sobre o que fazer hoje/);
   });
 
+  // ---------- Missão terminada (decisão de 01/12, item 1) ----------
+
+  test('missão terminada: 409 calmo, sem IA, sem gastar e sem gravar resumo', async () => {
+    for (const status of ['completed', 'abandoned']) {
+      reset();
+      st.mission.status = status;
+      st.mission.context = 'Faço um app de hábitos; estou aprendendo JavaScript.';
+      const res = await ask('o que pesquisar?', 1);
+      assert.equal(res.status, 409, status);
+      assert.equal(res.body.code, 'mission_ended');
+      assert.equal(res.body.error, 'Esta missão já terminou, então o Grande Irmão não responde mais sobre ela. Para ele te acompanhar, comece uma missão nova.');
+      assert.equal(res.body.uses_left, 4, 'não gasta resposta');
+      assert.equal(res.body.answer, undefined);
+      assert.equal(sent.length, 0, 'nada vai à IA');
+      assert.equal(st.queries.some((q) => /INSERT INTO assistant_contexts/.test(q.text)), false, 'nenhum resumo gravado');
+    }
+  });
+
+  test('negado: missão terminada com pergunta de crise: os contatos de ajuda vêm primeiro', async () => {
+    st.mission.status = 'completed';
+    const res = await ask('quero me matar');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.crisis, true);
+    assert.equal(sent.length, 0);
+  });
+
+  test('negado: missão ativa continua respondendo; outra pessoa numa terminada recebe 404, não 409', async () => {
+    st.mission.user_id = 41; // conta própria: não gasta as respostas da 1
+    st.mission.context = 'Faço um app de hábitos; estou aprendendo JavaScript.';
+    assert.equal((await ask('o que pesquisar?', 41)).body.source, 'ai');
+    st.mission.status = 'completed';
+    const alheia = await ask('o que pesquisar?', 2);
+    assert.equal(alheia.status, 404);
+  });
+
   // ---------- Falta contexto ----------
 
   test('sem contexto e título vago: pergunta antes, sem chamar a IA e sem gastar', async () => {
@@ -141,7 +160,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     assert.equal(res.status, 200);
     assert.equal(res.body.needs_context, true);
     assert.equal(res.body.source, 'needs_context');
-    assert.equal(res.body.answer, 'Antes, me conte em duas linhas: o que é «Projeto nexus» e onde você está?');
+    assert.equal(res.body.answer, 'Antes, me conte em duas linhas: o que é “Projeto nexus” e onde você está?');
     assert.equal(res.body.uses_left, 4);
     assert.equal(sent.length, 0);
     const again = await ask('e agora?');
@@ -150,8 +169,8 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
 
   test('com contexto, ou com título claro, ou com descrição: chama a IA', async () => {
     st.mission.context = 'Faço um app de hábitos; estou aprendendo JavaScript.';
-    assert.equal((await ask('o que pesquisar?')).body.source, 'openai');
-    assert.match(sent[0], /contexto escrito pela pessoa: Faço um app de hábitos/);
+    assert.equal((await ask('o que pesquisar?')).body.source, 'ai');
+    assert.match(sent[0].body, /contexto escrito pela pessoa: Faço um app de hábitos/);
     reset();
     st.mission.title = 'Ler uma página por dia';
     assert.equal(assistantRouter.needsContext(st.mission), false);
@@ -179,10 +198,10 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
   test('gravar o contexto: só quem participa, e não gasta resposta', async () => {
     const res = await call('PATCH', '/api/missions/7/context', { context: '  Faço um app;   estou no básico. ' });
     assert.equal(res.status, 200);
-    assert.deepEqual(res.body, { saved: true, context: 'Faço um app; estou no básico.', message: 'Contexto guardado.' });
+    assert.deepEqual(res.body, { saved: true, context: 'Faço um app; estou no básico.', message: 'Descrição guardada.' });
     const q = st.queries.find((item) => /^UPDATE missions m SET context/.test(item.text));
     assert.match(q.text, /WHERE m\.id = \$1 AND/);
-    assert.deepEqual(q.params, [7, 1, 'Faço um app; estou no básico.']);
+    assert.deepEqual(q.params, [7, 1, 'Faço um app; estou no básico.', false]);
     // Gravar não gasta: depois de gravar 2 vezes, só a resposta real da IA
     // conta (uma a menos, não três). Outra pessoa: o contador é por pessoa.
     st.mission.user_id = 32;
@@ -193,7 +212,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     await call('PATCH', '/api/missions/7/context', { context: 'Outro contexto.' }, { user: 32 });
     await call('PATCH', '/api/missions/7/context', { context: 'Mais um.' }, { user: 32 });
     const depois = (await ask('oi', 32)).body;
-    assert.equal(depois.source, 'openai');
+    assert.equal(depois.source, 'ai');
     assert.equal(depois.uses_left, pedido.uses_left - 1);
   });
 
@@ -205,7 +224,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     const sexta = await call('PATCH', '/api/missions/7/context', { context: 'mais uma' });
     assert.equal(sexta.status, 429);
     assert.equal(sexta.body.code, 'context_limit');
-    assert.equal(sexta.body.error, 'Você já atualizou o contexto 5 vezes hoje. Amanhã dá para mudar de novo.');
+    assert.equal(sexta.body.error, 'Você já mudou a descrição 5 vezes hoje. Amanhã dá para mudar de novo.');
     assert.equal(st.queries.some((q) => /^UPDATE missions m SET context/.test(q.text)), false);
   });
 
@@ -225,7 +244,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     await call('PATCH', '/api/missions/7/context', { context: '' }, { user: 31 }); // gravou vazio
     const segunda = await ask('o que pesquisar?', 31);
     assert.equal(segunda.body.needs_context, undefined);
-    assert.equal(segunda.body.source, 'openai');
+    assert.equal(segunda.body.source, 'ai');
     // Uma vez só: sem nova gravação e ainda sem contexto, volta a pedir.
     assert.equal((await ask('e agora?', 31)).body.needs_context, true);
   });
@@ -241,7 +260,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     assert.equal(res.status, 200);
     assert.equal(res.body.crisis, true);
     assert.equal(res.body.saved, false);
-    assert.equal(res.body.message, 'O contexto não foi guardado. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.');
+    assert.equal(res.body.message, 'A descrição não foi guardada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.');
     assert.equal(st.queries.some((q) => q.params.some((p) => typeof p === 'string' && p.includes('matar'))), false);
   });
 
@@ -325,7 +344,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
   });
 
   test('negado: dia livre com a IA fora: a reserva não manda fazer a tarefa', async () => {
-    delete process.env.OPENAI_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
     st.mission.context = 'Faço um app.';
     st.mission.started_at = new Date(Date.now() - 3 * 3600 * 1000);
     const today = new Date().getDay() || 7;
@@ -346,7 +365,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     const t0 = Date.now();
     const res = await ask('o que faço?');
     const ms = Date.now() - t0;
-    assert.equal(res.body.fallback_reason, 'openai_unavailable');
+    assert.equal(res.body.fallback_reason, 'ai_unavailable');
     assert.ok(ms < 3000, `demorou ${ms} ms`);
     assert.equal(sent.length, 1, 'uma tentativa só');
     assert.equal(res.body.uses_left, antes, 'a vaga volta');
@@ -360,7 +379,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     sent.length = 0;
     reply = { status: 429, raw: JSON.stringify({ error: { type: 'insufficient_quota' } }) };
     const res = await ask('o que faço?');
-    assert.equal(res.body.fallback_reason, 'openai_unavailable');
+    assert.equal(res.body.fallback_reason, 'ai_unavailable');
     assert.equal(sent.length, 1);
     assert.equal(res.body.uses_left, antes, 'a vaga volta');
   });

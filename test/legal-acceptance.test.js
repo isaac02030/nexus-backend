@@ -215,9 +215,32 @@ describe('aceite dos termos e da privacidade', { concurrency: 1 }, () => {
     assert.doesNotMatch(LEGAL_VERSION_OUTDATED_MESSAGE, /Recarregue/);
   });
 
-  test('versão atual é «beta-2» para os dois textos', () => {
-    assert.equal(CURRENT_TERMS_VERSION, 'beta-2');
-    assert.equal(CURRENT_PRIVACY_VERSION, 'beta-2');
+  test('versão atual é «beta-3» para os dois textos (igual ao site, PR 69); a nota continua nota-beta-2', () => {
+    assert.equal(CURRENT_TERMS_VERSION, 'beta-3');
+    assert.equal(CURRENT_PRIVACY_VERSION, 'beta-3');
+    assert.equal(require('../lib/note-consent').NOTE_CONSENT_VERSION, 'nota-beta-2');
+  });
+
+  test('negado: quem aceitou a beta-2 precisa aceitar de novo; mandar beta-2 não vale; beta-3 vale', async () => {
+    const at = new Date('2026-11-25T10:00:00Z');
+    seedUser(1, { terms_version: 'beta-2', terms_accepted_at: at, privacy_version: 'beta-2', privacy_accepted_at: at });
+    const me = await request('GET', '/api/users/me', { token: tokenFor(1) });
+    assert.equal(me.body.user.legal.needs_acceptance, true);
+    assert.equal(me.body.user.legal.current_terms_version, 'beta-3');
+    const old = await reaccept(1, { terms_version: 'beta-2', privacy_version: 'beta-2' });
+    assert.equal(old.status, 400);
+    assert.equal(old.body.code, 'legal_version_outdated');
+    assert.equal(db.users[0].terms_version, 'beta-2', 'nada muda');
+    const mixed = await reaccept(1, { terms_version: 'beta-3', privacy_version: 'beta-2' });
+    assert.equal(mixed.status, 400);
+    const ok = await reaccept(1, { terms_version: 'beta-3', privacy_version: 'beta-3' });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.legal.needs_acceptance, false);
+    assert.equal(db.users[0].terms_version, 'beta-3');
+    assert.equal(db.users[0].privacy_version, 'beta-3');
+    const reg = await register({ terms_version: 'beta-2', privacy_version: 'beta-2' });
+    assert.equal(reg.status, 400);
+    assert.equal(reg.body.code, 'legal_version_outdated');
   });
 
   test('negado: cadastro sem aceite → 400 e nenhum usuário criado', async () => {
@@ -237,7 +260,7 @@ describe('aceite dos termos e da privacidade', { concurrency: 1 }, () => {
       { terms_version: '', privacy_version: '' },
       { terms_version: '  ', privacy_version: CURRENT_PRIVACY_VERSION },
       { terms_version: true, privacy_version: true },
-      { terms_version: ['beta-2'], privacy_version: ['beta-2'] },
+      { terms_version: ['beta-3'], privacy_version: ['beta-3'] },
       { accepted: true }
     ];
     for (const extra of bodies) {
@@ -252,8 +275,8 @@ describe('aceite dos termos e da privacidade', { concurrency: 1 }, () => {
     for (const extra of [
       { terms_version: 'beta-0', privacy_version: CURRENT_PRIVACY_VERSION },
       { terms_version: CURRENT_TERMS_VERSION, privacy_version: 'beta-0' },
-      { terms_version: 'BETA-1', privacy_version: 'beta-2' },
-      { terms_version: 'beta-1 ', privacy_version: 'beta-2' }
+      { terms_version: 'BETA-1', privacy_version: 'beta-3' },
+      { terms_version: 'beta-1 ', privacy_version: 'beta-3' }
     ]) {
       const res = await register(extra);
       assert.equal(res.status, 400, JSON.stringify(extra));
@@ -272,11 +295,11 @@ describe('aceite dos termos e da privacidade', { concurrency: 1 }, () => {
     assert.deepEqual(insert.params.slice(3), [CURRENT_TERMS_VERSION, CURRENT_PRIVACY_VERSION]);
     // A hora vem do banco (NOW()), não do pedido.
     assert.match(insert.text, /\$4, NOW\(\), \$5, NOW\(\)/);
-    assert.equal(db.users[0].terms_version, 'beta-2');
-    assert.equal(db.users[0].privacy_version, 'beta-2');
+    assert.equal(db.users[0].terms_version, 'beta-3');
+    assert.equal(db.users[0].privacy_version, 'beta-3');
     const legal = res.body.user.legal;
     assert.equal(legal.needs_acceptance, false);
-    assert.equal(legal.terms_version, 'beta-2');
+    assert.equal(legal.terms_version, 'beta-3');
     assert.ok(Date.parse(legal.terms_accepted_at));
     assert.ok(Date.parse(legal.privacy_accepted_at));
     assert.equal(res.body.user.password, undefined);
@@ -306,14 +329,14 @@ describe('aceite dos termos e da privacidade', { concurrency: 1 }, () => {
     assert.deepEqual(res.body.user.legal, {
       terms_version: null, terms_accepted_at: null,
       privacy_version: null, privacy_accepted_at: null,
-      current_terms_version: 'beta-2', current_privacy_version: 'beta-2',
+      current_terms_version: 'beta-3', current_privacy_version: 'beta-3',
       needs_acceptance: true
     });
   });
 
   test('/me: aceitou uma versão anterior → needs_acceptance true', async () => {
     const at = new Date('2026-11-01T10:00:00Z');
-    seedUser(1, { terms_version: 'beta-0', terms_accepted_at: at, privacy_version: 'beta-2', privacy_accepted_at: at });
+    seedUser(1, { terms_version: 'beta-0', terms_accepted_at: at, privacy_version: 'beta-3', privacy_accepted_at: at });
     const res = await request('GET', '/api/users/me', { token: tokenFor(1) });
     assert.equal(res.body.user.legal.needs_acceptance, true);
     assert.equal(res.body.user.legal.terms_version, 'beta-0');
@@ -332,7 +355,7 @@ describe('aceite dos termos e da privacidade', { concurrency: 1 }, () => {
   test('negado: o login não devolve colunas cruas (só a lista fechada + legal)', async () => {
     // Colunas que existem no banco e NÃO podem sair no login.
     seedUser(1, {
-      terms_version: 'beta-2', terms_accepted_at: new Date(), privacy_version: 'beta-2', privacy_accepted_at: new Date(),
+      terms_version: 'beta-3', terms_accepted_at: new Date(), privacy_version: 'beta-3', privacy_accepted_at: new Date(),
       note_consent: true, reminders_opt_in: true, news_opt_in: false, reminder_time: '08:00', timezone: 'Europe/Lisbon'
     });
     const res = await request('POST', '/api/users/login', {
@@ -387,7 +410,7 @@ describe('aceite dos termos e da privacidade', { concurrency: 1 }, () => {
     const res = await reaccept(1);
     assert.equal(res.status, 200);
     assert.equal(res.body.legal.needs_acceptance, false);
-    assert.equal(res.body.legal.terms_version, 'beta-2');
+    assert.equal(res.body.legal.terms_version, 'beta-3');
     assert.ok(Date.parse(res.body.legal.privacy_accepted_at));
     const me = await request('GET', '/api/users/me', { token: tokenFor(1) });
     assert.equal(me.body.user.legal.needs_acceptance, false);
@@ -428,7 +451,7 @@ describe('aceite dos termos e da privacidade', { concurrency: 1 }, () => {
     const res = await reaccept(2, { ...CURRENT, user_id: 1, id: 1 });
     assert.equal(res.status, 200);
     assert.equal(db.users[0].terms_version, null, 'a conta 1 continua sem aceite');
-    assert.equal(db.users[1].terms_version, 'beta-2');
+    assert.equal(db.users[1].terms_version, 'beta-3');
     const updates = db.queries.filter((q) => /^UPDATE users/.test(q.text));
     assert.ok(updates.length === 1 && Number(updates[0].params[0]) === 2);
     const me = await request('GET', '/api/users/me', { token: tokenFor(1) });

@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const https = require('node:https');
+const { installFakeAI, fromLegacy } = require('./helpers/fake-ai');
 const { EventEmitter } = require('node:events');
 const jwt = require('jsonwebtoken');
 const express = require('express');
@@ -66,7 +66,7 @@ const sent = [];
 let reply = null;
 let server;
 let baseUrl;
-const originalKey = process.env.OPENAI_API_KEY;
+const originalKey = process.env.ANTHROPIC_API_KEY;
 
 async function call(method, p, body, { user = 1, token } = {}) {
   const r = await fetch(`${baseUrl}${p}`, {
@@ -82,37 +82,21 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
   before(async () => {
     reset();
     mock.method(Pool.prototype, 'query', withAuthDb(async (sql, params) => handle(sql, params)));
-    mock.method(https, 'request', (options, onResponse) => {
-      const req = new EventEmitter();
-      let body = '';
-      req.setTimeout = () => req;
-      req.write = (chunk) => { body += chunk; };
-      req.destroy = (err) => { req.emit('close'); if (err) req.emit('error', err); };
-      req.end = () => {
-        sent.push(body);
-        if (reply === 'hang') return; // nunca responde
-        const res = new EventEmitter();
-        res.statusCode = reply.status;
-        onResponse(res);
-        res.emit('data', reply.raw);
-        res.emit('end');
-      };
-      return req;
-    });
+    installFakeAI(assistantRouter, { getReply: () => fromLegacy(reply), sent });
     await new Promise((resolve) => { server = http.createServer(app).listen(0, '127.0.0.1', resolve); });
     baseUrl = `http://127.0.0.1:${server.address().port}`;
   });
   after(async () => {
     mock.restoreAll();
-    if (originalKey === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = originalKey;
+    if (originalKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = originalKey;
     if (server) await new Promise((resolve) => server.close(resolve));
   });
   beforeEach(() => {
     reset();
     sent.length = 0;
     reply = { status: 200, raw: JSON.stringify({ output_text: 'Pesquise "técnica de Feynman". Hoje: 10 minutos.' }) };
-    process.env.OPENAI_API_KEY = 'chave-falsa-de-teste';
+    process.env.ANTHROPIC_API_KEY = 'chave-falsa-de-teste';
   });
 
   // ---------- Prompt ----------
@@ -148,8 +132,8 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
 
   test('com contexto, ou com título claro, ou com descrição: chama a IA', async () => {
     st.mission.context = 'Faço um app de hábitos; estou aprendendo JavaScript.';
-    assert.equal((await ask('o que pesquisar?')).body.source, 'openai');
-    assert.match(sent[0], /contexto escrito pela pessoa: Faço um app de hábitos/);
+    assert.equal((await ask('o que pesquisar?')).body.source, 'ai');
+    assert.match(sent[0].body, /contexto escrito pela pessoa: Faço um app de hábitos/);
     reset();
     st.mission.title = 'Ler uma página por dia';
     assert.equal(assistantRouter.needsContext(st.mission), false);
@@ -277,7 +261,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
   });
 
   test('negado: dia livre com a IA fora: a reserva não manda fazer a tarefa', async () => {
-    delete process.env.OPENAI_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
     st.mission.context = 'Faço um app.';
     st.mission.started_at = new Date(Date.now() - 3 * 3600 * 1000);
     const today = new Date().getDay() || 7;
@@ -298,7 +282,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     const t0 = Date.now();
     const res = await ask('o que faço?');
     const ms = Date.now() - t0;
-    assert.equal(res.body.fallback_reason, 'openai_unavailable');
+    assert.equal(res.body.fallback_reason, 'ai_unavailable');
     assert.ok(ms < 3000, `demorou ${ms} ms`);
     assert.equal(sent.length, 1, 'uma tentativa só');
     assert.equal(res.body.uses_left, antes, 'a vaga volta');
@@ -312,7 +296,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     sent.length = 0;
     reply = { status: 429, raw: JSON.stringify({ error: { type: 'insufficient_quota' } }) };
     const res = await ask('o que faço?');
-    assert.equal(res.body.fallback_reason, 'openai_unavailable');
+    assert.equal(res.body.fallback_reason, 'ai_unavailable');
     assert.equal(sent.length, 1);
     assert.equal(res.body.uses_left, antes, 'a vaga volta');
   });

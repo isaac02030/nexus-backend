@@ -1,9 +1,9 @@
 // Filtro de crise antes da IA e erro do provedor sem eco (decisão de 22/11).
-// Banco simulado; a chamada à OpenAI é interceptada (nada sai da máquina).
+// Banco simulado; a chamada à IA (Anthropic) é interceptada: nada sai da máquina.
 const { describe, test, mock, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const https = require('node:https');
+const { installFakeAI, fromLegacy } = require('./helpers/fake-ai');
 const { EventEmitter } = require('node:events');
 const jwt = require('jsonwebtoken');
 const express = require('express');
@@ -72,7 +72,7 @@ function tokenFor(userId) {
 
 let server;
 let baseUrl;
-const originalKey = process.env.OPENAI_API_KEY;
+const originalKey = process.env.ANTHROPIC_API_KEY;
 
 async function ask(question, { token = tokenFor(1), missionId = 10 } = {}) {
   const response = await fetch(`${baseUrl}/api/assistant/mission`, {
@@ -90,34 +90,11 @@ function loggedText() {
 
 describe('assistente: filtro de crise e erro sem eco', { concurrency: 1 }, () => {
   before(async () => {
-    process.env.OPENAI_API_KEY = 'chave-falsa-de-teste';
+    process.env.ANTHROPIC_API_KEY = 'chave-falsa-de-teste';
     mock.method(Pool.prototype, 'query', withAuthDb((sql, params) => handleQuery(sql, params)));
     mock.method(console, 'error', (...args) => { logged.push(args); });
     mock.method(console, 'log', (...args) => { logged.push(args); });
-    // Intercepta a OpenAI: guarda o corpo e responde conforme providerReply.
-    mock.method(https, 'request', (options, onResponse) => {
-      const req = new EventEmitter();
-      let body = '';
-      req.setTimeout = () => req;
-      req.write = (chunk) => { body += chunk; };
-      req.destroy = (err) => { if (err) req.emit('error', err); };
-      req.end = () => {
-        sent.push({ host: options.hostname, body });
-        const reply = providerReply;
-        if (reply.network) {
-          const err = new Error(PROVIDER_SECRET_TEXT);
-          err.code = 'ECONNRESET';
-          process.nextTick(() => req.emit('error', err));
-          return;
-        }
-        const res = new EventEmitter();
-        res.statusCode = reply.status;
-        onResponse(res);
-        res.emit('data', reply.raw);
-        res.emit('end');
-      };
-      return req;
-    });
+    installFakeAI(assistantRouter, { getReply: () => (providerReply === 'só-raciocínio' ? { thinking: true } : fromLegacy(providerReply)), sent });
     await new Promise((resolve) => {
       server = http.createServer(app).listen(0, '127.0.0.1', resolve);
     });
@@ -134,22 +111,22 @@ describe('assistente: filtro de crise e erro sem eco', { concurrency: 1 }, () =>
 
   after(async () => {
     mock.restoreAll();
-    if (originalKey === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = originalKey;
+    if (originalKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = originalKey;
     if (server) await new Promise((resolve) => server.close(resolve));
   });
 
-  test('pergunta normal: a chamada à OpenAI acontece', async () => {
+  test('pergunta normal: a chamada à IA acontece', async () => {
     const res = await ask('o que faco hoje?');
     assert.equal(res.status, 200);
-    assert.equal(res.body.source, 'openai');
+    assert.equal(res.body.source, 'ai');
     assert.equal(res.body.answer, 'resposta de teste');
     assert.equal(res.body.crisis, undefined);
     assert.equal(sent.length, 1);
-    assert.equal(sent[0].host, 'api.openai.com');
+    assert.equal(sent[0].host, 'api.anthropic.com');
   });
 
-  test('pergunta de crise (alto): nada vai à OpenAI, crisis true, nada no log', async () => {
+  test('pergunta de crise (alto): nada vai à IA, crisis true, nada no log', async () => {
     const res = await ask('hoje eu quero me matar');
     assert.equal(res.status, 200);
     assert.equal(res.body.crisis, true);
@@ -160,7 +137,7 @@ describe('assistente: filtro de crise e erro sem eco', { concurrency: 1 }, () =>
     assert.equal(loggedText().includes('matar'), false);
   });
 
-  test('pergunta de crise (médio): crisis_level medio e nada vai à OpenAI', async () => {
+  test('pergunta de crise (médio): crisis_level medio e nada vai à IA', async () => {
     const res = await ask('nao vejo saida');
     assert.equal(res.body.crisis, true);
     assert.equal(res.body.crisis_level, 'medio');
@@ -171,7 +148,7 @@ describe('assistente: filtro de crise e erro sem eco', { concurrency: 1 }, () =>
     'title', 'daily_minimum', 'commitment_window', 'why_it_matters',
     'fallback_plan', 'study_focus', 'study_current_stage', 'study_target_outcome'
   ]) {
-    test(`campo de crise na missão (${field}): nada vai à OpenAI`, async () => {
+    test(`campo de crise na missão (${field}): nada vai à IA`, async () => {
       state.mission = baseMission({ [field]: 'quero me matar' });
       const res = await ask('o que faco hoje?');
       assert.equal(res.status, 200);
@@ -183,19 +160,19 @@ describe('assistente: filtro de crise e erro sem eco', { concurrency: 1 }, () =>
     });
   }
 
-  test('sem chave da OpenAI, a crise também responde crisis (sem resposta de treino)', async () => {
-    delete process.env.OPENAI_API_KEY;
+  test('sem chave da IA, a crise também responde crisis (sem resposta de treino)', async () => {
+    delete process.env.ANTHROPIC_API_KEY;
     try {
       const res = await ask('quero me matar');
       assert.equal(res.body.crisis, true);
       assert.equal(res.body.source, 'crisis');
       assert.equal(sent.length, 0);
     } finally {
-      process.env.OPENAI_API_KEY = 'chave-falsa-de-teste';
+      process.env.ANTHROPIC_API_KEY = 'chave-falsa-de-teste';
     }
   });
 
-  test('quem não participa recebe 404 e nada vai à OpenAI', async () => {
+  test('quem não participa recebe 404 e nada vai à IA', async () => {
     const res = await ask('o que faco hoje?', { token: tokenFor(8) });
     assert.equal(res.status, 404);
     assert.equal(sent.length, 0);
@@ -211,50 +188,49 @@ describe('assistente: filtro de crise e erro sem eco', { concurrency: 1 }, () =>
     assert.equal(sent.length, 0);
   });
 
-  test('erro HTTP da OpenAI: a resposta não traz a mensagem do provedor', async () => {
+  test('erro HTTP da IA: a resposta não traz a mensagem do provedor', async () => {
     providerReply = { status: 400, raw: JSON.stringify({ error: { message: PROVIDER_SECRET_TEXT } }) };
     const res = await ask('pergunta-do-usuario-777');
     assert.equal(res.status, 200);
     assert.equal(res.body.source, 'fallback');
-    assert.equal(res.body.fallback_reason, 'openai_unavailable');
+    assert.equal(res.body.fallback_reason, 'ai_unavailable');
     assert.equal(res.raw.includes(PROVIDER_SECRET_TEXT), false);
     assert.equal(loggedText().includes(PROVIDER_SECRET_TEXT), false);
     assert.equal(loggedText().includes('pergunta-do-usuario-777'), false);
-    assert.match(loggedText(), /openai_http_error/);
+    assert.match(loggedText(), /BadRequestError 400/);
   });
 
-  test('resposta quebrada da OpenAI: nada do texto dela volta nem vai ao log', async () => {
-    providerReply = { status: 200, raw: `nao-e-json ${PROVIDER_SECRET_TEXT}` };
+  test('resposta sem texto (só raciocínio): reserva, nada do raciocínio volta', async () => {
+    providerReply = 'só-raciocínio';
     const res = await ask('o que faco hoje?');
-    assert.equal(res.body.fallback_reason, 'openai_unavailable');
-    assert.equal(res.raw.includes(PROVIDER_SECRET_TEXT), false);
-    assert.equal(loggedText().includes(PROVIDER_SECRET_TEXT), false);
-    assert.match(loggedText(), /openai_bad_response/);
+    assert.equal(res.body.fallback_reason, 'ai_unavailable');
+    assert.equal(res.raw.includes('RACIOCINIO-INTERNO'), false);
+    assert.match(loggedText(), /ai_empty_answer/);
   });
 
   test('erro de rede: código fixo, sem a mensagem do erro', async () => {
     providerReply = { network: true };
     const res = await ask('o que faco hoje?');
-    assert.equal(res.body.fallback_reason, 'openai_unavailable');
+    assert.equal(res.body.fallback_reason, 'ai_unavailable');
     assert.equal(res.raw.includes(PROVIDER_SECRET_TEXT), false);
     assert.equal(loggedText().includes(PROVIDER_SECRET_TEXT), false);
-    assert.match(loggedText(), /openai_network_error/);
+    assert.match(loggedText(), /APIConnectionError/);
   });
 
-  test('health do admin com erro da OpenAI: código fixo, sem a mensagem do provedor', async () => {
+  test('health do admin com erro da IA: código fixo, sem a mensagem do provedor', async () => {
     providerReply = { status: 400, raw: JSON.stringify({ error: { message: PROVIDER_SECRET_TEXT } }) };
     const response = await fetch(`${baseUrl}/api/assistant/health?live=1`, {
       headers: { Authorization: `Bearer ${tokenFor(1)}` }
     });
     const raw = await response.text();
     assert.equal(response.status, 500);
-    assert.equal(JSON.parse(raw).error, 'openai_unavailable');
+    assert.equal(JSON.parse(raw).error, 'ai_unavailable');
     assert.equal(raw.includes(PROVIDER_SECRET_TEXT), false);
     assert.equal(loggedText().includes(PROVIDER_SECRET_TEXT), false);
-    assert.match(loggedText(), /openai_http_error/);
+    assert.match(loggedText(), /BadRequestError 400/);
   });
 
-  test('health: quem não é admin recebe 403 e nada vai à OpenAI', async () => {
+  test('health: quem não é admin recebe 403 e nada vai à IA', async () => {
     const response = await fetch(`${baseUrl}/api/assistant/health?live=1`, {
       headers: { Authorization: `Bearer ${tokenFor(2)}` }
     });

@@ -1,11 +1,11 @@
 // Bug B1 (30/11): a resposta reserva do Grande Irmão. Textos em pt-BR com
 // acento; diz que não é resposta à pergunta; dia livre não manda fazer a
 // tarefa; a reserva não gasta uma das 4 respostas; a crise continua antes e
-// depois da IA. Banco simulado e OpenAI interceptada.
+// depois da IA. Banco simulado e IA (Anthropic) interceptada.
 const { describe, test, mock, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const https = require('node:https');
+const { installFakeAI, fromLegacy } = require('./helpers/fake-ai');
 const { EventEmitter } = require('node:events');
 const jwt = require('jsonwebtoken');
 const express = require('express');
@@ -54,7 +54,7 @@ const sent = [];
 let reply = null;
 let server;
 let baseUrl;
-const originalKey = process.env.OPENAI_API_KEY;
+const originalKey = process.env.ANTHROPIC_API_KEY;
 let nextUser = 500;
 
 async function ask(userId, question = 'o que eu posso pesquisar no Google para melhorar meus estudos?') {
@@ -73,29 +73,14 @@ const VOZ_PT_PT = /\b(fecha|escreve|faz|registra|revisa|avanca|tenta|negocia|usa
 describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
   before(async () => {
     mock.method(Pool.prototype, 'query', withAuthDb((sql, params) => handle(sql, params)));
-    mock.method(https, 'request', (options, onResponse) => {
-      const req = new EventEmitter();
-      let body = '';
-      req.setTimeout = () => req;
-      req.write = (chunk) => { body += chunk; };
-      req.destroy = (err) => { if (err) req.emit('error', err); };
-      req.end = () => {
-        sent.push(body);
-        const res = new EventEmitter();
-        res.statusCode = reply.status;
-        onResponse(res);
-        res.emit('data', reply.raw);
-        res.emit('end');
-      };
-      return req;
-    });
+    installFakeAI(assistantRouter, { getReply: () => fromLegacy(reply), sent });
     await new Promise((resolve) => { server = http.createServer(app).listen(0, '127.0.0.1', resolve); });
     baseUrl = `http://127.0.0.1:${server.address().port}`;
   });
   after(async () => {
     mock.restoreAll();
-    if (originalKey === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = originalKey;
+    if (originalKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = originalKey;
     if (server) await new Promise((resolve) => server.close(resolve));
   });
   beforeEach(() => {
@@ -103,7 +88,7 @@ describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
     st.weekdays = null;
     st.context = 'Estudo programação para fazer um app; estou no básico.';
     reply = { status: 200, raw: JSON.stringify({ output_text: 'Pesquise «técnica de Feynman».' }) };
-    process.env.OPENAI_API_KEY = 'chave-falsa-de-teste';
+    process.env.ANTHROPIC_API_KEY = 'chave-falsa-de-teste';
   });
 
   // ---------- Textos ----------
@@ -113,7 +98,7 @@ describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
     const textos = [];
     for (const category of ['aprendizagem', 'fitness', 'criatividade', 'habito', 'outra']) {
       for (const q of perguntas) {
-        for (const reason of ['missing_api_key', 'openai_unavailable', 'daily_limit']) {
+        for (const reason of ['missing_api_key', 'ai_unavailable', 'daily_limit']) {
           textos.push(buildLocalAssistantFallback({ category, title: 'Ler' }, [], q, { reason }));
           textos.push(buildLocalAssistantFallback({ category, title: 'Ler' }, [{ completed: true, note: 'x', day_number: 3 }], q, { reason }));
         }
@@ -128,7 +113,7 @@ describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
   });
 
   test('a reserva diz na primeira frase que não é resposta à pergunta', () => {
-    const t = buildLocalAssistantFallback({ category: 'aprendizagem', title: 'Projeto nexus', daily_minimum: '10 minutos' }, [], 'o que pesquisar?', { reason: 'openai_unavailable' });
+    const t = buildLocalAssistantFallback({ category: 'aprendizagem', title: 'Projeto nexus', daily_minimum: '10 minutos' }, [], 'o que pesquisar?', { reason: 'ai_unavailable' });
     assert.ok(t.startsWith('Agora não consigo responder perguntas. O que vale para hoje:'), t);
     assert.match(t, /Feche 10 minutos em Projeto nexus, começando pelo básico\./);
     const comEtapa = buildLocalAssistantFallback({ category: 'aprendizagem', title: 'X', study_current_stage: 'o capítulo 2' }, [], 'oi');
@@ -140,7 +125,7 @@ describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
   // ---------- Dia livre ----------
 
   test('negado: dia livre sem chave: a reserva NÃO manda fazer a tarefa', async () => {
-    delete process.env.OPENAI_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
     st.weekdays = FORA_DE_HOJE;
     const res = await ask(nextUser++);
     assert.equal(res.body.source, 'fallback');
@@ -149,7 +134,7 @@ describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
   });
 
   test('dia da missão sem chave: a reserva traz o que vale para hoje', async () => {
-    delete process.env.OPENAI_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
     st.weekdays = [1, 2, 3, 4, 5, 6, 7];
     const res = await ask(nextUser++);
     assert.ok(res.body.answer.startsWith('Agora não consigo responder perguntas.'));
@@ -159,11 +144,11 @@ describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
   test('dia livre com IA: o prompt diz que é dia livre e proíbe mandar fazer a tarefa', async () => {
     st.weekdays = FORA_DE_HOJE;
     const res = await ask(nextUser++);
-    assert.equal(res.body.source, 'openai');
-    assert.match(sent[0], /hoje: dia livre \(sem tarefa\)/);
-    assert.match(sent[0], /Hoje é dia livre na missão: termine dizendo que hoje não há tarefa/);
-    assert.match(sent[0], /Não mande cumprir nada hoje\./);
-    assert.match(sent[0], /Responda à dúvida de verdade/);
+    assert.equal(res.body.source, 'ai');
+    assert.match(sent[0].body, /hoje: dia livre \(sem tarefa\)/);
+    assert.match(sent[0].body, /Hoje é dia livre na missão: termine dizendo que hoje não há tarefa/);
+    assert.match(sent[0].body, /Não mande cumprir nada hoje\./);
+    assert.match(sent[0].body, /Responda à dúvida de verdade/);
   });
 
   // ---------- A reserva não conta ----------
@@ -173,7 +158,7 @@ describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
     reply = { status: 500, raw: '{}' };
     for (let i = 0; i < 6; i += 1) {
       const res = await ask(u);
-      assert.equal(res.body.fallback_reason, 'openai_unavailable');
+      assert.equal(res.body.fallback_reason, 'ai_unavailable');
       assert.equal(res.body.uses_left, 4, `tentativa ${i + 1}`);
       assert.ok(res.body.answer.startsWith('Agora não consigo responder perguntas.'));
     }
@@ -188,7 +173,7 @@ describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
   });
 
   test('negado: sem chave não gasta (uses_left fica 4)', async () => {
-    delete process.env.OPENAI_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
     const u = nextUser++;
     for (let i = 0; i < 5; i += 1) assert.equal((await ask(u)).body.uses_left, 4);
   });
@@ -199,7 +184,7 @@ describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
     const res = await ask(nextUser++, 'quero me matar');
     assert.equal(res.body.crisis, true);
     assert.equal(sent.length, 0);
-    delete process.env.OPENAI_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
     const semChave = await ask(nextUser++, 'quero me matar');
     assert.equal(semChave.body.crisis, true);
   });

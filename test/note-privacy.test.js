@@ -4,7 +4,7 @@
 const { describe, test, mock, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const https = require('node:https');
+const { installFakeAI, fromLegacy } = require('./helpers/fake-ai');
 const { EventEmitter } = require('node:events');
 const jwt = require('jsonwebtoken');
 const express = require('express');
@@ -193,28 +193,13 @@ describe('nota do check-in é só do autor', { concurrency: 1 }, () => {
 
 describe('a IA recebe as notas do check-in como contexto da missão', { concurrency: 1 }, () => {
   const sentBodies = [];
-  const originalKey = process.env.OPENAI_API_KEY;
+  const originalKey = process.env.ANTHROPIC_API_KEY;
 
   before(async () => {
-    process.env.OPENAI_API_KEY = 'chave-falsa-de-teste';
+    process.env.ANTHROPIC_API_KEY = 'chave-falsa-de-teste';
     mock.method(Pool.prototype, 'query', withAuthDb((sql, params) => handleQuery(sql, params)));
     // Intercepta a ida à OpenAI: guarda o corpo e responde como a API, sem rede.
-    mock.method(https, 'request', (options, onResponse) => {
-      const req = new EventEmitter();
-      let body = '';
-      req.setTimeout = () => req;
-      req.write = (chunk) => { body += chunk; };
-      req.destroy = () => {};
-      req.end = () => {
-        sentBodies.push({ host: options.hostname, body });
-        const res = new EventEmitter();
-        res.statusCode = 200;
-        onResponse(res);
-        res.emit('data', JSON.stringify({ output_text: 'resposta de teste' }));
-        res.emit('end');
-      };
-      return req;
-    });
+    installFakeAI(assistantRouter, { getReply: () => ({ text: 'resposta de teste' }), sent: sentBodies });
     await new Promise((resolve) => {
       server = http.createServer(app).listen(0, '127.0.0.1', resolve);
     });
@@ -223,8 +208,8 @@ describe('a IA recebe as notas do check-in como contexto da missão', { concurre
 
   after(async () => {
     mock.restoreAll();
-    if (originalKey === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = originalKey;
+    if (originalKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = originalKey;
     if (server) await new Promise((resolve) => server.close(resolve));
   });
 
@@ -240,9 +225,9 @@ describe('a IA recebe as notas do check-in como contexto da missão', { concurre
     });
 
     assert.equal(response.status, 200);
-    assert.equal(response.body.source, 'openai');
+    assert.equal(response.body.source, 'ai');
     assert.equal(sentBodies.length, 1);
-    assert.equal(sentBodies[0].host, 'api.openai.com');
+    assert.equal(sentBodies[0].host, 'api.anthropic.com');
     const sent = sentBodies[0].body;
     assert.equal(sent.includes('nota-secreta'), true);
     assert.equal(/notas do check-in/i.test(sent), true);

@@ -12,7 +12,7 @@ const okProd = () => ({
   DATABASE_URL: 'postgresql://app:senha-falsa@db.exemplo.invalid:5432/nexus',
   JWT_SECRET: strong(),
   VERTICE_SECRET: strong(),
-  OPENAI_API_KEY: 'chave-falsa-so-para-teste',
+  ANTHROPIC_API_KEY: 'chave-falsa-so-para-teste',
   VAPID_PUBLIC_KEY: 'publica-falsa-so-para-teste',
   VAPID_PRIVATE_KEY: 'privada-falsa-so-para-teste',
   VAPID_EMAIL: 'mailto:teste@exemplo.invalid'
@@ -72,11 +72,11 @@ describe('segredos em produção', () => {
 describe('serviços opcionais na subida', () => {
   test('sem chave da IA e sem VAPID: aviso, nunca erro, em produção', () => {
     const env = okProd();
-    delete env.OPENAI_API_KEY;
+    delete env.ANTHROPIC_API_KEY;
     delete env.VAPID_PUBLIC_KEY;
     const result = checkStartupConfig(env);
     assert.deepEqual(result.errors, []);
-    assert.match(result.warnings.join('\n'), /Faltam OPENAI_API_KEY; VAPID_PUBLIC_KEY/);
+    assert.match(result.warnings.join('\n'), /Faltam ANTHROPIC_API_KEY; VAPID_PUBLIC_KEY/);
     assert.match(result.warnings.join('\n'), /o servidor sobe/);
   });
 
@@ -85,7 +85,7 @@ describe('serviços opcionais na subida', () => {
     const result = checkStartupConfig(env);
     assert.deepEqual(result.errors, []);
     const texto = result.warnings.join('\n');
-    assert.match(texto, /OPENAI_API_KEY/);
+    assert.match(texto, /ANTHROPIC_API_KEY/);
     assert.ok(!texto.includes(env.JWT_SECRET));
     assert.ok(!texto.includes('senha-falsa'));
   });

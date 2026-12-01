@@ -1,10 +1,10 @@
 // Memória temporária do assistente (decisão de 28/11): notas e conversas
 // entram no contexto da missão, com crise antes de tudo e fim em 30 dias.
-// Banco simulado e OpenAI interceptada: nada sai desta máquina.
+// Banco simulado e IA (Anthropic) interceptada: nada sai desta máquina.
 const { describe, test, mock, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const https = require('node:https');
+const { installFakeAI, fromLegacy } = require('./helpers/fake-ai');
 const { EventEmitter } = require('node:events');
 const jwt = require('jsonwebtoken');
 const express = require('express');
@@ -93,28 +93,13 @@ async function ask(question, id = userId) {
 
 let server;
 let baseUrl;
-const originalKey = process.env.OPENAI_API_KEY;
+const originalKey = process.env.ANTHROPIC_API_KEY;
 
 describe('assistente: memória da missão por até 30 dias', { concurrency: 1 }, () => {
   before(async () => {
-    process.env.OPENAI_API_KEY = 'chave-falsa-de-teste';
+    process.env.ANTHROPIC_API_KEY = 'chave-falsa-de-teste';
     mock.method(Pool.prototype, 'query', withAuthDb((sql, params) => handleQuery(sql, params)));
-    mock.method(https, 'request', (options, onResponse) => {
-      const req = new EventEmitter();
-      let body = '';
-      req.setTimeout = () => req;
-      req.write = (chunk) => { body += chunk; };
-      req.destroy = (err) => { if (err) req.emit('error', err); };
-      req.end = () => {
-        sent.push({ host: options.hostname, body });
-        const res = new EventEmitter();
-        res.statusCode = providerReply.status;
-        onResponse(res);
-        res.emit('data', providerReply.raw);
-        res.emit('end');
-      };
-      return req;
-    });
+    installFakeAI(assistantRouter, { getReply: () => fromLegacy(providerReply), sent });
     await new Promise((resolve) => {
       server = http.createServer(app).listen(0, '127.0.0.1', resolve);
     });
@@ -132,21 +117,21 @@ describe('assistente: memória da missão por até 30 dias', { concurrency: 1 },
 
   after(async () => {
     mock.restoreAll();
-    if (originalKey === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = originalKey;
+    if (originalKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = originalKey;
     if (server) await new Promise((resolve) => server.close(resolve));
   });
 
   test('as notas entram no prompt e a conversa fica guardada para a próxima', async () => {
     const primeira = await ask('o que estudo hoje?');
-    assert.equal(primeira.body.source, 'openai');
+    assert.equal(primeira.body.source, 'ai');
     assert.equal(sent.length, 1);
     assert.equal(sent[0].body.includes('aprendi cinco palavras'), true);
     assert.equal(saved && saved.summary.length > 0, true);
 
     providerReply = { status: 200, raw: JSON.stringify({ output_text: 'reve as palavras do dia 2' }) };
     const segunda = await ask('esqueci as palavras do dia 2');
-    assert.equal(segunda.body.source, 'openai');
+    assert.equal(segunda.body.source, 'ai');
     assert.equal(deletedExpired, 2);
     assert.equal(sent[1].body.includes('aprendi cinco palavras'), true);
     assert.equal(sent[1].body.includes('o que estudo hoje'), true);
@@ -200,7 +185,7 @@ describe('assistente: memória da missão por até 30 dias', { concurrency: 1 },
     tabelaAusente = true;
     const res = await ask('continuo?', 43);
     assert.equal(res.status, 200);
-    assert.equal(res.body.source, 'openai');
+    assert.equal(res.body.source, 'ai');
     assert.equal(saved, null);
     assert.equal(sent.length, 1);
   });

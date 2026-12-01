@@ -10,6 +10,7 @@ const { validateMissionWeekdays } = require('../lib/mission-days');
 const { parseArea, parseSubject } = require('../lib/community-access');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission } = require('../lib/mission-public');
+const { reserveContextSave, releaseContextSave, markContextSaved } = require('../lib/context-gate');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
 // de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).
@@ -28,6 +29,7 @@ const CONTEXT_TOO_LONG_MESSAGE = `O contexto passou de ${CONTEXT_MAX} caracteres
 const CONTEXT_NOT_TEXT_MESSAGE = 'O contexto precisa ser um texto. Escreva de novo e envie.';
 const CONTEXT_UNAVAILABLE_MESSAGE = 'Ainda não dá para guardar o contexto. Tente de novo mais tarde.';
 const CONTEXT_SAVED_MESSAGE = 'Contexto guardado.';
+const CONTEXT_LIMIT_MESSAGE = 'Você já atualizou o contexto 5 vezes hoje. Amanhã dá para mudar de novo.';
 const CONTEXT_CRISIS_MESSAGE = 'O contexto não foi guardado. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
 
 // Vazio vira null (apaga o contexto). Não texto ou longo demais: erro.
@@ -494,6 +496,12 @@ router.patch('/:id/context', auth, async (req, res) => {
   if (!Number.isInteger(missionId) || missionId < 1 || missionId > 2147483647) {
     return res.status(404).json({ error: 'Missão não encontrada.' });
   }
+  // Teto do dia (5 gravações): gravar não gasta as respostas do assistente,
+  // mas também não pode virar chat de graça.
+  if (!reserveContextSave(userId)) {
+    return res.status(429).json({ error: CONTEXT_LIMIT_MESSAGE, code: 'context_limit' });
+  }
+  let saved = false;
   try {
     const result = await db.query(
       `UPDATE missions m SET context = $3
@@ -502,12 +510,18 @@ router.patch('/:id/context', auth, async (req, res) => {
       [missionId, userId, choice.value]
     );
     if (!result.rows[0]) return res.status(404).json({ error: 'Missão não encontrada.' });
+    saved = true;
+    // A próxima pergunta não pede o contexto de novo (sem loop).
+    markContextSaved(userId, missionId);
     res.json({ saved: true, context: result.rows[0].context, message: CONTEXT_SAVED_MESSAGE });
   } catch (err) {
     if (err && err.code === '42703') {
       return res.status(503).json({ error: CONTEXT_UNAVAILABLE_MESSAGE, code: 'context_unavailable' });
     }
     res.status(500).json({ error: 'Não deu para guardar o contexto agora. Tente de novo daqui a pouco.' });
+  } finally {
+    // Só conta no teto o que foi gravado de verdade.
+    if (!saved) releaseContextSave(userId);
   }
 });
 

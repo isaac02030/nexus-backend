@@ -3,7 +3,8 @@
 //
 // Decisão de 26/11 (mérito e Maratona) e plano do Vitrúvio (PR E):
 // - Um membro cria a Maratona na comunidade (mesma regra de "voz" do post:
-//   membro + missão ATIVA da mesma área + comunidade que não é só leitura).
+//   membro + 7 dias cumpridos numa missão da área, decisão de 30/11, +
+//   comunidade que não é só leitura). Entrar pede o mesmo.
 // - O grupo entra e registra o dia. O progresso é do GRUPO: sem ranking
 //   individual no beta.
 // - O dia é o de Lisboa (relógio do banco, Europe/Lisbon), não UTC.
@@ -23,8 +24,8 @@ const { db } = require('../lib/db');
 const auth     = require('../middleware/auth');
 const { makeAdultGate } = require('../lib/adult-gate');
 const { classifyNote } = require('../lib/crisis-filter');
-const { postAccess, isReadOnlyCommunity, READ_ONLY_MESSAGE } = require('../lib/community-access');
-const { ownOrDuoMissionSql } = require('../lib/mission-participation');
+const { isReadOnlyCommunity, READ_ONLY_MESSAGE } = require('../lib/community-access');
+const { participationOf, participationLockedBody } = require('../lib/community-participation');
 const router   = express.Router();
 
 // Portão 18+ (lib/adult-gate.js): todas as rotas deste arquivo exigem login
@@ -120,22 +121,19 @@ async function findCommunity(slug, userId) {
   return result.rows[0] || null;
 }
 
-// Quem pode criar: a mesma regra do post (lib/community-access): missão
-// ATIVA da área da comunidade (dono ou parceiro do Duo de verdade).
-async function createAccess(userId, community) {
+// Quem pode criar ou entrar numa Maratona: a mesma regra do post (decisão
+// de 30/11): 7 dias cumpridos numa missão pessoal da área da comunidade
+// (lib/community-participation). Registrar o dia numa Maratona em que a
+// pessoa já está não passa por aqui: ela já tinha os 7 dias ao entrar.
+async function participationAccess(userId, community) {
+  const participation = await participationOf(userId, community.area);
   if (isReadOnlyCommunity(community.slug)) {
-    return { ok: false, code: 'read_only', message: READ_ONLY_MESSAGE };
+    return { ok: false, participation, body: { error: READ_ONLY_MESSAGE, code: 'read_only', locked: true } };
   }
-  const areas = await db.query(
-    `SELECT m.area FROM missions m
-     WHERE ${ownOrDuoMissionSql('$1', 'm')}
-       AND m.status = 'active'`,
-    [userId]
-  );
-  return postAccess(areas.rows.map((r) => (r.area == null ? null : r.area)), community.area);
+  if (participation.allowed) return { ok: true, participation };
+  return { ok: false, participation, body: participationLockedBody(participation) };
 }
 
-// Uma maratona desta comunidade, com as datas em Lisboa já calculadas.
 async function findMarathon(missionId, communityId, userId, executor = db, lock = false) {
   const result = await executor.query(
     `SELECT cm.id, cm.title, cm.description, cm.duration_days, cm.max_participants,
@@ -188,9 +186,14 @@ router.get('/:slug', auth, async (req, res) => {
        ORDER BY cm.start_day ASC, cm.id ASC`,
       [community.id, userId]
     );
+    // Olhar é livre; criar e entrar pedem ser membro + 7 dias na área.
+    const access = await participationAccess(userId, community);
+    const canParticipate = community.is_member && access.ok;
     res.json({
       marathons: result.rows.map((m) => ({ ...m, phase: phase(m) })),
-      can_create: community.is_member ? (await createAccess(userId, community)).ok : false
+      can_create: canParticipate,
+      can_join: canParticipate,
+      participation: access.participation || null
     });
   } catch (err) {
     fail(res, err);
@@ -236,8 +239,8 @@ router.post('/:slug', auth, async (req, res) => {
     const community = await findCommunity(req.params.slug, userId);
     if (!community) return res.status(404).json({ error: T.communityNotFound });
     if (!community.is_member) return res.status(403).json({ error: T.notMemberCreate, code: 'not_member' });
-    const access = await createAccess(userId, community);
-    if (!access.ok) return res.status(403).json({ error: access.message, code: access.code, locked: true });
+    const access = await participationAccess(userId, community);
+    if (!access.ok) return res.status(403).json(access.body);
 
     // Decisão do dono do projeto (27/11): no máximo 1 maratona criada pela
     // pessoa e ainda não terminada (futura ou em andamento) em cada
@@ -383,9 +386,10 @@ router.post('/:slug/:missionId/join', auth, async (req, res) => {
     const community = await findCommunity(req.params.slug, userId);
     if (!community) return res.status(404).json({ error: T.notFound });
     if (!community.is_member) return res.status(403).json({ error: T.notMemberJoin, code: 'not_member' });
-    if (isReadOnlyCommunity(community.slug)) {
-      return res.status(403).json({ error: READ_ONLY_MESSAGE, code: 'read_only' });
-    }
+    // Só leitura e 7 dias na área (decisão de 30/11): quem já era membro
+    // sem os 7 dias lê a Maratona, mas não entra.
+    const access = await participationAccess(userId, community);
+    if (!access.ok) return res.status(403).json(access.body);
 
     // A maratona travada: dois pedidos ao mesmo tempo não passam do limite.
     client = await db.connect();

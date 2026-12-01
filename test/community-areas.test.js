@@ -27,24 +27,6 @@ describe('áreas: regra de postar e busca por palavra', () => {
     }
   });
 
-  test('postar: mesma área passa; sem missão, outra área, sem área e comunidade sem área não', () => {
-    assert.equal(access.postAccess(['mente'], 'mente').ok, true);
-    assert.equal(access.postAccess(['corpo', 'mente'], 'mente').ok, true);
-    assert.equal(access.postAccess([], 'mente').code, 'no_active_mission');
-    assert.equal(access.postAccess(undefined, 'mente').code, 'no_active_mission');
-    assert.equal(access.postAccess(['corpo'], 'mente').code, 'other_area');
-    assert.equal(access.postAccess([null], 'rotina').code, 'mission_without_area');
-    assert.equal(access.postAccess(['mente'], null).code, 'community_without_area');
-    assert.equal(access.postAccess(['mente'], 'qualquer').code, 'community_without_area');
-  });
-
-  test('textos do motivo (para o sim do dono do projeto)', () => {
-    assert.equal(access.postAccess([], 'corpo').message, 'Para postar aqui você precisa de uma missão ativa em Corpo.');
-    assert.equal(access.postAccess(['rotina'], 'mente').message, 'Sua missão ativa é de Rotina. Esta comunidade é de Mente.');
-    assert.equal(access.postAccess([null], 'mente').message, 'Sua missão ativa ainda não tem área. Para postar aqui, ela precisa ser de Mente.');
-    assert.equal(access.postAccess([], null).message, 'Esta comunidade ainda não está aberta para posts.');
-  });
-
   test('palavras: sem acento, minúsculas, 3+ letras, sem repetir nem palavras vazias', () => {
     assert.deepEqual(access.words('Psicológia, É para a VIDA e para mim!'), ['psicologia', 'vida', 'mim']);
     assert.deepEqual(access.words(null), []);

@@ -7,6 +7,8 @@ const jwt = require('jsonwebtoken');
 const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { answerParticipation, missionsFromAreas } = require('./helpers/participation-db');
+const participationRules = require('../lib/community-participation');
 
 process.env.JWT_SECRET = 'teste-apenas-local';
 process.env.DATABASE_URL = 'postgres://127.0.0.1:5432/nexus_teste';
@@ -25,7 +27,7 @@ const db = {};
 
 function resetDb() {
   db.communities = [
-    { id: 3, slug: 'foco', name: 'Foco', category: 'estudo', member_count: 5 },
+    { id: 3, slug: 'foco', name: 'Foco', category: 'estudo', member_count: 5, area: 'mente' },
     { id: 4, slug: 'treino', name: 'Treino', category: 'academia', member_count: 1 }
   ];
   db.members = [];
@@ -34,6 +36,7 @@ function resetDb() {
     { id: 11, community_id: 4, user_id: AUTHOR, content: 'Post de outra comunidade', created_at: '2026-11-21T10:00:00Z', hidden_at: null, hidden_reason: null, restored_at: null }
   ];
   db.reports = [];
+  db.areas = new Map(); // áreas com uma missão de 7 dias cumpridos
   db.clock = 1000;
   db.queries = [];
   db.missingSchema = false;
@@ -55,6 +58,9 @@ function handle(sql, params = []) {
   db.queries.push({ text, params });
 
   if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text)) return { rows: [] };
+
+  const participation = answerParticipation(text, params, missionsFromAreas(db.areas));
+  if (participation) return participation;
 
   // 18+ confirmado no cadastro (todo mundo, menos quem está em notAdult).
   if (/adult_confirmed_at'\) IS NOT NULL AS adult_confirmed FROM users WHERE id = \$1$/i.test(text)) {
@@ -327,18 +333,36 @@ describe('comunidade: denúncia, post escondido e moderação', { concurrency: 1
     assert.equal(db.reports.length, 0);
   });
 
-  test('negado: não membro (403) e nada gravado', async () => {
+  // Decisão de 30/11, item 2, ainda esperando o dono do projeto: denunciar
+  // fica ABERTO a quem lê (18+), sem ser membro e sem os 7 dias.
+  test('denúncia aberta: quem lê (não membro, sem os 7 dias) denuncia', async () => {
+    assert.equal(participationRules.REPORT_NEEDS_PARTICIPATION, false);
+    addMember(6, 4); // membro de outra comunidade
     const res = await report(6);
-    assert.equal(res.status, 403);
-    assert.match(res.body.error, /Só membros/);
-    assert.equal(db.reports.length, 0);
+    assert.equal(res.status, 201);
+    assert.equal(db.reports.length, 1);
+    assert.equal(db.queries.some((q) => /FROM missions m/.test(q.text)), false);
   });
 
-  test('negado: membro de outra comunidade não denuncia aqui', async () => {
-    addMember(6, 4);
-    const res = await report(6);
-    assert.equal(res.status, 403);
-    assert.equal(db.reports.length, 0);
+  test('com a trava ligada (constante true): sem os 7 dias, 403 participation_locked, nada gravado', async () => {
+    participationRules.REPORT_NEEDS_PARTICIPATION = true;
+    try {
+      const res = await report(6);
+      assert.equal(res.status, 403);
+      assert.equal(res.body.code, 'participation_locked');
+      assert.equal(res.body.days_left, 7);
+      assert.equal(db.reports.length, 0);
+      // Crise com a trava: a ajuda vem antes, nada gravado.
+      const crisis = await report(6, { details: 'sinto que sou um peso' });
+      assert.equal(crisis.status, 200);
+      assert.equal(crisis.body.crisis, true);
+      assert.equal(db.reports.length, 0);
+      db.areas.set(6, ['mente']);
+      const ok = await report(6);
+      assert.equal(ok.status, 201);
+    } finally {
+      participationRules.REPORT_NEEDS_PARTICIPATION = false;
+    }
   });
 
   test('negado: denunciar duas vezes o mesmo post (409)', async () => {
@@ -419,8 +443,8 @@ describe('comunidade: denúncia, post escondido e moderação', { concurrency: 1
     assert.equal(db.reports[0].details, null);
   });
 
-  test('crise com denúncia recusada (não membro): 200 com a ajuda e nada gravado', async () => {
-    const res = await report(6, { details: 'sinto que sou um peso' });
+  test('crise com denúncia recusada (post que não existe): 200 com a ajuda e nada gravado', async () => {
+    const res = await report(6, { postId: 999, details: 'sinto que sou um peso' });
     assert.equal(res.status, 200);
     assert.equal(res.body.reported, false);
     assert.equal(res.body.crisis, true);

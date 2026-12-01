@@ -6,6 +6,7 @@ const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
 const { ownOrDuoMissionSql } = require('../lib/mission-participation');
+const { isParticipationMissionsQuery, answerParticipation, fakeMission } = require('./helpers/participation-db');
 const RULE_TEXT = (who, alias) => String(ownOrDuoMissionSql(who, alias)).replace(/\s+/g, ' ').trim();
 
 process.env.JWT_SECRET = 'teste-apenas-local';
@@ -23,7 +24,9 @@ const db = {
   communities: [],
   members: [],
   completedMissions: new Map(), // userId -> missões concluídas na categoria
-  activeAreas: new Map(),       // userId -> áreas das missões ATIVAS (dono ou parceiro)
+  activeAreas: new Map(),       // userId -> áreas com uma missão de 7 dias cumpridos
+  areaMissions: [],             // missões pessoais com área: { id, user_id, area, ... }
+  checkins: [],                 // { mission_id, user_id, day_number, completed, is_difficult }
   missions: [],                 // para a recomendação: { id, user_id, partner_id, area, subject }
   recentPosts: new Map(),       // userId -> posts nas últimas 24 horas
   posts: [],
@@ -45,6 +48,8 @@ function resetDb() {
   db.members = [];
   db.completedMissions = new Map();
   db.activeAreas = new Map();
+  db.areaMissions = [];
+  db.checkins = [];
   db.missions = [];
   db.before013 = false;
   db.missionAreaMissing = false;
@@ -122,11 +127,21 @@ function handle(sql, params = []) {
 
   const missingColumn = () => Object.assign(new Error('column "area" does not exist'), { code: '42703' });
 
-  // Missões ativas da pessoa (dono ou parceiro): só a área.
-  if (text === `SELECT m.area FROM missions m WHERE ${RULE_TEXT('$1', 'm')} AND m.status = 'active'`) {
+  // 7 dias cumpridos numa missão da área (lib/community-participation):
+  // dias com check-in completed = true da própria pessoa, como o SQL.
+  if (isParticipationMissionsQuery(text)) {
     if (db.before013 || db.missionAreaMissing) throw missingColumn();
-    return { rows: (db.activeAreas.get(Number(params[0])) || []).map((area) => ({ area })) };
   }
+  const participation = answerParticipation(text, params, (userId, area) => {
+    const fromAreas = (db.activeAreas.get(userId) || [])
+      .filter((a) => a === area).map((_, i) => fakeMission(900 + i, 7));
+    const own = db.areaMissions.filter((m) => m.user_id === userId && m.area === area).map((m) => fakeMission(m.id, [
+      ...new Set(db.checkins.filter((c) => c.mission_id === m.id && c.user_id === userId && c.completed === true)
+        .map((c) => c.day_number))
+    ], { started_at: m.started_at ?? null, mission_weekdays: m.mission_weekdays ?? null, duration_days: m.duration_days ?? 30 }));
+    return [...fromAreas, ...own];
+  }, db.clock || {});
+  if (participation) return participation;
 
   // Recomendação: a missão da pessoa (dono ou parceiro).
   if (/^SELECT id, area, subject FROM missions WHERE id = \$1 AND \(user_id = \$2 OR partner_id = \$2\)$/i.test(text)) {
@@ -277,6 +292,7 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
   });
 
   test('entrar pela primeira vez soma 1 membro', async () => {
+    db.activeAreas.set(1, ['mente']);
     const res = await request('POST', '/api/communities/foco/join', { token: tokenFor(1) });
     assert.equal(res.status, 200);
     assert.equal(res.body.already_member, false);
@@ -285,6 +301,7 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
 
   test('entrar: resposta com o título novo (não a patente antiga); rank fica só por compatibilidade', async () => {
     db.completedMissions.set(1, 6);
+    db.activeAreas.set(1, ['mente']);
     const res = await request('POST', '/api/communities/foco/join', { token: tokenFor(1) });
     assert.equal(res.status, 200);
     assert.deepEqual(res.body.title, { name: 'Constante', level: 3, marks: 5 });
@@ -298,7 +315,8 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     assert.equal(db.queries.some((q) => /AND category = \$2/.test(q.text)), false);
   });
 
-  test('entrar sem missão que conta: sem título', async () => {
+  test('entrar sem missão de 30 dias que conta: sem título', async () => {
+    db.activeAreas.set(2, ['mente']);
     const res = await request('POST', '/api/communities/foco/join', { token: tokenFor(2) });
     assert.equal(res.body.title, null);
     assert.equal(res.body.rank, null);
@@ -321,6 +339,7 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
   });
 
   test('entrar de novo não soma membro', async () => {
+    db.activeAreas.set(1, ['mente']);
     await request('POST', '/api/communities/foco/join', { token: tokenFor(1) });
     const again = await request('POST', '/api/communities/foco/join', { token: tokenFor(1) });
     assert.equal(again.status, 200);
@@ -358,6 +377,7 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
 
   test('não membro: 403 e nada gravado', async () => {
     db.completedMissions.set(8, 2);
+    db.activeAreas.set(8, ['mente']);
     const res = await request('POST', '/api/communities/foco/posts', {
       token: tokenFor(8), body: { content: 'uma dica' }
     });
@@ -366,63 +386,162 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     assert.equal(insertedPost(), false);
   });
 
-  // ---------- Áreas (migração 013): postar pede missão ATIVA da mesma área ----------
+  // ---------- Participar pede 7 dias cumpridos numa missão da área (30/11) ----------
 
-  test('negado: membro sem missão ativa: 403 com o motivo, nada gravado', async () => {
+  // Uma missão pessoal (Mente por padrão) com check-ins nos dias dados.
+  function missionWithDays(userId, days, { id = 50, area = 'mente', difficult = [], notDone = [], ...extra } = {}) {
+    db.areaMissions.push({ id, user_id: userId, area, ...extra });
+    for (const day of days) {
+      db.checkins.push({ mission_id: id, user_id: userId, day_number: day, completed: true, is_difficult: difficult.includes(day) });
+    }
+    for (const day of notDone) {
+      db.checkins.push({ mission_id: id, user_id: userId, day_number: day, completed: false, is_difficult: false });
+    }
+  }
+
+  test('negado: membro antigo com 6 dias: 403 participation_locked, faltam 1, nada gravado', async () => {
     makeMember(2, { areas: [] });
-    db.completedMissions.set(2, 5); // missões concluídas não contam mais
+    db.completedMissions.set(2, 5); // missões de 30 dias concluídas não bastam
+    missionWithDays(2, [1, 2, 3, 4, 5, 6], { notDone: [7] });
     const res = await request('POST', '/api/communities/foco/posts', {
       token: tokenFor(2), body: { content: 'uma dica' }
     });
     assert.equal(res.status, 403);
     assert.equal(res.body.locked, true);
-    assert.equal(res.body.code, 'no_active_mission');
-    assert.equal(res.body.error, 'Para postar aqui você precisa de uma missão ativa em Mente.');
+    assert.equal(res.body.code, 'participation_locked');
+    assert.equal(res.body.area, 'mente');
+    assert.equal(res.body.days_done, 6);
+    assert.equal(res.body.days_needed, 7);
+    assert.equal(res.body.days_left, 1);
+    assert.equal(res.body.message, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 1.');
+    assert.equal(res.body.error, res.body.message);
     assert.equal(res.body.community_area, 'mente');
     assert.equal(insertedPost(), false);
+    // A filiação antiga não é apagada.
+    assert.equal(db.queries.some((q) => /^DELETE FROM community_members/i.test(q.text)), false);
+    assert.ok(db.members.some((m) => m.user_id === 2 && m.community_id === 3));
   });
 
-  test('negado: missão ativa de outra área: 403 dizendo as duas áreas', async () => {
-    makeMember(2, { areas: ['corpo'] });
-    const res = await request('POST', '/api/communities/foco/posts', {
-      token: tokenFor(2), body: { content: 'uma dica' }
-    });
-    assert.equal(res.status, 403);
-    assert.equal(res.body.code, 'other_area');
-    assert.equal(res.body.error, 'Sua missão ativa é de Corpo. Esta comunidade é de Mente.');
-    assert.equal(insertedPost(), false);
-  });
-
-  test('negado: missão ativa antiga, sem área: 403 com o motivo', async () => {
-    makeMember(2, { areas: [null] });
-    const res = await request('POST', '/api/communities/foco/posts', {
-      token: tokenFor(2), body: { content: 'uma dica' }
-    });
-    assert.equal(res.status, 403);
-    assert.equal(res.body.code, 'mission_without_area');
-    assert.match(res.body.error, /ainda não tem área/);
-    assert.equal(insertedPost(), false);
-  });
-
-  test('uma missão de outra área não atrapalha: basta uma ativa da mesma área', async () => {
-    makeMember(2, { areas: ['corpo', null, 'mente'] });
+  test('7 dias cumpridos (de qualquer status) liberam o post', async () => {
+    makeMember(2, { areas: [] });
+    missionWithDays(2, [1, 2, 3, 4, 5, 6, 7]);
     const res = await request('POST', '/api/communities/foco/posts', {
       token: tokenFor(2), body: { content: 'uma dica' }
     });
     assert.equal(res.status, 201);
   });
 
-  test('só missão ATIVA entra na conta (o SQL pede status active, dono ou parceiro)', async () => {
+  test('dia difícil conta como cumprido', async () => {
+    makeMember(2, { areas: [] });
+    missionWithDays(2, [1, 2, 3, 4, 5, 6, 7], { difficult: [3, 5] });
+    const res = await request('POST', '/api/communities/foco/posts', {
+      token: tokenFor(2), body: { content: 'uma dica' }
+    });
+    assert.equal(res.status, 201);
+  });
+
+  test('negado: dia livre não conta (check-in antigo num dia fora dos escolhidos)', async () => {
+    makeMember(2, { areas: [] });
+    // Dia 1 numa segunda (relógio do servidor; meio-dia, sem risco de fuso),
+    // missão só de segunda a sexta. Os dias 6 e 7 caem no sábado e no domingo.
+    const monday = new Date(2026, 10, 2, 12, 0, 0).toISOString();
+    missionWithDays(2, [1, 2, 3, 4, 5, 6, 7], { started_at: monday, mission_weekdays: [1, 2, 3, 4, 5] });
+    const res = await request('POST', '/api/communities/foco/posts', {
+      token: tokenFor(2), body: { content: 'uma dica' }
+    });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'participation_locked');
+    assert.equal(res.body.days_done, 5);
+    assert.equal(res.body.days_left, 2);
+    assert.equal(insertedPost(), false);
+  });
+
+  test('negado: por missão, sem somar: duas missões de 4 dias = 4', async () => {
+    makeMember(2, { areas: [] });
+    missionWithDays(2, [1, 2, 3, 4], { id: 50 });
+    missionWithDays(2, [1, 2, 3, 4], { id: 51 });
+    const res = await request('POST', '/api/communities/foco/posts', {
+      token: tokenFor(2), body: { content: 'uma dica' }
+    });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.days_done, 4);
+    assert.equal(res.body.days_left, 3);
+    assert.equal(insertedPost(), false);
+  });
+
+  test('negado: 7 dias numa missão de outra área não contam', async () => {
+    makeMember(2, { areas: [] });
+    missionWithDays(2, [1, 2, 3, 4, 5, 6, 7], { area: 'corpo' });
+    const res = await request('POST', '/api/communities/foco/posts', {
+      token: tokenFor(2), body: { content: 'uma dica' }
+    });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'participation_locked');
+    assert.equal(res.body.days_done, 0);
+    assert.equal(res.body.message, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 7.');
+    assert.equal(insertedPost(), false);
+  });
+
+  test('negado: check-ins de outra pessoa na missão não contam', async () => {
+    makeMember(2, { areas: [] });
+    db.areaMissions.push({ id: 52, user_id: 2, area: 'mente' });
+    for (let day = 1; day <= 7; day += 1) {
+      db.checkins.push({ mission_id: 52, user_id: 9, day_number: day, completed: true, is_difficult: false });
+    }
+    const res = await request('POST', '/api/communities/foco/posts', {
+      token: tokenFor(2), body: { content: 'uma dica' }
+    });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.days_done, 0);
+  });
+
+  test('o SQL: missões da pessoa (dona ou Duo) da área, de qualquer status; só check-ins dela, cumpridos', async () => {
     makeMember(2);
     await request('POST', '/api/communities/foco/posts', {
       token: tokenFor(2), body: { content: 'uma dica' }
     });
-    const q = db.queries.find((item) => /^SELECT m\.area FROM missions m/i.test(item.text));
+    const q = db.queries.find((item) => isParticipationMissionsQuery(item.text));
     assert.ok(q);
     // Dono ou parceiro do Duo de verdade; a missão do rival não conta.
     assert.ok(q.text.includes(RULE_TEXT('$1', 'm')), 'regra de quem participa');
-    assert.match(q.text, /m\.status = 'active'$/);
-    assert.deepEqual(q.params, [2]);
+    assert.match(q.text, /AND m\.area = \$2$/);
+    assert.doesNotMatch(q.text, /status/);
+    assert.match(q.text, /ch\.user_id = \$1 AND ch\.completed = true/);
+    assert.deepEqual(q.params, [2, 'mente']);
+  });
+
+  // ---------- Entrar como membro também pede os 7 dias ----------
+
+  test('negado: entrar sem os 7 dias: 403 com quanto falta, nada gravado', async () => {
+    missionWithDays(2, [1, 2, 3]);
+    const res = await request('POST', '/api/communities/foco/join', { token: tokenFor(2) });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'participation_locked');
+    assert.equal(res.body.days_done, 3);
+    assert.equal(res.body.days_left, 4);
+    assert.equal(db.queries.some((q) => /^INSERT INTO community_members/i.test(q.text)), false);
+    assert.equal(db.communities[0].member_count, 1);
+  });
+
+  test('membro antigo sem os 7 dias: entrar de novo não apaga nem dá erro (already_member)', async () => {
+    makeMember(2, { areas: [] });
+    const res = await request('POST', '/api/communities/foco/join', { token: tokenFor(2) });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.already_member, true);
+    assert.equal(db.communities[0].member_count, 1);
+    const page = await request('GET', '/api/communities/foco', { token: tokenFor(2) });
+    assert.equal(page.status, 200);
+    assert.equal(page.body.access.is_member, true);
+    assert.equal(page.body.access.can_read_forum, true);
+    assert.equal(page.body.access.can_post_forum, false);
+    assert.equal(page.body.participation.allowed, false);
+  });
+
+  test('negado: comunidade ainda sem área: ninguém entra', async () => {
+    db.activeAreas.set(2, ['mente']);
+    const res = await request('POST', '/api/communities/sem-area/join', { token: tokenFor(2) });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'community_without_area');
   });
 
   test('só leitura: ligado só na Alimentação (decisão de 27/11)', () => {
@@ -540,12 +659,16 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     assert.equal(res.status, 200);
     assert.equal(res.body.access.can_read_forum, true);
     assert.equal(res.body.access.can_post_forum, false);
-    assert.equal(res.body.access.post_code, 'no_active_mission');
+    assert.equal(res.body.access.post_code, 'participation_locked');
+    assert.equal(res.body.access.post_requirement, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 7.');
+    const expected = { allowed: false, days_done: 0, days_needed: 7, days_left: 7, area: 'mente' };
+    assert.deepEqual(res.body.access.participation, expected);
+    assert.deepEqual(res.body.participation, expected);
     assert.equal(res.body.posts.length, 1);
     assert.equal(res.body.posts[0].content, 'dica antiga');
   });
 
-  test('ler com missão ativa da área, sem ser membro: pode ler; postar pede entrar', async () => {
+  test('ler com 7 dias na área, sem ser membro: pode ler; postar pede entrar', async () => {
     db.activeAreas.set(2, ['mente']);
     const res = await request('GET', '/api/communities/foco', { token: tokenFor(2) });
     assert.equal(res.status, 200);
@@ -559,6 +682,8 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     assert.equal(res.body.access.can_post_forum, true);
     assert.equal(res.body.access.post_code, 'ok');
     assert.equal(res.body.access.post_requirement, '');
+    assert.equal(res.body.participation.allowed, true);
+    assert.equal(res.body.participation.days_left, 0);
   });
 
   test('antes da 013, ler continua funcionando (sem 500) e ninguém posta', async () => {
@@ -812,6 +937,7 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
   });
 
   test('com 18+ confirmado: entra normalmente', async () => {
+    db.activeAreas.set(1, ['mente']);
     const res = await request('POST', '/api/communities/foco/join', { token: tokenFor(1) });
     assert.equal(res.status, 200);
     assert.ok(db.queries.some((q) => /adult_confirmed FROM users WHERE id = \$1$/.test(q.text)));

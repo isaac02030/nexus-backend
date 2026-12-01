@@ -11,11 +11,14 @@ const { NOTE_MAX_CHARS, noteLength } = require('../lib/note-limit');
 const { ensureAdmin } = require('../lib/admin');
 const { makeAdultGate, adultRequiredBody } = require('../lib/adult-gate');
 const {
-  postAccess, rankBySubject, areaLabel, isValidArea, AREA_INVALID_MESSAGE,
+  rankBySubject, areaLabel, isValidArea, AREA_INVALID_MESSAGE,
   isReadOnlyCommunity, READ_ONLY_MESSAGE, isEmojiIcon
 } = require('../lib/community-access');
 const { MERIT_RULE, meritCountSql, meritConditionSql, titleFor, nextTitle } = require('../lib/merit');
 const { ownOrDuoMissionSql } = require('../lib/mission-participation');
+// A regra da denúncia é lida no módulo a cada pedido (os testes trocam).
+const participationRules = require('../lib/community-participation');
+const { participationOf, participationFor, participationLockedBody } = participationRules;
 const {
   URGENT_REASON,
   FAST_TRACK_PER_DAY,
@@ -103,7 +106,6 @@ const REPORT_CRISIS_NOT_SENT_MESSAGE = 'Sua denúncia não foi enviada. Se você
 const REPORT_REASON_MESSAGE = 'Escolha um dos motivos da lista e envie de novo.';
 const REPORT_DETAILS_NOT_TEXT_MESSAGE = 'O comentário precisa ser um texto. Escreva de novo e envie.';
 const REPORT_DETAILS_TOO_LONG_MESSAGE = `O comentário passou de ${NOTE_MAX_CHARS} caracteres. Encurte um pouco e envie de novo.`;
-const REPORT_NOT_MEMBER_MESSAGE = 'Só membros desta comunidade podem denunciar posts. Entre na comunidade e tente de novo.';
 const REPORT_POST_NOT_FOUND_MESSAGE = 'Post não encontrado. Ele pode ter sido apagado.';
 const REPORT_OWN_POST_MESSAGE = 'Você não pode denunciar o seu próprio post.';
 const REPORT_DUPLICATE_MESSAGE = 'Você já denunciou este post. Uma denúncia por pessoa já basta, obrigado.';
@@ -192,8 +194,10 @@ const CATEGORY_PROGRESS_SELECT = `
 `;
 
 // Decisão de 26/11 (áreas): ler o fórum é aberto a quem passou pelo
-// portão 18+, sem precisar de missão nem de ser membro. Postar pede ser
-// membro e ter uma missão ATIVA da mesma área (lib/community-access.js).
+// portão 18+, sem precisar de missão nem de ser membro. Decisão de 30/11:
+// participar pede 7 dias cumpridos numa missão da área
+// (lib/community-participation.js); postar pede também ser membro.
+// participation: quanto falta, para o site mostrar sem outra chamada.
 // As missões internas continuam com a regra antiga até o PR da Maratona.
 function getCommunityAccess(community, post) {
   const isMember = !!community?.is_member;
@@ -211,41 +215,50 @@ function getCommunityAccess(community, post) {
     can_post_forum: canPostForum,
     post_code: !isMember && post?.ok ? 'not_member' : (post?.code || 'unavailable'),
     post_requirement: !isMember && post?.ok ? POST_NOT_MEMBER_MESSAGE : (post?.ok ? '' : (post?.message || POST_AREAS_UNAVAILABLE_MESSAGE)),
+    participation: post?.participation || null,
     can_view_internal_missions: canViewInternalMissions,
     can_create_internal_missions: canCreateInternalMissions,
     mission_requirement: 'Conclui 1 missão nesta categoria para criares missões internas.'
   };
 }
 
-// Áreas das missões ATIVAS da pessoa (dono ou parceiro do Duo de verdade).
-// Missão concluída, abandonada ou pausada não conta. Quem saiu do Duo já não
-// é partner_id. A missão do rival não é da pessoa (lib/mission-participation).
-async function activeMissionAreas(userId) {
-  const result = await db.query(
-    `SELECT m.area FROM missions m
-     WHERE ${ownOrDuoMissionSql('$1', 'm')}
-       AND m.status = 'active'`,
-    [userId]
-  );
-  return result.rows.map((row) => (row.area == null ? null : row.area));
-}
-
-// Pode postar nesta comunidade? Antes da 013 (sem a coluna area): não, com
-// um aviso calmo (unavailable), nunca um 500.
+// Pode participar desta comunidade (postar, comentar, apoiar)? Decisão de
+// 30/11: 7 dias cumpridos numa missão da área (lib/community-participation).
+// Devolve ok, o resumo participation e, se não pode, o corpo da recusa (body).
+// Antes da 013 (sem a coluna area): não, com um aviso calmo (unavailable),
+// nunca um 500. Quem já era membro sem os 7 dias continua membro e lê; a
+// trava vale para participar.
 async function checkPostAccess(userId, community) {
   const unavailable = { ok: false, code: 'unavailable', unavailable: true, message: POST_AREAS_UNAVAILABLE_MESSAGE };
   if (!community || !Object.prototype.hasOwnProperty.call(community, 'area')) return unavailable;
-  // Só leitura / em breve (desligado por padrão: lib/community-access.js).
-  if (isReadOnlyCommunity(community.slug)) {
-    return { ok: false, code: 'read_only', message: READ_ONLY_MESSAGE };
-  }
+  let participation;
   try {
-    const areas = await activeMissionAreas(userId);
-    return postAccess(areas, community.area);
+    participation = isValidArea(community.area)
+      ? await participationOf(userId, community.area)
+      : participationFor(0, null);
   } catch (err) {
     if (isMissingSchema(err)) return unavailable;
     throw err;
   }
+  // Só leitura / em breve (lib/community-access.js).
+  if (isReadOnlyCommunity(community.slug)) {
+    return {
+      ok: false, code: 'read_only', message: READ_ONLY_MESSAGE, participation,
+      body: { error: READ_ONLY_MESSAGE, code: 'read_only', locked: true }
+    };
+  }
+  if (participation.allowed) return { ok: true, code: 'ok', participation };
+  const body = participationLockedBody(participation);
+  return { ok: false, code: body.code, message: body.message, participation, body };
+}
+
+// Trava de participar fora do post (entrar, apoiar): null se pode, ou o
+// status e o corpo da resposta.
+async function participationRefusal(userId, community) {
+  const access = await checkPostAccess(userId, community);
+  if (access.ok) return null;
+  if (access.unavailable) return { status: 503, body: { error: POST_AREAS_UNAVAILABLE_MESSAGE, code: 'unavailable' } };
+  return { status: 403, body: access.body };
 }
 
 // O post é de quem pede? (is_mine). O user_id serve só dentro do servidor,
@@ -721,7 +734,9 @@ router.get('/:slug', auth, async (req, res) => {
       community,
       ranking,
       posts,
-      access
+      access,
+      // Quanto falta para participar (7 dias na área). Igual a access.participation.
+      participation: access.participation
     });
   } catch (err) {
     res.status(500).json({ error: 'Erro ao obter comunidade.' });
@@ -884,7 +899,7 @@ async function supportTarget(req, res) {
     res.status(404).json({ error: REPORT_POST_NOT_FOUND_MESSAGE });
     return null;
   }
-  const commRes = await db.query('SELECT id, slug FROM communities WHERE slug = $1', [req.params.slug]);
+  const commRes = await db.query('SELECT * FROM communities WHERE slug = $1', [req.params.slug]);
   const community = commRes.rows[0];
   if (!community) {
     res.status(404).json({ error: 'Comunidade não encontrada.' });
@@ -905,7 +920,7 @@ async function supportTarget(req, res) {
     res.status(404).json({ error: REPORT_POST_NOT_FOUND_MESSAGE });
     return null;
   }
-  return post;
+  return { ...post, community };
 }
 
 async function supportTotal(postId) {
@@ -924,6 +939,10 @@ router.post('/:slug/posts/:postId/support', auth, async (req, res) => {
     if (Number(post.user_id) === Number(userId)) {
       return res.status(403).json({ error: SUPPORT_OWN_POST_MESSAGE, code: 'own_post' });
     }
+    // Apoiar é participar: 7 dias na área (decisão de 30/11). Tirar o
+    // próprio apoio (DELETE) continua livre.
+    const refusal = await participationRefusal(userId, post.community);
+    if (refusal) return res.status(refusal.status).json(refusal.body);
     // UNIQUE (post_id, user_id): dois pedidos ao mesmo tempo gravam um só.
     const inserted = await db.query(
       `INSERT INTO community_post_supports (post_id, user_id)
@@ -974,6 +993,18 @@ router.post('/:slug/join', auth, async (req, res) => {
     );
     const community = commRes.rows[0];
     if (!community) return res.status(404).json({ error: 'Comunidade não encontrada.' });
+
+    // Entrar como membro é participar: 7 dias cumpridos numa missão da área
+    // (decisão de 30/11). Quem já era membro continua (nada é apagado) e
+    // recebe already_member, como antes.
+    const refusal = await participationRefusal(userId, community);
+    if (refusal) {
+      const memberRes = await db.query(
+        'SELECT * FROM community_members WHERE community_id = $1 AND user_id = $2',
+        [community.id, userId]
+      );
+      if (!memberRes.rows[0]) return res.status(refusal.status).json(refusal.body);
+    }
 
     // Título novo (lib/merit, PR 44): todas as missões pessoais de 30 dias
     // concluídas. Antes: a patente antiga (recruta…lenda) por categoria.
@@ -1097,8 +1128,8 @@ router.delete('/:slug/members/me', auth, async (req, res) => {
 // Body: { content }
 //
 // Ordem: filtro de crise → texto válido e até 280 caracteres → 18+
-// confirmado → comunidade → membro → missão ATIVA da mesma área (decisão
-// de 26/11; antes era 1 missão concluída na categoria) → limite de posts
+// confirmado → comunidade → 7 dias cumpridos numa missão da área (decisão
+// de 30/11; antes, missão ATIVA da área) → membro → limite de posts
 // por pessoa em 24 horas → grava.
 // ============================================
 router.post('/:slug/posts', auth, async (req, res) => {
@@ -1138,6 +1169,17 @@ router.post('/:slug/posts', auth, async (req, res) => {
     const community = commRes.rows[0];
     if (!community) return res.status(404).json({ error: 'Comunidade não encontrada.' });
 
+    // 7 dias cumpridos numa missão da área (decisão de 30/11). Vem antes de
+    // «ser membro»: quem não tem os 7 dias nem consegue entrar, então a
+    // resposta útil é quanto falta. Antes da 013: 503 calmo, nada gravado.
+    const post = await checkPostAccess(userId, community);
+    if (post.unavailable) {
+      return res.status(503).json({ error: POST_AREAS_UNAVAILABLE_MESSAGE, code: 'unavailable' });
+    }
+    if (!post.ok) {
+      return res.status(403).json({ ...post.body, community_area: community.area || null });
+    }
+
     // Verificar se é membro
     const memberRes = await db.query(
       'SELECT * FROM community_members WHERE community_id = $1 AND user_id = $2',
@@ -1145,20 +1187,6 @@ router.post('/:slug/posts', auth, async (req, res) => {
     );
     if (!memberRes.rows[0]) {
       return res.status(403).json({ error: POST_NOT_MEMBER_MESSAGE });
-    }
-
-    // Missão ativa da mesma área. Antes da 013: 503 calmo, nada gravado.
-    const post = await checkPostAccess(userId, community);
-    if (post.unavailable) {
-      return res.status(503).json({ error: POST_AREAS_UNAVAILABLE_MESSAGE, code: 'unavailable' });
-    }
-    if (!post.ok) {
-      return res.status(403).json({
-        error: post.message,
-        code: post.code,
-        locked: true,
-        community_area: community.area || null
-      });
     }
 
     // Limite de posts: contar e gravar na mesma transação, com a linha da
@@ -1262,11 +1290,14 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
     const community = commRes.rows[0];
     if (!community) return refuse(404, { error: 'Comunidade não encontrada.' });
 
-    const memberRes = await db.query(
-      'SELECT * FROM community_members WHERE community_id = $1 AND user_id = $2',
-      [community.id, userId]
-    );
-    if (!memberRes.rows[0]) return refuse(403, { error: REPORT_NOT_MEMBER_MESSAGE });
+    // Denunciar (decisão de 30/11, ainda esperando o dono do projeto):
+    // por ora ABERTO a quem lê (18+), sem ser membro e sem os 7 dias, para
+    // ninguém ficar sem como avisar de um post ruim. Com a constante em true,
+    // pede os 7 dias da área (lib/community-participation.js).
+    if (participationRules.REPORT_NEEDS_PARTICIPATION) {
+      const refusal = await participationRefusal(userId, community);
+      if (refusal) return refuse(refusal.status, refusal.body);
+    }
 
     client = await db.connect();
     await client.query('BEGIN');
@@ -1383,7 +1414,8 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
 // DELETE /api/communities/:slug/posts/:postId/comments/:commentId/support
 //
 // Ler é aberto (18+), como o feed. Escrever exige membro, comunidade não
-// só de leitura e missão ATIVA da área (a mesma porta de publicar). A crise
+// só de leitura e 7 dias cumpridos numa missão da área (a mesma porta de
+// publicar, 30/11). Apoiar pede os 7 dias; denunciar, por ora, não. A crise
 // vem antes de tudo e nunca grava nem loga o texto. Cota de 10 comentários
 // em 24 horas por pessoa, contada e gravada na mesma transação.
 // Denúncia e esconder seguem as regras dos posts: 3 pessoas, ou 1 "perigoso"
@@ -1418,7 +1450,7 @@ async function commentPostTarget(req, res) {
     res.status(404).json({ error: COMMENT_POST_NOT_FOUND_MESSAGE });
     return null;
   }
-  const commRes = await db.query('SELECT id, slug FROM communities WHERE slug = $1', [req.params.slug]);
+  const commRes = await db.query('SELECT * FROM communities WHERE slug = $1', [req.params.slug]);
   const community = commRes.rows[0];
   if (!community) {
     res.status(404).json({ error: 'Comunidade não encontrada.' });
@@ -1501,24 +1533,20 @@ router.post('/:slug/posts/:postId/comments', auth, async (req, res) => {
     if (isReadOnlyCommunity(target.community.slug)) {
       return res.status(403).json({ error: COMMENT_READ_ONLY_MESSAGE, code: 'read_only' });
     }
+    // 7 dias na área primeiro (como no post), depois ser membro.
+    const post = await checkPostAccess(userId, target.community);
+    if (post.unavailable) {
+      return res.status(503).json({ error: POST_AREAS_UNAVAILABLE_MESSAGE, code: 'unavailable' });
+    }
+    if (!post.ok) {
+      return res.status(403).json({ ...post.body, community_area: target.community.area || null });
+    }
     const memberRes = await db.query(
       'SELECT * FROM community_members WHERE community_id = $1 AND user_id = $2',
       [target.community.id, userId]
     );
     if (!memberRes.rows[0]) {
       return res.status(403).json({ error: COMMENT_NOT_MEMBER_MESSAGE, code: 'not_member' });
-    }
-    const post = await checkPostAccess(userId, target.community);
-    if (post.unavailable) {
-      return res.status(503).json({ error: POST_AREAS_UNAVAILABLE_MESSAGE, code: 'unavailable' });
-    }
-    if (!post.ok) {
-      return res.status(403).json({
-        error: post.message,
-        code: post.code,
-        locked: true,
-        community_area: target.community.area || null
-      });
     }
 
     // Contar e gravar na mesma transação, com a linha da pessoa travada:
@@ -1605,15 +1633,18 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
     // Segunda conferência 18+ antes de gravar, como na denúncia de post.
     if (!(await hasAdultConfirmation(userId))) return refuse(403, adultRequiredBody());
 
-    const commRes = await db.query('SELECT id, slug FROM communities WHERE slug = $1', [req.params.slug]);
+    const commRes = await db.query('SELECT * FROM communities WHERE slug = $1', [req.params.slug]);
     const community = commRes.rows[0];
     if (!community) return refuse(404, { error: 'Comunidade não encontrada.' });
 
-    const memberRes = await db.query(
-      'SELECT * FROM community_members WHERE community_id = $1 AND user_id = $2',
-      [community.id, userId]
-    );
-    if (!memberRes.rows[0]) return refuse(403, { error: REPORT_NOT_MEMBER_MESSAGE });
+    // Denunciar (decisão de 30/11, ainda esperando o dono do projeto):
+    // por ora ABERTO a quem lê (18+), sem ser membro e sem os 7 dias, para
+    // ninguém ficar sem como avisar de um post ruim. Com a constante em true,
+    // pede os 7 dias da área (lib/community-participation.js).
+    if (participationRules.REPORT_NEEDS_PARTICIPATION) {
+      const refusal = await participationRefusal(userId, community);
+      if (refusal) return refuse(refusal.status, refusal.body);
+    }
 
     client = await db.connect();
     await client.query('BEGIN');
@@ -1719,7 +1750,7 @@ async function commentSupportTarget(req, res) {
     res.status(404).json({ error: COMMENT_NOT_FOUND_MESSAGE });
     return null;
   }
-  const commRes = await db.query('SELECT id, slug FROM communities WHERE slug = $1', [req.params.slug]);
+  const commRes = await db.query('SELECT * FROM communities WHERE slug = $1', [req.params.slug]);
   const community = commRes.rows[0];
   if (!community) {
     res.status(404).json({ error: 'Comunidade não encontrada.' });
@@ -1741,7 +1772,7 @@ async function commentSupportTarget(req, res) {
     res.status(404).json({ error: COMMENT_NOT_FOUND_MESSAGE });
     return null;
   }
-  return comment;
+  return { ...comment, community };
 }
 
 async function commentSupportTotal(commentId) {
@@ -1760,6 +1791,9 @@ router.post('/:slug/posts/:postId/comments/:commentId/support', auth, async (req
     if (Number(comment.user_id) === Number(userId)) {
       return res.status(403).json({ error: COMMENT_SUPPORT_OWN_MESSAGE, code: 'own_comment' });
     }
+    // Apoiar é participar: 7 dias na área (decisão de 30/11).
+    const refusal = await participationRefusal(userId, comment.community);
+    if (refusal) return res.status(refusal.status).json(refusal.body);
     const insertRes = await db.query(
       `INSERT INTO community_comment_supports (comment_id, user_id)
        VALUES ($1, $2)

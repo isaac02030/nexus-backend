@@ -9,6 +9,7 @@ const jwt = require('jsonwebtoken');
 const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { answerParticipation, missionsFromAreas } = require('./helpers/participation-db');
 const { ownOrDuoMissionSql } = require('../lib/mission-participation');
 const RULE_TEXT = (who, alias) => String(ownOrDuoMissionSql(who, alias)).replace(/\s+/g, ' ').trim();
 
@@ -97,9 +98,11 @@ const db = {};
 
 function resetDb() {
   db.communities = [
-    { id: 3, slug: 'foco' },
-    { id: 4, slug: 'outra' }
+    { id: 3, slug: 'foco', area: 'mente' },
+    { id: 4, slug: 'outra', area: 'mente' }
   ];
+  // Quem tem uma missão de Mente com 7 dias cumpridos (decisão de 30/11).
+  db.areas = new Map([1, 2, 3, 4, 5].map((id) => [id, ['mente']]));
   db.posts = [
     { id: 10, community_id: 3, user_id: 1, hidden: false },
     { id: 11, community_id: 3, user_id: 2, hidden: true },
@@ -127,7 +130,10 @@ function handle(sql, params = []) {
   if (/adult_confirmed_at'\) IS NOT NULL AS adult_confirmed FROM users WHERE id = \$1$/i.test(text)) {
     return { rows: [{ adult_confirmed: !db.notAdult.has(Number(params[0])) }] };
   }
-  if (/^SELECT id, slug FROM communities WHERE slug = \$1$/.test(text)) {
+  const participation = answerParticipation(text, params, missionsFromAreas(db.areas),
+    { reminder_time: '08:00', timezone: 'Europe/Lisbon' });
+  if (participation) return participation;
+  if (/^SELECT (\*|id, slug) FROM communities WHERE slug = \$1$/.test(text)) {
     return { rows: db.communities.filter((c) => c.slug === params[0]) };
   }
   if (/^SELECT cp\.id, cp\.user_id, \(to_jsonb\(cp\) ->> 'hidden_at'\) IS NOT NULL AS hidden FROM community_posts cp WHERE cp\.id = \$1 AND cp\.community_id = \$2$/.test(text)) {
@@ -285,13 +291,41 @@ describe('apoios, destaques e lista', { concurrency: 1 }, () => {
     }
   });
 
-  test('apoiar só mexe em comunidades, posts e apoios (sem moeda, sem ponto)', async () => {
+  test('apoiar só grava em apoios (sem moeda, sem ponto); lê missões e check-ins só para os 7 dias', async () => {
     await call('POST', '/api/communities/foco/posts/10/support');
     const own = db.queries.filter((q) => !/adult_confirmed|FROM users WHERE id = \$1 LIMIT 1|SELECT 1 FROM users/i.test(q.text));
     for (const q of own) {
-      assert.match(q.text, /communities|community_posts|community_post_supports/, q.text);
+      assert.match(q.text, /communities|community_posts|community_post_supports|FROM missions m|reminder_time/, q.text);
       assert.doesNotMatch(q.text, /ledger|coin|points|score/i, q.text);
+      if (/^(INSERT|UPDATE|DELETE)/i.test(q.text)) assert.match(q.text, /community_post_supports/, q.text);
     }
+  });
+
+  // Decisão de 30/11: apoiar é participar (7 dias numa missão da área).
+  test('negado: apoiar sem os 7 dias na área: 403 participation_locked, nada gravado', async () => {
+    db.areas.delete(5);
+    const res = await call('POST', '/api/communities/foco/posts/10/support');
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'participation_locked');
+    assert.equal(res.body.area, 'mente');
+    assert.equal(res.body.days_needed, 7);
+    assert.equal(res.body.days_left, 7);
+    assert.equal(res.body.message, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 7.');
+    assert.equal(inserts(), 0);
+  });
+
+  test('tirar o próprio apoio continua livre, mesmo sem os 7 dias', async () => {
+    await call('POST', '/api/communities/foco/posts/10/support');
+    db.areas.delete(5);
+    const off = await call('DELETE', '/api/communities/foco/posts/10/support');
+    assert.equal(off.status, 200);
+    assert.equal(off.body.removed, true);
+  });
+
+  test('negado: apoiar sem login: 401', async () => {
+    const res = await call('POST', '/api/communities/foco/posts/10/support', { token: null });
+    assert.equal(res.status, 401);
+    assert.equal(inserts(), 0);
   });
 
   const row = (id, t) => ({ id, community_id: 3, user_id: 2, content: `post ${id}`, created_at: t, cursor_time: t, username: 'beta', hidden: false, hidden_reason: null, supports: 0, supported_by_me: false });

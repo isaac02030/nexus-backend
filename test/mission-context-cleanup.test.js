@@ -180,6 +180,20 @@ describe('lib/mission-context-cleanup', () => {
     assert.match(m019, /mission_id INTEGER NOT NULL REFERENCES missions\(id\) ON DELETE CASCADE/);
   });
 
+  test('apagar a conta da parceira do Duo antigo: a descrição e o resumo da missão do outro saem, antes de soltar o partner_id', () => {
+    const names = ACCOUNT_DELETION_STEPS.map((s) => s.name);
+    const i = names.indexOf('contexto_da_missao_do_outro');
+    const j = names.indexOf('resumo_da_missao_do_outro');
+    const k = names.indexOf('missoes_do_outro_sem_parceiro');
+    assert.ok(i >= 0 && j > i && k > j, names.join(','));
+    const ctx = norm(ACCOUNT_DELETION_STEPS[i].sql);
+    assert.match(ctx, /^UPDATE missions SET context = NULL WHERE partner_id = \$1 AND \(user_id IS NULL OR user_id <> \$1\) AND COALESCE\(mode, ''\) <> 'rival' AND NOT EXISTS/);
+    assert.match(norm(ACCOUNT_DELETION_STEPS[j].sql), /^DELETE FROM assistant_contexts WHERE mission_id IN \( ?SELECT m\.id FROM missions m WHERE m\.partner_id = \$1/);
+    assert.equal(ACCOUNT_DELETION_STEPS[i].optional, true);
+    assert.deepEqual(ACCOUNT_DELETION_STEPS[i].missingCodes, ['42703']);
+    assert.equal(ACCOUNT_DELETION_STEPS[j].optional, true);
+  });
+
   test('a rotina dos lembretes também roda a limpeza (e o desligamento a para)', () => {
     const src = fs.readFileSync(path.join(root, 'routes', 'notifications.js'), 'utf8');
     const start = src.slice(src.indexOf('function startReminderScheduler'), src.indexOf('let contextSweepRunning'));
@@ -210,6 +224,18 @@ describe('rotas: fim da missão e o PATCH do contexto', { concurrency: 1 }, () =
     }
     if (/^SELECT 1 FROM missions m WHERE m\.id = \$1/.test(text)) {
       return { rows: own && FINAL_MISSION_STATUSES.includes(st.mission.status) ? [{ '?column?': 1 }] : [] };
+    }
+    if (/^UPDATE missions SET (user_id = partner_id, )?partner_id = NULL, mode = 'solo' WHERE id = \$1$/.test(text)
+      || /^UPDATE missions SET user_id = \$2, partner_id = NULL, mode = 'solo' WHERE id = \$1$/.test(text)) {
+      if (/user_id = partner_id/.test(text)) st.mission.user_id = st.mission.partner_id;
+      else if (/user_id = \$2/.test(text)) st.mission.user_id = Number(params[1]);
+      st.mission.partner_id = null;
+      st.mission.mode = 'solo';
+      return { rows: [], rowCount: 1 };
+    }
+    if (text === 'UPDATE missions SET context = NULL WHERE id = $1 AND context IS NOT NULL') {
+      if (Number(params[0]) === st.mission.id) st.mission.context = null;
+      return { rows: [], rowCount: 1 };
     }
     if (/^UPDATE missions SET status = 'abandoned'/.test(text)) {
       st.mission.status = 'abandoned';
@@ -285,7 +311,7 @@ describe('rotas: fim da missão e o PATCH do contexto', { concurrency: 1 }, () =
     const res = await call('PATCH', '/api/missions/7/context', { context: 'Mais um.' });
     assert.equal(res.status, 409);
     assert.equal(res.body.code, 'mission_ended');
-    assert.equal(res.body.error, 'Esta missão já terminou, então o contexto não é guardado. Para o Grande Irmão te acompanhar, comece uma missão nova.');
+    assert.equal(res.body.error, 'Esta missão já terminou, então a descrição não é guardada. Para o Grande Irmão te acompanhar, comece uma missão nova.');
     assert.equal(st.mission.context, null);
   });
 
@@ -299,6 +325,34 @@ describe('rotas: fim da missão e o PATCH do contexto', { concurrency: 1 }, () =
     const fim = await call('PATCH', '/api/missions/7/context', { context: '' });
     assert.equal(fim.status, 200);
     assert.equal(st.mission.context, null);
+  });
+
+  // Duo antigo (partner_id na mesma missão), decisão de 01/12, item 2.
+  for (const [quem, user, rota] of [
+    ['a parceira sai', 2, 'abandon'],
+    ['o dono sai (a missão passa à parceira)', 1, 'abandon'],
+    ['a dona continua sozinha (a parceira sai)', 1, 'continue-solo'],
+    ['a parceira continua sozinha (o dono sai)', 2, 'continue-solo']
+  ]) {
+    test(`Duo antigo: ${quem}: a missão segue ativa, sem a descrição e sem o resumo`, async () => {
+      Object.assign(st.mission, { partner_id: 2, mode: 'parceiro' });
+      const res = await call('POST', `/api/missions/7/${rota}`, {}, user);
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.equal(st.mission.status, 'active');
+      assert.equal(st.mission.partner_id, null);
+      assert.equal(st.mission.context, null);
+      assert.ok(st.queries.some((q) => q.text === 'DELETE FROM assistant_contexts WHERE mission_id = $1' && Number(q.params[0]) === 7));
+    });
+  }
+
+  test('negado: no Duo antigo, quem não participa não tira ninguém nem apaga a descrição', async () => {
+    Object.assign(st.mission, { partner_id: 2, mode: 'parceiro' });
+    for (const rota of ['abandon', 'continue-solo']) {
+      const res = await call('POST', `/api/missions/7/${rota}`, {}, 3);
+      assert.equal(res.status, 404);
+    }
+    assert.equal(st.mission.context, 'Faço um app.');
+    assert.equal(cleanups().length, 0);
   });
 
   test('negado: outra pessoa numa missão terminada recebe 404, não 409 (não revela que existe)', async () => {

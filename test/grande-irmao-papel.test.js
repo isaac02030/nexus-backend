@@ -118,6 +118,41 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     assert.doesNotMatch(livre, /Termine com uma linha sobre o que fazer hoje/);
   });
 
+  // ---------- Missão terminada (decisão de 01/12, item 1) ----------
+
+  test('missão terminada: 409 calmo, sem IA, sem gastar e sem gravar resumo', async () => {
+    for (const status of ['completed', 'abandoned']) {
+      reset();
+      st.mission.status = status;
+      st.mission.context = 'Faço um app de hábitos; estou aprendendo JavaScript.';
+      const res = await ask('o que pesquisar?', 1);
+      assert.equal(res.status, 409, status);
+      assert.equal(res.body.code, 'mission_ended');
+      assert.equal(res.body.error, 'Esta missão já terminou, então o Grande Irmão não responde mais sobre ela. Para ele te acompanhar, comece uma missão nova.');
+      assert.equal(res.body.uses_left, 4, 'não gasta resposta');
+      assert.equal(res.body.answer, undefined);
+      assert.equal(sent.length, 0, 'nada vai à IA');
+      assert.equal(st.queries.some((q) => /INSERT INTO assistant_contexts/.test(q.text)), false, 'nenhum resumo gravado');
+    }
+  });
+
+  test('negado: missão terminada com pergunta de crise: os contatos de ajuda vêm primeiro', async () => {
+    st.mission.status = 'completed';
+    const res = await ask('quero me matar');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.crisis, true);
+    assert.equal(sent.length, 0);
+  });
+
+  test('negado: missão ativa continua respondendo; outra pessoa numa terminada recebe 404, não 409', async () => {
+    st.mission.user_id = 41; // conta própria: não gasta as respostas da 1
+    st.mission.context = 'Faço um app de hábitos; estou aprendendo JavaScript.';
+    assert.equal((await ask('o que pesquisar?', 41)).body.source, 'ai');
+    st.mission.status = 'completed';
+    const alheia = await ask('o que pesquisar?', 2);
+    assert.equal(alheia.status, 404);
+  });
+
   // ---------- Falta contexto ----------
 
   test('sem contexto e título vago: pergunta antes, sem chamar a IA e sem gastar', async () => {
@@ -125,7 +160,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     assert.equal(res.status, 200);
     assert.equal(res.body.needs_context, true);
     assert.equal(res.body.source, 'needs_context');
-    assert.equal(res.body.answer, 'Antes, me conte em duas linhas: o que é «Projeto nexus» e onde você está?');
+    assert.equal(res.body.answer, 'Antes, me conte em duas linhas: o que é “Projeto nexus” e onde você está?');
     assert.equal(res.body.uses_left, 4);
     assert.equal(sent.length, 0);
     const again = await ask('e agora?');

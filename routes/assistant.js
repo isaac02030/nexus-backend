@@ -23,6 +23,11 @@ const ASSISTANT_INFERENCE_GEO = 'us';
 // Filtro de crise antes da IA (decisão de 22/11): a pergunta e os campos
 // livres da missão que entram no prompt passam pelo mesmo classificador das
 // notas. Com alerta, nada vai à IA e a resposta leva crisis + crisis_level.
+// Missão terminada (decisão de 01/12, «contexto no fim da missão», item 1):
+// o Grande Irmão não responde mais sobre ela. Sem IA, sem gastar resposta e
+// sem gravar resumo. Texto para o sim do dono do projeto.
+const MISSION_ENDED_STATUSES = Object.freeze(['completed', 'abandoned']);
+const ASSISTANT_MISSION_ENDED_MESSAGE = 'Esta missão já terminou, então o Grande Irmão não responde mais sobre ela. Para ele te acompanhar, comece uma missão nova.';
 const ASSISTANT_CRISIS_MESSAGE = 'Sua pergunta não foi enviada ao assistente. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
 const MISSION_FREE_TEXT_FIELDS = [
   'title',
@@ -41,7 +46,7 @@ const MISSION_FREE_TEXT_FIELDS = [
 // antes de chutar, sem chamar a IA e sem gastar resposta. Critério simples:
 // sem contexto, sem descrição e sem foco de estudo, e um título curto (até 3
 // palavras). Texto para o sim do dono do projeto.
-const NEEDS_CONTEXT_QUESTION = 'Antes, me conte em duas linhas: o que é «{titulo}» e onde você está?';
+const NEEDS_CONTEXT_QUESTION = 'Antes, me conte em duas linhas: o que é “{titulo}” e onde você está?';
 const VAGUE_TITLE_MAX_WORDS = 3;
 
 function needsContext(mission) {
@@ -526,6 +531,18 @@ router.post('/mission', auth, async (req, res) => {
       });
     }
 
+    // Missão terminada: depois do filtro de crise (os contatos de ajuda vêm
+    // primeiro), antes de tudo o que chama a IA ou grava memória.
+    if (MISSION_ENDED_STATUSES.includes(mission.status)) {
+      return res.status(409).json({
+        error: ASSISTANT_MISSION_ENDED_MESSAGE,
+        code: 'mission_ended',
+        source: 'mission_ended',
+        model: null,
+        uses_left: usesLeft()
+      });
+    }
+
     // Falta contexto: pergunta antes de chutar. Não chama a IA e não gasta.
     // Se a pessoa acabou de gravar o contexto desta missão, não pergunta de
     // novo (sem loop), mesmo que ela tenha gravado vazio.
@@ -650,6 +667,7 @@ module.exports.ASSISTANT_DAILY_LIMIT = ASSISTANT_DAILY_LIMIT;
 module.exports.ASSISTANT_CONTEXT_MAX = ASSISTANT_CONTEXT_MAX;
 module.exports.buildLocalAssistantFallback = buildLocalAssistantFallback;
 module.exports.FALLBACK_INTRO = FALLBACK_INTRO;
+module.exports.ASSISTANT_MISSION_ENDED_MESSAGE = ASSISTANT_MISSION_ENDED_MESSAGE;
 module.exports.FALLBACK_FREE_DAY = FALLBACK_FREE_DAY;
 module.exports.needsContext = needsContext;
 module.exports.NEEDS_CONTEXT_QUESTION = NEEDS_CONTEXT_QUESTION;

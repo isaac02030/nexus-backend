@@ -160,4 +160,40 @@ test('contexto da missão: sai no fim, fica na ativa, limpeza pega o resto', {
   // 6. Apagar a conta: o ON DELETE CASCADE leva o resumo junto com a missão.
   await q('DELETE FROM missions WHERE id = 11');
   assert.equal(await summaries(11), 0);
+
+  // 7. Duo antigo (partner_id na mesma missão), decisão de 01/12, item 2.
+  // 20: alfa dona, beta parceira; beta sai. 21: gama dona, beta parceira;
+  // beta apaga a conta. 22: Rival de alfa com gama (cada um tem a sua).
+  await mission(20, 1, 3);
+  await mission(21, 3, 3);
+  await mission(22, 1, 3);
+  await q("UPDATE missions SET partner_id = 2, mode = 'parceiro' WHERE id IN (20, 21)");
+  await q("UPDATE missions SET partner_id = 3, mode = 'rival' WHERE id = 22");
+  for (const [u, m] of [[1, 20], [2, 20], [3, 21], [2, 21], [1, 22]]) await summary(u, m);
+  // Negado: quem não participa não tira ninguém.
+  assert.equal((await call('POST', '/api/missions/20/abandon', 3, {})).status, 404);
+  assert.equal(await ctx(20), 'contexto-20');
+  const saiu = await call('POST', '/api/missions/20/abandon', 2, {});
+  assert.equal(saiu.status, 200);
+  const m20 = (await q('SELECT status, user_id, partner_id FROM missions WHERE id = 20')).rows[0];
+  assert.deepEqual(m20, { status: 'active', user_id: 1, partner_id: null });
+  assert.equal(await ctx(20), null);
+  assert.equal(await summaries(20), 0);
+
+  const { deleteAccountData } = require('../lib/account-deletion');
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    await deleteAccountData(client, 2);
+    await client.query('COMMIT');
+  } finally {
+    client.release();
+  }
+  const m21 = (await q('SELECT status, user_id, partner_id FROM missions WHERE id = 21')).rows[0];
+  assert.deepEqual(m21, { status: 'active', user_id: 3, partner_id: null });
+  assert.equal(await ctx(21), null);
+  assert.equal(await summaries(21), 0);
+  // Negado: o Rival (missão própria de alfa) não é tocado pela saída de ninguém.
+  assert.equal(await ctx(22), 'contexto-22');
+  assert.equal(await summaries(22), 1);
 });

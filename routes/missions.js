@@ -11,7 +11,7 @@ const { parseArea, parseSubject } = require('../lib/community-access');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission } = require('../lib/mission-public');
 const { reserveContextSave, releaseContextSave, markContextSaved } = require('../lib/context-gate');
-const { clearEndedMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
+const { clearEndedMissionContext, clearLeftDuoMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
 // de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).
@@ -31,7 +31,7 @@ const CONTEXT_NOT_TEXT_MESSAGE = 'O contexto precisa ser um texto. Escreva de no
 const CONTEXT_UNAVAILABLE_MESSAGE = 'Ainda não dá para guardar o contexto. Tente de novo mais tarde.';
 const CONTEXT_SAVED_MESSAGE = 'Contexto guardado.';
 const CONTEXT_LIMIT_MESSAGE = 'Você já atualizou o contexto 5 vezes hoje. Amanhã dá para mudar de novo.';
-const CONTEXT_ENDED_MESSAGE = 'Esta missão já terminou, então o contexto não é guardado. Para o Grande Irmão te acompanhar, comece uma missão nova.';
+const CONTEXT_ENDED_MESSAGE = 'Esta missão já terminou, então a descrição não é guardada. Para o Grande Irmão te acompanhar, comece uma missão nova.';
 const FINAL_STATUS_SQL = FINAL_MISSION_STATUSES.map((s) => `'${s}'`).join(', ');
 const CONTEXT_CRISIS_MESSAGE = 'O contexto não foi guardado. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
 
@@ -656,6 +656,10 @@ router.post('/:id/abandon', auth, async (req, res) => {
       );
     }
 
+    // Duo antigo: quem fica continua a missão, sem a descrição (contexto)
+    // nem o resumo do assistente (decisão de 01/12, item 2).
+    await clearLeftDuoMissionContext(db, missionId);
+
     res.json({
       success: true,
       message: 'Saíste da missão. A outra pessoa continua em solo.'
@@ -715,6 +719,10 @@ router.post('/:id/continue-solo', auth, async (req, res) => {
         [missionId, userId]
       );
     }
+
+    // Duo antigo: a outra pessoa sai da missão; a descrição (contexto) e o
+    // resumo do assistente saem com ela (decisão de 01/12, item 2).
+    await clearLeftDuoMissionContext(db, missionId);
 
     res.json({
       success: true,

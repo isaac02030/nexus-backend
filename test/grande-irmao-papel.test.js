@@ -20,6 +20,7 @@ const assistantRouter = require('../routes/assistant');
 const missionsRouter = require('../routes/missions');
 const { missionDayContext, isFreeDay } = require('../lib/mission-today');
 const { ACCOUNT_DELETION_STEPS } = require('../lib/account-deletion');
+const { resetContextGate, dayKey } = require('../lib/context-gate');
 
 const app = express();
 app.use(express.json());
@@ -51,7 +52,7 @@ function handle(sql, params = []) {
   if (/^UPDATE missions m SET context = \$3/.test(text)) {
     if (st.before021) throw Object.assign(new Error('column "context" does not exist'), { code: '42703' });
     if (st.updateRows) return { rows: st.updateRows };
-    return Number(params[0]) === 7 && Number(params[1]) === 1 ? { rows: [{ id: 7, context: params[2] }] } : { rows: [] };
+    return Number(params[0]) === 7 && Number(params[1]) === st.mission.user_id ? { rows: [{ id: 7, context: params[2] }] } : { rows: [] };
   }
   if (/^INSERT INTO missions/.test(text)) {
     if (st.before021 && /context/.test(text)) throw Object.assign(new Error('column "context" of relation "missions" does not exist'), { code: '42703' });
@@ -94,6 +95,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
   });
   beforeEach(() => {
     reset();
+    resetContextGate();
     sent.length = 0;
     reply = { status: 200, raw: JSON.stringify({ output_text: 'Pesquise "técnica de Feynman". Hoje: 10 minutos.' }) };
     process.env.ANTHROPIC_API_KEY = 'chave-falsa-de-teste';
@@ -165,11 +167,51 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     const q = st.queries.find((item) => /^UPDATE missions m SET context/.test(item.text));
     assert.match(q.text, /WHERE m\.id = \$1 AND/);
     assert.deepEqual(q.params, [7, 1, 'Faço um app; estou no básico.']);
-    // Gravar não gasta: o número de respostas restantes não muda.
-    const antes = (await ask('oi')).body.uses_left;
-    await call('PATCH', '/api/missions/7/context', { context: 'Outro contexto.' });
+    // Gravar não gasta: depois de gravar 2 vezes, só a resposta real da IA
+    // conta (uma a menos, não três). Outra pessoa: o contador é por pessoa.
+    st.mission.user_id = 32;
     st.mission.context = null;
-    assert.equal((await ask('oi')).body.uses_left, antes);
+    const pedido = (await ask('oi', 32)).body; // sem contexto: pergunta, não gasta
+    assert.equal(pedido.needs_context, true);
+    assert.equal(pedido.uses_left, 4);
+    await call('PATCH', '/api/missions/7/context', { context: 'Outro contexto.' }, { user: 32 });
+    await call('PATCH', '/api/missions/7/context', { context: 'Mais um.' }, { user: 32 });
+    const depois = (await ask('oi', 32)).body;
+    assert.equal(depois.source, 'ai');
+    assert.equal(depois.uses_left, pedido.uses_left - 1);
+  });
+
+  test('negado: 6.ª gravação do contexto no dia: 429 calmo, nada gravado', async () => {
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal((await call('PATCH', '/api/missions/7/context', { context: `contexto ${i}` }, { user: 1 })).status, 200, `gravação ${i + 1}`);
+    }
+    st.queries = [];
+    const sexta = await call('PATCH', '/api/missions/7/context', { context: 'mais uma' });
+    assert.equal(sexta.status, 429);
+    assert.equal(sexta.body.code, 'context_limit');
+    assert.equal(sexta.body.error, 'Você já atualizou o contexto 5 vezes hoje. Amanhã dá para mudar de novo.');
+    assert.equal(st.queries.some((q) => /^UPDATE missions m SET context/.test(q.text)), false);
+  });
+
+  test('o teto é por pessoa e só conta o que foi gravado (404, 400 e crise não contam)', async () => {
+    for (let i = 0; i < 6; i += 1) await call('PATCH', '/api/missions/7/context', { context: 'x' }, { user: 2 }); // 404: não participa
+    await call('PATCH', '/api/missions/7/context', { context: 'a'.repeat(281) });
+    await call('PATCH', '/api/missions/7/context', { context: 'quero me matar' });
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal((await call('PATCH', '/api/missions/7/context', { context: `ok ${i}` })).status, 200, `gravação ${i + 1}`);
+    }
+  });
+
+  test('negado: o pedido de contexto não entra em loop: depois de gravar (até vazio), a próxima pergunta vai à IA', async () => {
+    st.mission.user_id = 31;
+    const primeira = await ask('o que pesquisar?', 31);
+    assert.equal(primeira.body.needs_context, true);
+    await call('PATCH', '/api/missions/7/context', { context: '' }, { user: 31 }); // gravou vazio
+    const segunda = await ask('o que pesquisar?', 31);
+    assert.equal(segunda.body.needs_context, undefined);
+    assert.equal(segunda.body.source, 'ai');
+    // Uma vez só: sem nova gravação e ainda sem contexto, volta a pedir.
+    assert.equal((await ask('e agora?', 31)).body.needs_context, true);
   });
 
   test('negado: missão de outra pessoa ou inexistente: 404; sem login: 401', async () => {
@@ -225,6 +267,12 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     assert.match(sql, /^UPDATE missions SET context = NULL WHERE /);
     assert.equal(sql.slice(sql.indexOf(' WHERE ')), transfer.slice(transfer.indexOf(' WHERE ')));
     assert.deepEqual(step.missingCodes, ['42703']);
+  });
+
+  test('a janela do dia do teto é a mesma do contador do assistente', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'routes', 'assistant.js'), 'utf8');
+    assert.match(src, /function chaveDeUso\(userId\) \{\s*return dayKey\(userId\);/);
+    assert.equal(dayKey(5, new Date('2026-12-01T23:59:00Z')), '5:2026-12-01');
   });
 
   test('migração 021: só acrescenta, até 280', () => {

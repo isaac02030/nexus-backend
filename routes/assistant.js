@@ -4,6 +4,7 @@ const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { classifyNote } = require('../lib/crisis-filter');
 const { missionDayContext, isFreeDay } = require('../lib/mission-today');
+const { dayKey, consumeContextSaved } = require('../lib/context-gate');
 
 const router = express.Router();
 // Provedor: Claude, da Anthropic (decisão de 01/12, «IA Claude Haiku»), pelo
@@ -64,8 +65,9 @@ const ASSISTANT_CONTEXT_MAX = 400;
 const ASSISTANT_CONTEXT_NOTES = 6;
 const usoDiario = new Map();
 
+// A mesma janela de dia do teto do contexto (lib/context-gate.js).
 function chaveDeUso(userId) {
-  return String(userId) + ':' + new Date().toISOString().slice(0, 10);
+  return dayKey(userId);
 }
 
 function usoAtual(userId) {
@@ -519,7 +521,10 @@ router.post('/mission', auth, async (req, res) => {
     }
 
     // Falta contexto: pergunta antes de chutar. Não chama a IA e não gasta.
-    if (needsContext(mission)) {
+    // Se a pessoa acabou de gravar o contexto desta missão, não pergunta de
+    // novo (sem loop), mesmo que ela tenha gravado vazio.
+    const acabouDeGravar = consumeContextSaved(userId, missionId);
+    if (!acabouDeGravar && needsContext(mission)) {
       const ask = needsContextQuestion(mission);
       return res.json({
         answer: ask,

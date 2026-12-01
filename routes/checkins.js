@@ -17,18 +17,11 @@ const {
   countMissionDays,
   currentStreak,
   lastMissionDay,
-  missionDayChecker,
-  normalizeStoredWeekdays,
-  startWeekdayFor
+  normalizeStoredWeekdays
 } = require('../lib/mission-days');
 const { classifyNote } = require('../lib/crisis-filter');
 const { validateNoteLimit } = require('../lib/note-limit');
 const { notesAllowed } = require('../lib/note-consent');
-const {
-  getLegacyMissionDayNumber,
-  getMissionDayNumber,
-  resolveReminderSettings
-} = require('../lib/reminder-schedule');
 const router   = express.Router();
 
 function missionParticipantWhere(alias = 'm', userParam = '$2') {
@@ -62,6 +55,7 @@ function getProofValidation(proofMode, note) {
 
 // Pontos do Rival (decisão de 26/11): 10 por dia cumprido, sem bônus.
 const { POINTS_PER_DAY, rivalPoints } = require('../lib/rival-points');
+const { missionDayContext } = require('../lib/mission-today');
 
 function isDifficultDay(row) {
   return row.is_difficult === true;
@@ -74,37 +68,8 @@ function withDifficultFlag(row) {
   };
 }
 
-// O mesmo corte dos avisos: fuso da pessoa só quando o horário também foi
-// escolhido. Fuso vazio, ou horário sem fuso, fica no relógio do servidor.
-// isMissionDay(dia) diz se o Dia N é dia da missão (os outros são dias
-// livres), com o mesmo corte. Sem dias escolhidos, todo dia é da missão.
-function dayContextFor(mission, reminderTime, timezone, now = new Date()) {
-  const settings = resolveReminderSettings(reminderTime, timezone);
-  const zone = settings.mode === 'chosen' ? settings.zone : null;
-  const dayNumber = zone
-    ? getMissionDayNumber(mission.started_at, now, zone)
-    : getLegacyMissionDayNumber(mission.started_at, now);
-  const isMissionDay = missionDayChecker(
-    mission.mission_weekdays,
-    startWeekdayFor(mission.started_at, zone)
-  );
-  return { dayNumber, isMissionDay };
-}
-
-async function reminderClock(userId, executor) {
-  const result = await executor.query(
-    `SELECT to_char(reminder_time, 'HH24:MI') AS reminder_time, timezone
-     FROM users
-     WHERE id = $1`,
-    [userId]
-  );
-  return result.rows[0] || {};
-}
-
-async function missionDayContext(mission, userId, executor = db, now = new Date()) {
-  const clock = await reminderClock(userId, executor);
-  return dayContextFor(mission, clock.reminder_time, clock.timezone, now);
-}
+// reminderClock e missionDayContext vêm de lib/mission-today.js (o mesmo
+// cálculo que o Grande Irmão usa para saber se hoje é dia livre).
 
 function isOpenDay(dayNumber, durationDays) {
   return Number.isInteger(dayNumber) && dayNumber >= 1 && dayNumber <= Number(durationDays);

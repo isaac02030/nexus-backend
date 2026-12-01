@@ -33,7 +33,7 @@ function mission(userId) {
     id: 100 + userId, user_id: userId, partner_id: null, status: 'active', mode: 'solo',
     category: 'aprendizagem', level: 'base', proof_mode: 'study_note', title: 'Projeto nexus',
     daily_minimum: '10 minutos', why_it_matters: 'aprender', fallback_plan: 'ler 5 minutos',
-    study_focus: null, study_current_stage: null, study_target_outcome: null,
+    study_focus: null, study_current_stage: null, study_target_outcome: null, context: st.context,
     started_at: new Date(Date.now() - 2 * 86400000), mission_weekdays: st.weekdays, duration_days: 30
   };
 }
@@ -101,6 +101,7 @@ describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
   beforeEach(() => {
     sent.length = 0;
     st.weekdays = null;
+    st.context = 'Estudo programação para fazer um app; estou no básico.';
     reply = { status: 200, raw: JSON.stringify({ output_text: 'Pesquise «técnica de Feynman».' }) };
     process.env.OPENAI_API_KEY = 'chave-falsa-de-teste';
   });
@@ -160,8 +161,9 @@ describe('B1: resposta reserva do Grande Irmão', { concurrency: 1 }, () => {
     const res = await ask(nextUser++);
     assert.equal(res.body.source, 'openai');
     assert.match(sent[0], /hoje: dia livre \(sem tarefa\)/);
-    assert.match(sent[0], /Hoje é dia livre na missão: não mande a pessoa fazer a tarefa hoje\./);
-    assert.match(sent[0], /Responda primeiro à pergunta que a pessoa fez\./);
+    assert.match(sent[0], /Hoje é dia livre na missão: termine dizendo que hoje não há tarefa/);
+    assert.match(sent[0], /Não mande cumprir nada hoje\./);
+    assert.match(sent[0], /Responda à dúvida de verdade/);
   });
 
   // ---------- A reserva não conta ----------

@@ -41,7 +41,8 @@ function baseMission(userId) {
     fallback_plan: 'caminhar 5 minutos',
     study_focus: null,
     study_current_stage: null,
-    study_target_outcome: null
+    study_target_outcome: null,
+    context: 'Caminhar de manhã; estou no começo.'
   };
 }
 

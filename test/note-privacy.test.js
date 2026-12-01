@@ -98,6 +98,7 @@ function mission(overrides) {
     proof_mode: 'self_report',
     title: 'caminhar',
     why_it_matters: 'porque-sim',
+    context: 'caminhar 10 minutos de manhã, começando agora',
     started_at: new Date().toISOString(),
     duration_days: 30,
     ...overrides

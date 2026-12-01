@@ -379,7 +379,8 @@ describe('lista de exclusão cobre o banco', () => {
     const transfer = at('missoes_passadas_ao_parceiro');
     // Só o assunto (migração 013) vem antes, para achar a missão pelo dono.
     assert.equal(at('assunto_das_missoes_passadas'), 0);
-    assert.equal(transfer, 1);
+    assert.equal(at('contexto_das_missoes_passadas'), 1);
+    assert.equal(transfer, 2);
     assert.ok(transfer < at('pares_das_missoes'));
     assert.ok(at('missao_do_outro_lado_do_par') < at('pares_das_missoes'));
     for (const later of ['fusoes_apontando_para_as_missoes', 'checkins', 'mensagens', 'registro_de_avisos', 'missoes', 'conta']) {

@@ -355,6 +355,34 @@ describe('rotas: fim da missão e o PATCH do contexto', { concurrency: 1 }, () =
     assert.equal(cleanups().length, 0);
   });
 
+  test('o que a pessoa lê diz «descrição», sem «contexto» nem «caracteres» (decisão de 01/12); códigos iguais', async () => {
+    const longo = await call('PATCH', '/api/missions/7/context', { context: 'a'.repeat(281) });
+    assert.equal(longo.status, 400);
+    assert.equal(longo.body.code, 'context_too_long');
+    assert.equal(longo.body.error, 'A descrição passou do limite de 280 letras. Encurte um pouco e guarde de novo.');
+    const tipo = await call('PATCH', '/api/missions/7/context', { context: 42 });
+    assert.equal(tipo.body.code, 'invalid_context');
+    assert.equal(tipo.body.error, 'A descrição precisa ser um texto. Escreva de novo e guarde.');
+    const crise = await call('PATCH', '/api/missions/7/context', { context: 'quero me matar' });
+    assert.equal(crise.body.message, 'A descrição não foi guardada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.');
+    const ok = await call('PATCH', '/api/missions/7/context', { context: 'Faço um app.' });
+    assert.deepEqual(ok.body, { saved: true, context: 'Faço um app.', message: 'Descrição guardada.' });
+    const apagada = await call('PATCH', '/api/missions/7/context', { context: '' });
+    assert.deepEqual(apagada.body, { saved: true, context: null, message: 'Descrição apagada.' });
+
+    // Fonte: nenhuma frase entre aspas em routes/missions.js fala «contexto»
+    // ou «caracteres» (comentários e nomes de código ficam de fora).
+    const src = fs.readFileSync(path.join(root, 'routes', 'missions.js'), 'utf8')
+      .split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+    const frases = [...src.matchAll(/(['`])((?:(?!\1).)*?)\1/g)].map((m) => m[2]).filter((t) => /\s/.test(t));
+    for (const f of frases) {
+      assert.doesNotMatch(f, /contexto|caracteres/i, f);
+    }
+    assert.match(src, /'Ainda não dá para guardar a descrição\. Tente de novo mais tarde\.'/);
+    assert.match(src, /'Não deu para guardar a descrição agora\. Tente de novo daqui a pouco\.'/);
+    assert.match(src, /'Você já mudou a descrição 5 vezes hoje\. Amanhã dá para mudar de novo\.'/);
+  });
+
   test('negado: outra pessoa numa missão terminada recebe 404, não 409 (não revela que existe)', async () => {
     st.mission.status = 'completed';
     const res = await call('PATCH', '/api/missions/7/context', { context: 'x' }, 2);

@@ -26,14 +26,17 @@ const MISSION_TEXT_FIELDS = Object.freeze([
 // Contexto da missão (migração 021, decisão de 01/12): até 280 caracteres,
 // opcional, editável. Textos para o sim do dono do projeto.
 const CONTEXT_MAX = 280;
-const CONTEXT_TOO_LONG_MESSAGE = `O contexto passou de ${CONTEXT_MAX} caracteres. Encurte um pouco e envie de novo.`;
-const CONTEXT_NOT_TEXT_MESSAGE = 'O contexto precisa ser um texto. Escreva de novo e envie.';
-const CONTEXT_UNAVAILABLE_MESSAGE = 'Ainda não dá para guardar o contexto. Tente de novo mais tarde.';
-const CONTEXT_SAVED_MESSAGE = 'Contexto guardado.';
-const CONTEXT_LIMIT_MESSAGE = 'Você já atualizou o contexto 5 vezes hoje. Amanhã dá para mudar de novo.';
+const CONTEXT_TOO_LONG_MESSAGE = `A descrição passou do limite de ${CONTEXT_MAX} letras. Encurte um pouco e guarde de novo.`;
+const CONTEXT_NOT_TEXT_MESSAGE = 'A descrição precisa ser um texto. Escreva de novo e guarde.';
+const CONTEXT_UNAVAILABLE_MESSAGE = 'Ainda não dá para guardar a descrição. Tente de novo mais tarde.';
+// O que a pessoa lê diz «descrição» (decisão de 01/12, tabela da Clara);
+// o código, a rota e o campo continuam «context».
+const CONTEXT_SAVED_MESSAGE = 'Descrição guardada.';
+const CONTEXT_CLEARED_MESSAGE = 'Descrição apagada.';
+const CONTEXT_LIMIT_MESSAGE = 'Você já mudou a descrição 5 vezes hoje. Amanhã dá para mudar de novo.';
 const CONTEXT_ENDED_MESSAGE = 'Esta missão já terminou, então a descrição não é guardada. Para o Grande Irmão te acompanhar, comece uma missão nova.';
 const FINAL_STATUS_SQL = FINAL_MISSION_STATUSES.map((s) => `'${s}'`).join(', ');
-const CONTEXT_CRISIS_MESSAGE = 'O contexto não foi guardado. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
+const CONTEXT_CRISIS_MESSAGE = 'A descrição não foi guardada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
 
 // Vazio vira null (apaga o contexto). Não texto ou longo demais: erro.
 function parseContext(value) {
@@ -532,12 +535,16 @@ router.patch('/:id/context', auth, async (req, res) => {
     saved = true;
     // A próxima pergunta não pede o contexto de novo (sem loop).
     markContextSaved(userId, missionId);
-    res.json({ saved: true, context: result.rows[0].context, message: CONTEXT_SAVED_MESSAGE });
+    res.json({
+      saved: true,
+      context: result.rows[0].context,
+      message: result.rows[0].context === null ? CONTEXT_CLEARED_MESSAGE : CONTEXT_SAVED_MESSAGE
+    });
   } catch (err) {
     if (err && err.code === '42703') {
       return res.status(503).json({ error: CONTEXT_UNAVAILABLE_MESSAGE, code: 'context_unavailable' });
     }
-    res.status(500).json({ error: 'Não deu para guardar o contexto agora. Tente de novo daqui a pouco.' });
+    res.status(500).json({ error: 'Não deu para guardar a descrição agora. Tente de novo daqui a pouco.' });
   } finally {
     // Só conta no teto o que foi gravado de verdade.
     if (!saved) releaseContextSave(userId);

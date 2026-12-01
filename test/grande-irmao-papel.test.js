@@ -198,7 +198,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
   test('gravar o contexto: só quem participa, e não gasta resposta', async () => {
     const res = await call('PATCH', '/api/missions/7/context', { context: '  Faço um app;   estou no básico. ' });
     assert.equal(res.status, 200);
-    assert.deepEqual(res.body, { saved: true, context: 'Faço um app; estou no básico.', message: 'Contexto guardado.' });
+    assert.deepEqual(res.body, { saved: true, context: 'Faço um app; estou no básico.', message: 'Descrição guardada.' });
     const q = st.queries.find((item) => /^UPDATE missions m SET context/.test(item.text));
     assert.match(q.text, /WHERE m\.id = \$1 AND/);
     assert.deepEqual(q.params, [7, 1, 'Faço um app; estou no básico.', false]);
@@ -224,7 +224,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     const sexta = await call('PATCH', '/api/missions/7/context', { context: 'mais uma' });
     assert.equal(sexta.status, 429);
     assert.equal(sexta.body.code, 'context_limit');
-    assert.equal(sexta.body.error, 'Você já atualizou o contexto 5 vezes hoje. Amanhã dá para mudar de novo.');
+    assert.equal(sexta.body.error, 'Você já mudou a descrição 5 vezes hoje. Amanhã dá para mudar de novo.');
     assert.equal(st.queries.some((q) => /^UPDATE missions m SET context/.test(q.text)), false);
   });
 
@@ -260,7 +260,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     assert.equal(res.status, 200);
     assert.equal(res.body.crisis, true);
     assert.equal(res.body.saved, false);
-    assert.equal(res.body.message, 'O contexto não foi guardado. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.');
+    assert.equal(res.body.message, 'A descrição não foi guardada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.');
     assert.equal(st.queries.some((q) => q.params.some((p) => typeof p === 'string' && p.includes('matar'))), false);
   });
 

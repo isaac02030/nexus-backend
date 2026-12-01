@@ -9,6 +9,7 @@ const jwt = require('jsonwebtoken');
 const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { answerParticipation, missionsFromAreas } = require('./helpers/participation-db');
 const { ownOrDuoMissionSql } = require('../lib/mission-participation');
 const RULE_TEXT = String(ownOrDuoMissionSql('$1', 'm')).replace(/\s+/g, ' ').trim();
 
@@ -84,12 +85,12 @@ function handle(sql, params = []) {
     return { rows: [{ adult_confirmed: !db.notAdult.has(Number(params[0])) }] };
   }
 
-  if (/^SELECT m\.area FROM missions m WHERE/.test(text) && /AND m\.status = 'active'$/.test(text)) {
-    return { rows: (db.areas.get(Number(params[0])) || []).map((area) => ({ area })) };
-  }
+  // 7 dias cumpridos numa missão da área (cada área da lista = 7 dias).
+  const participation = answerParticipation(text, params, missionsFromAreas(db.areas));
+  if (participation) return participation;
 
   if (/^SELECT \* FROM communities WHERE slug = \$1/i.test(text)
-      || /^SELECT id, slug FROM communities WHERE slug = \$1/i.test(text)) {
+      || /^SELECT id, slug(, area)? FROM communities WHERE slug = \$1/i.test(text)) {
     const c = db.communities.find((item) => item.slug === params[0]);
     return { rows: c ? [{ ...c }] : [] };
   }
@@ -187,20 +188,13 @@ function handle(sql, params = []) {
     return { rows: [{ id: db.reports.length }], rowCount: 1 };
   }
 
-  if (/FROM community_comment_reports WHERE comment_id = \$1 AND/i.test(text) && /GROUP BY reason, fast_track/i.test(text)) {
+  // Uma linha por denúncia (1 por pessoa e comentário), com quem denunciou.
+  if (/FROM community_comment_reports WHERE comment_id = \$1 AND/i.test(text) && /GROUP BY reporter_id, reason, fast_track/i.test(text)) {
     maybeMissing(text);
     const since = params[1];
-    const counts = new Map();
-    for (const r of db.reports) {
-      if (r.comment_id !== Number(params[0])) continue;
-      if (since != null && !(r.created_at > since)) continue;
-      const key = `${r.reason}|${r.fast_track}`;
-      counts.set(key, (counts.get(key) || 0) + 1);
-    }
-    const rows = [...counts].map(([key, total]) => {
-      const [reason, fastTrack] = key.split('|');
-      return { reason, fast_track: fastTrack === 'true', total: String(total) };
-    });
+    const rows = db.reports
+      .filter((r) => r.comment_id === Number(params[0]) && (since == null || r.created_at > since))
+      .map((r) => ({ reporter_id: r.reporter_id, reason: r.reason, fast_track: r.fast_track, total: '1' }));
     return { rows };
   }
 
@@ -220,6 +214,7 @@ function handle(sql, params = []) {
     for (const r of db.reports) {
       if (r.comment_id !== Number(params[0])) continue;
       if (params[1] != null && !(r.created_at > params[1])) continue;
+      if (!params[2].includes(r.reporter_id)) continue;
       r.hid_comment_at = ++db.clock;
       n += 1;
     }
@@ -423,6 +418,67 @@ describe('comentários nos posts da comunidade', { concurrency: 1 }, () => {
     });
     assert.equal(res.status, 404);
     assert.equal(insertedComment(), false);
+  });
+
+  // Decisão de 30/11: comentar e apoiar pedem 7 dias numa missão da área.
+  // Quem já era membro continua membro e lê, mas a trava vale.
+  test('negado: membro antigo sem os 7 dias: comentar e apoiar dão 403 participation_locked', async () => {
+    addMember(LEITOR);
+    db.areas.set(LEITOR, ['corpo']); // 7 dias, mas em outra área
+    let res = await request('POST', caminho, { token: tokenFor(LEITOR), body: { content: 'Oi.' } });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'participation_locked');
+    assert.equal(res.body.area, 'mente');
+    assert.equal(res.body.days_done, 0);
+    assert.equal(res.body.days_left, 7);
+    assert.equal(res.body.message, 'Para participar, comece uma missão de Mente e cumpra 7 dias.');
+    assert.equal(res.body.community_area, 'mente');
+    assert.equal(insertedComment(), false);
+
+    res = await request('POST', `${caminho}/${COMENTARIO_ID}/support`, { token: tokenFor(LEITOR) });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'participation_locked');
+    assert.equal(db.supports.length, 0);
+
+    // Ler continua livre.
+    res = await request('GET', caminho, { token: tokenFor(LEITOR) });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.comments.length, 1);
+
+    // Crise vem antes da trava: ajuda, nada gravado.
+    res = await request('POST', caminho, { token: tokenFor(LEITOR), body: { content: 'quero me matar' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.crisis, true);
+    assert.equal(insertedComment(), false);
+  });
+
+  test('negado: sem login, comentar e apoiar dão 401', async () => {
+    let res = await request('POST', caminho, { body: { content: 'Oi.' } });
+    assert.equal(res.status, 401);
+    res = await request('POST', `${caminho}/${COMENTARIO_ID}/support`);
+    assert.equal(res.status, 401);
+    assert.equal(insertedComment(), false);
+    assert.equal(db.supports.length, 0);
+  });
+
+  test('denúncia de comentário aberta: quem lê, sem ser membro e sem os 7 dias, denuncia', async () => {
+    db.areas.delete(LEITOR);
+    const res = await request('POST', `${caminho}/${COMENTARIO_ID}/report`, {
+      token: tokenFor(LEITOR), body: { reason: 'spam' }
+    });
+    assert.equal(res.status, 201);
+    assert.equal(insertedReport(), true);
+  });
+
+  test('negado: «perigoso» de quem não participa não esconde o comentário sozinho', async () => {
+    db.areas.delete(LEITOR); // sem os 7 dias, sem ser membro
+    const res = await request('POST', `${caminho}/${COMENTARIO_ID}/report`, {
+      token: tokenFor(LEITOR), body: { reason: 'perigoso' }
+    });
+    assert.equal(res.status, 201);
+    assert.equal(db.comments[0].hidden_at, null);
+    assert.equal(db.reports[0].fast_track, false);
+    assert.equal(db.reports[0].hid_comment_at, null);
   });
 
   test('sem migração 018: 503 calmo, sem 500', async () => {

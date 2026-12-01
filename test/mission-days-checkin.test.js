@@ -7,6 +7,7 @@ const jwt = require('jsonwebtoken');
 const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { answerMissionLimit, COUNT_RE } = require('./helpers/mission-limit-db');
 const { NOTE_CONSENT_SQL, consentRows } = require('./helpers/note-consent-db');
 
 process.env.JWT_SECRET = 'teste-apenas-local';
@@ -55,7 +56,11 @@ function reset() {
 function handle(sql, params = []) {
   const text = normalize(sql);
 
+  if (state.log) state.log.push(text);
   if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(text)) return { rows: [] };
+  const limit = answerMissionLimit(text, params, (id) => [...state.missions.values()]
+    .filter((m) => Number(m.user_id) === id && ['active', 'waiting'].includes(m.status)).length);
+  if (limit) return limit;
   if (/^(ALTER TABLE|CREATE TABLE|WITH participant_history)/i.test(text)) return { rows: [] };
   if (/^UPDATE missions SET/i.test(text) && /COALESCE\(started_at/i.test(text)) return { rows: [] };
 
@@ -429,6 +434,52 @@ describe('dias da missão nas rotas', { concurrency: 1 }, () => {
     assert.equal(res.status, 201);
     assert.doesNotMatch(state.inserts[0].text, /mission_weekdays/);
     assert.equal(state.inserts[0].params.length, 14);
+  });
+
+  // Decisão de 01/12: no máximo 3 missões ativas por pessoa (lib/mission-limit).
+  test('negado: criar a 4.ª missão ativa: 409 mission_limit, nada gravado', async () => {
+    reset();
+    state.log = [];
+    for (const id of [11, 12, 13]) state.missions.set(id, mission({ id }));
+    const res = await request('POST', '/api/missions', {
+      token: tokenFor(1),
+      body: { title: 'Correr', category: 'treino' }
+    });
+    assert.equal(res.status, 409);
+    assert.deepEqual(res.body, {
+      error: 'Você já tem 3 missões ativas. Termine ou abandone uma para abrir outra.',
+      code: 'mission_limit',
+      limit: 3
+    });
+    assert.equal(state.inserts.length, 0);
+    // A pessoa é travada antes de contar, e a conta é a das missões DELA.
+    const lock = state.log.findIndex((t) => t === 'SELECT id FROM users WHERE id = $1 FOR UPDATE');
+    const count = state.log.findIndex((t) => COUNT_RE.test(t));
+    assert.ok(lock >= 0 && lock < count);
+    assert.ok(state.log.includes('ROLLBACK'));
+    state.log = null;
+  });
+
+  test('limite: concluída, abandonada e missão do parceiro (Duo de outra pessoa) não contam', async () => {
+    reset();
+    state.missions.set(11, mission({ id: 11 }));
+    state.missions.set(12, mission({ id: 12 }));
+    state.missions.set(13, mission({ id: 13, status: 'completed' }));
+    state.missions.set(14, mission({ id: 14, status: 'abandoned' }));
+    state.missions.set(15, mission({ id: 15, user_id: 2, partner_id: 1, mode: 'parceiro' }));
+    const res = await request('POST', '/api/missions', {
+      token: tokenFor(1),
+      body: { title: 'Correr', category: 'treino' }
+    });
+    assert.equal(res.status, 201);
+    assert.equal(state.inserts.length, 1);
+  });
+
+  test('negado: criar missão sem login: 401', async () => {
+    reset();
+    const res = await request('POST', '/api/missions', { body: { title: 'Correr', category: 'treino' } });
+    assert.equal(res.status, 401);
+    assert.equal(state.inserts.length, 0);
   });
 
   test('criar missão negado: menos de 3 dias, dia inválido, repetido, sem login', async () => {

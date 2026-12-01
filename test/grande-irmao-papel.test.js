@@ -83,6 +83,8 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
   before(async () => {
     reset();
     mock.method(Pool.prototype, 'query', withAuthDb(async (sql, params) => handle(sql, params)));
+    // Criar missão usa uma transação (trava da pessoa + limite de 3 ativas).
+    mock.method(Pool.prototype, 'connect', async () => ({ query: async (sql, params) => handle(sql, params), release() {} }));
     installFakeAI(assistantRouter, { getReply: () => fromLegacy(reply), sent });
     await new Promise((resolve) => { server = http.createServer(app).listen(0, '127.0.0.1', resolve); });
     baseUrl = `http://127.0.0.1:${server.address().port}`;

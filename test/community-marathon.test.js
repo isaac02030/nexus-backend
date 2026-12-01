@@ -11,6 +11,7 @@ const jwt = require('jsonwebtoken');
 const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { answerParticipation, missionsFromAreas } = require('./helpers/participation-db');
 
 process.env.JWT_SECRET = 'teste-apenas-local';
 process.env.DATABASE_URL = 'postgres://127.0.0.1:5432/nexus_teste';
@@ -33,7 +34,8 @@ function reset() {
   st.queries = [];
   st.notAdult = new Set();
   st.members = new Set([1, 2]);          // membros da comunidade "foco"
-  st.areas = new Map([[1, ['mente']]]);  // missões ativas por pessoa
+  // Áreas em que a pessoa tem uma missão com 7 dias cumpridos (decisão de 30/11).
+  st.areas = new Map([[1, ['mente']], [2, ['mente']]]);
   st.marathon = { id: 40, title: 'Ler 7 dias', description: 'Uma página', duration_days: 7, max_participants: 3, day_number: 2, participants: new Set([1]) };
   st.checkins = new Set();               // `${user}`: registro de hoje
   st.before017 = false;
@@ -53,9 +55,9 @@ function handle(sql, params = []) {
     if (params[0] !== 'foco') return { rows: [] };
     return { rows: [{ id: 3, slug: 'foco', name: 'Foco', area: 'mente', is_member: st.members.has(Number(params[1])) }] };
   }
-  if (/^SELECT m\.area FROM missions m WHERE/.test(text)) {
-    return { rows: (st.areas.get(Number(params[0])) || []).map((area) => ({ area })) };
-  }
+  // 7 dias cumpridos numa missão da área (cada área da lista = 7 dias).
+  const participation = answerParticipation(text, params, missionsFromAreas(st.areas));
+  if (participation) return participation;
   if (/start_day/.test(text) && st.before017) throw Object.assign(new Error('column "start_day" does not exist'), { code: '42703' });
   if (/^SELECT cm\.id, cm\.title, cm\.description, cm\.duration_days, cm\.max_participants, cm\.start_day/.test(text)) {
     const m = st.marathon;
@@ -176,14 +178,16 @@ describe('Maratona da comunidade', { concurrency: 1 }, () => {
     assert.equal(res.body.crisis, true);
   });
 
-  test('negado: quem não é membro não cria; sem missão ativa da área também não', async () => {
+  test('negado: quem não é membro não cria; sem 7 dias na área também não', async () => {
     const outsider = await call('POST', '/api/community-missions/foco', { token: tokenFor(9), body: GOOD });
     assert.equal(outsider.status, 403);
     assert.equal(outsider.body.code, 'not_member');
     st.areas.set(2, ['corpo']);
     const otherArea = await call('POST', '/api/community-missions/foco', { token: tokenFor(2), body: GOOD });
     assert.equal(otherArea.status, 403);
-    assert.equal(otherArea.body.code, 'other_area');
+    assert.equal(otherArea.body.code, 'participation_locked');
+    assert.equal(otherArea.body.area, 'mente');
+    assert.equal(otherArea.body.days_left, 7);
     assert.equal(wrote('community_missions'), false);
   });
 
@@ -219,6 +223,21 @@ describe('Maratona da comunidade', { concurrency: 1 }, () => {
     assert.equal(again.body.already, true);
     // O limite é conferido com a maratona travada.
     assert.ok(st.queries.some((q) => /FOR UPDATE OF cm$/.test(q.text)));
+  });
+
+  test('negado: membro antigo sem 7 dias na área lê a Maratona, mas não entra', async () => {
+    st.areas.delete(2);
+    const list = await call('GET', '/api/community-missions/foco', { token: tokenFor(2) });
+    assert.equal(list.status, 200);
+    assert.ok(Array.isArray(list.body.marathons));
+    assert.equal(list.body.can_join, false);
+    assert.equal(list.body.can_create, false);
+    assert.deepEqual(list.body.participation, { allowed: false, days_done: 0, days_needed: 7, days_left: 7, area: 'mente', has_mission: false });
+    const res = await call('POST', '/api/community-missions/foco/40/join', { token: tokenFor(2) });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'participation_locked');
+    assert.equal(res.body.message, 'Para participar, comece uma missão de Mente e cumpra 7 dias.');
+    assert.equal(wrote('community_mission_participants'), false);
   });
 
   test('negado: quem não é membro da comunidade não entra', async () => {

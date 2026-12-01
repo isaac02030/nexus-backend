@@ -7,6 +7,8 @@ const jwt = require('jsonwebtoken');
 const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { answerParticipation, missionsFromAreas } = require('./helpers/participation-db');
+const participationRules = require('../lib/community-participation');
 
 process.env.JWT_SECRET = 'teste-apenas-local';
 process.env.DATABASE_URL = 'postgres://127.0.0.1:5432/nexus_teste';
@@ -25,7 +27,7 @@ const db = {};
 
 function resetDb() {
   db.communities = [
-    { id: 3, slug: 'foco', name: 'Foco', category: 'estudo', member_count: 5 },
+    { id: 3, slug: 'foco', name: 'Foco', category: 'estudo', member_count: 5, area: 'mente' },
     { id: 4, slug: 'treino', name: 'Treino', category: 'academia', member_count: 1 }
   ];
   db.members = [];
@@ -34,6 +36,7 @@ function resetDb() {
     { id: 11, community_id: 4, user_id: AUTHOR, content: 'Post de outra comunidade', created_at: '2026-11-21T10:00:00Z', hidden_at: null, hidden_reason: null, restored_at: null }
   ];
   db.reports = [];
+  db.areas = new Map(); // áreas com uma missão de 7 dias cumpridos
   db.clock = 1000;
   db.queries = [];
   db.missingSchema = false;
@@ -55,6 +58,9 @@ function handle(sql, params = []) {
   db.queries.push({ text, params });
 
   if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text)) return { rows: [] };
+
+  const participation = answerParticipation(text, params, missionsFromAreas(db.areas));
+  if (participation) return participation;
 
   // 18+ confirmado no cadastro (todo mundo, menos quem está em notAdult).
   if (/adult_confirmed_at'\) IS NOT NULL AS adult_confirmed FROM users WHERE id = \$1$/i.test(text)) {
@@ -107,26 +113,20 @@ function handle(sql, params = []) {
     for (const r of db.reports) {
       if (r.post_id !== params[0]) continue;
       if (params[1] != null && !(r.created_at > params[1])) continue;
+      if (!params[2].includes(r.reporter_id)) continue;
       r.hid_post_at = db.clock;
       n += 1;
     }
     return { rows: [], rowCount: n };
   }
 
-  if (/FROM community_post_reports WHERE post_id = \$1 AND/i.test(text) && /GROUP BY reason, fast_track/i.test(text)) {
+  // Uma linha por denúncia (1 por pessoa e post), com quem denunciou.
+  if (/FROM community_post_reports WHERE post_id = \$1 AND/i.test(text) && /GROUP BY reporter_id, reason, fast_track/i.test(text)) {
     const since = params[1];
-    const counts = new Map();
-    for (const r of db.reports) {
-      if (r.post_id !== params[0]) continue;
-      if (since != null && !(r.created_at > since)) continue;
-      const key = `${r.reason}|${r.fast_track}`;
-      counts.set(key, (counts.get(key) || 0) + 1);
-    }
     return {
-      rows: [...counts].map(([key, total]) => {
-        const [reason, fast] = key.split('|');
-        return { reason, fast_track: fast === 'true', total: String(total) };
-      })
+      rows: db.reports
+        .filter((r) => r.post_id === params[0] && (since == null || r.created_at > since))
+        .map((r) => ({ reporter_id: r.reporter_id, reason: r.reason, fast_track: r.fast_track, total: '1' }))
     };
   }
 
@@ -163,6 +163,31 @@ function handle(sql, params = []) {
     db.reports = db.reports.filter((r) => r.post_id !== params[0]);
     const n = before - db.posts.length;
     return { rows: n ? [{ id: params[0] }] : [], rowCount: n };
+  }
+
+  // Fila do admin: denunciados e ainda visíveis (só denúncias depois da restauração).
+  if (/WHERE cp\.hidden_at IS NULL GROUP BY cp\.id/i.test(text)) {
+    if (db.missingSchema) throw missing();
+    const rows = db.posts.filter((p) => p.hidden_at == null).map((p) => {
+      const reports = db.reports.filter((r) => r.post_id === p.id && (p.restored_at == null || r.created_at > p.restored_at));
+      if (!reports.length) return null;
+      return {
+        id: p.id,
+        community_id: p.community_id,
+        community_slug: db.communities.find((c) => c.id === p.community_id).slug,
+        user_id: p.user_id,
+        username: `pessoa${p.user_id}`,
+        content: p.content,
+        created_at: p.created_at,
+        reports: reports.map((r) => ({ reason: r.reason, details: r.details, created_at: r.created_at })),
+        urgent: reports.some((r) => r.reason === params[0]),
+        repeat_reporter_alert: reports.some((r) => new Set(db.reports
+          .filter((x) => x.reporter_id === r.reporter_id && !x.old).map((x) => x.post_id)).size >= params[1]),
+        first_report_at: Math.min(...reports.map((r) => r.created_at))
+      };
+    }).filter(Boolean);
+    rows.sort((a, b) => (Number(b.urgent) - Number(a.urgent)) || (a.first_report_at - b.first_report_at));
+    return { rows };
   }
 
   // Lista do admin.
@@ -229,8 +254,10 @@ function tokenFor(userId) {
   return jwt.sign({ userId }, process.env.JWT_SECRET);
 }
 
+// Membro que participa da área (7 dias numa missão de Mente).
 function addMember(userId, communityId = 3) {
   db.members.push({ community_id: communityId, user_id: userId });
+  db.areas.set(userId, ['mente']);
 }
 
 function report(userId, { postId = 10, slug = 'foco', reason = 'spam', details, token } = {}) {
@@ -327,18 +354,90 @@ describe('comunidade: denúncia, post escondido e moderação', { concurrency: 1
     assert.equal(db.reports.length, 0);
   });
 
-  test('negado: não membro (403) e nada gravado', async () => {
+  // Decisão de 01/12 («Sim nas 3»): denunciar é ABERTO a toda conta 18+,
+  // sem ser membro e sem os 7 dias. A de quem não participa não esconde.
+  test('denúncia aberta: quem lê (não membro, sem os 7 dias) denuncia', async () => {
+    assert.equal(participationRules.REPORT_NEEDS_PARTICIPATION, false);
+    db.members.push({ community_id: 4, user_id: 6 }); // membro de outra comunidade
     const res = await report(6);
-    assert.equal(res.status, 403);
-    assert.match(res.body.error, /Só membros/);
-    assert.equal(db.reports.length, 0);
+    assert.equal(res.status, 201);
+    assert.equal(db.reports.length, 1);
   });
 
-  test('negado: membro de outra comunidade não denuncia aqui', async () => {
-    addMember(6, 4);
-    const res = await report(6);
-    assert.equal(res.status, 403);
-    assert.equal(db.reports.length, 0);
+  test('negado: «perigoso» de quem não participa NÃO esconde sozinho; vai para a fila do admin', async () => {
+    const res = await report(6, { reason: 'perigoso' });
+    assert.equal(res.status, 201);
+    assert.equal(res.body.reported, true);
+    assert.equal(db.posts[0].hidden_at, null);
+    assert.equal(db.reports[0].fast_track, false, 'não usa a cota do perigoso');
+    assert.equal(db.reports[0].hid_post_at, null);
+    // Não consulta a cota de quem não participa.
+    assert.equal(db.queries.some((q) => /WHERE reporter_id = \$1 AND fast_track = true/.test(q.text)), false);
+    const list = await request('GET', '/api/communities/admin/hidden-posts', { token: tokenFor(ADMIN) });
+    assert.equal(list.status, 200);
+    assert.equal(list.body.posts.length, 0);
+    assert.equal(list.body.pending.length, 1);
+    const item = list.body.pending[0];
+    assert.equal(item.id, 10);
+    assert.equal(item.hidden, false);
+    assert.equal(item.priority, 'alta');
+    assert.deepEqual(item.reports.map((r) => r.reason), ['perigoso']);
+    // Sem quem denunciou e sem o id interno do autor.
+    assert.equal(JSON.stringify(list.body).includes('reporter_id'), false);
+    assert.equal('user_id' in item, false);
+  });
+
+  test('negado: 3 pessoas sem os 7 dias não escondem; quem participa segue as 3 pessoas', async () => {
+    for (const id of [5, 6, 7]) await report(id); // ninguém participa
+    assert.equal(db.posts[0].hidden_at, null);
+    for (const id of [8, 9]) { addMember(id); await report(id); }
+    assert.equal(db.posts[0].hidden_at, null, '2 que participam ainda não escondem');
+    addMember(11);
+    await report(11);
+    assert.notEqual(db.posts[0].hidden_at, null, 'a 3.ª pessoa que participa esconde');
+    // O alerta de repetição só marca as denúncias que contaram.
+    const marked = db.reports.filter((r) => r.hid_post_at != null).map((r) => r.reporter_id).sort((a, b) => a - b);
+    assert.deepEqual(marked, [8, 9, 11]);
+  });
+
+  test('quem participa (7 dias na área) continua escondendo na hora com «perigoso»', async () => {
+    db.areas.set(6, ['mente']); // sem ser membro, mas com os 7 dias
+    const res = await report(6, { reason: 'perigoso' });
+    assert.equal(res.status, 201);
+    assert.notEqual(db.posts[0].hidden_at, null);
+    assert.equal(db.posts[0].hidden_reason, 'perigoso');
+  });
+
+  test('fila do admin: alerta de repetição para quem denuncia 2 ou mais posts em 24 h, sem dizer quem', async () => {
+    db.posts.push({ id: 12, community_id: 3, user_id: AUTHOR, content: 'Outro', created_at: '2026-11-21T10:00:00Z', hidden_at: null, hidden_reason: null, restored_at: null });
+    await report(6, { postId: 10 });
+    const one = await request('GET', '/api/communities/admin/hidden-posts', { token: tokenFor(ADMIN) });
+    assert.equal(one.body.pending[0].repeat_reporter_alert, false);
+    await report(6, { postId: 12 });
+    const two = await request('GET', '/api/communities/admin/hidden-posts', { token: tokenFor(ADMIN) });
+    assert.equal(two.body.pending.length, 2);
+    assert.ok(two.body.pending.every((p) => p.repeat_reporter_alert === true));
+  });
+
+  test('com a trava ligada (constante true): sem os 7 dias, 403 participation_locked, nada gravado', async () => {
+    participationRules.REPORT_NEEDS_PARTICIPATION = true;
+    try {
+      const res = await report(6);
+      assert.equal(res.status, 403);
+      assert.equal(res.body.code, 'participation_locked');
+      assert.equal(res.body.days_left, 7);
+      assert.equal(db.reports.length, 0);
+      // Crise com a trava: a ajuda vem antes, nada gravado.
+      const crisis = await report(6, { details: 'sinto que sou um peso' });
+      assert.equal(crisis.status, 200);
+      assert.equal(crisis.body.crisis, true);
+      assert.equal(db.reports.length, 0);
+      db.areas.set(6, ['mente']);
+      const ok = await report(6);
+      assert.equal(ok.status, 201);
+    } finally {
+      participationRules.REPORT_NEEDS_PARTICIPATION = false;
+    }
   });
 
   test('negado: denunciar duas vezes o mesmo post (409)', async () => {
@@ -419,8 +518,8 @@ describe('comunidade: denúncia, post escondido e moderação', { concurrency: 1
     assert.equal(db.reports[0].details, null);
   });
 
-  test('crise com denúncia recusada (não membro): 200 com a ajuda e nada gravado', async () => {
-    const res = await report(6, { details: 'sinto que sou um peso' });
+  test('crise com denúncia recusada (post que não existe): 200 com a ajuda e nada gravado', async () => {
+    const res = await report(6, { postId: 999, details: 'sinto que sou um peso' });
     assert.equal(res.status, 200);
     assert.equal(res.body.reported, false);
     assert.equal(res.body.crisis, true);
@@ -435,7 +534,7 @@ describe('comunidade: denúncia, post escondido e moderação', { concurrency: 1
     const texts = db.queries.map((q) => q.text);
     const lock = texts.findIndex((t) => /FOR UPDATE/.test(t));
     const insert = texts.findIndex((t) => /^INSERT INTO community_post_reports/.test(t));
-    const count = texts.findIndex((t) => /GROUP BY reason/.test(t));
+    const count = texts.findIndex((t) => /GROUP BY reporter_id, reason/.test(t));
     assert.ok(lock >= 0 && lock < insert && insert < count);
   });
 

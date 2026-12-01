@@ -29,6 +29,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const { db } = require('../lib/db');
+const { canOpenMission, missionLimitBody } = require('../lib/mission-limit');
 const auth = require('../middleware/auth');
 const { makeAdultGate, ADULT_REQUIRED_CODE } = require('../lib/adult-gate');
 
@@ -330,6 +331,12 @@ router.post('/accept', auth, async (req, res) => {
         mine = mineRes.rows[0];
         if (!mine || mine.status !== 'active' || mine.paired === true) return fail(400, MSG.ownMissionInvalid);
       } else {
+        // Missão nova da pessoa: vale o limite de 3 ativas (lib/mission-limit;
+        // a linha dela já está travada no começo do aceite).
+        if (!(await canOpenMission(userId, client))) {
+          await client.query('ROLLBACK');
+          return res.status(409).json(missionLimitBody());
+        }
         // Missão nova com o mesmo desafio, sem os textos pessoais do dono.
         const created = await client.query(
           `INSERT INTO missions (user_id, title, category, level, mode, daily_minimum, proof_mode,

@@ -97,6 +97,11 @@ function connection() {
     if (/adult_confirmed_at/.test(text)) return { rows: [{ adult_confirmed: db.adult.has(Number(params[0])) }] };
     if (/^SELECT id FROM users WHERE id = \$1 FOR UPDATE$/.test(text)) { await lock(`user:${params[0]}`); return { rows: [{ id: params[0] }] }; }
 
+    // Limite de 3 missões ativas (lib/mission-limit): só as da própria pessoa.
+    if (/^SELECT COUNT\(\*\)::int AS total FROM missions WHERE user_id = \$1 AND status IN \('active', 'waiting'\)$/.test(text)) {
+      return { rows: [{ total: db.missions.filter((m) => m.user_id === Number(params[0]) && ['active', 'waiting'].includes(m.status)).length }] };
+    }
+
     // Criar
     if (/^SELECT id FROM missions WHERE id = \$1 AND user_id = \$2$/.test(text)) {
       const m = mission(params[0]);
@@ -316,6 +321,31 @@ describe('convite por link (Duo e Rival)', { concurrency: 1 }, () => {
     assert.equal(mine.fallback_plan, null);
     assert.equal(mine.mode, 'rival');
     assert.equal(mine.partner_id, 1);
+  });
+
+  // Decisão de 01/12: no máximo 3 missões ativas (só as da própria pessoa).
+  test('negado: Rival sem missão com 3 ativas: 409 mission_limit, nada criado nem usado', async () => {
+    for (const id of [701, 702, 703]) db.missions.push({ id, user_id: 7, partner_id: null, mode: 'solo', status: 'active', title: 'x', category: 'estudo', duration_days: 30 });
+    const { body } = await create(1, 100, 'rival');
+    const before = db.missions.length;
+    const res = await accept(7, body.token);
+    assert.equal(res.status, 409);
+    assert.equal(res.body.code, 'mission_limit');
+    assert.equal(res.body.error, 'Você já tem 3 missões ativas. Termine ou abandone uma para abrir outra.');
+    assert.equal(db.missions.length, before);
+    assert.equal(db.invites[0].used_at, null);
+    assert.equal(mission(100).partner_id, null);
+  });
+
+  test('limite: concluída não conta; Duo (missão de outra pessoa) não passa pelo limite', async () => {
+    for (const id of [701, 702]) db.missions.push({ id, user_id: 7, partner_id: null, mode: 'solo', status: 'active', title: 'x', category: 'estudo', duration_days: 30 });
+    db.missions.push({ id: 704, user_id: 7, partner_id: null, mode: 'solo', status: 'completed', title: 'x', category: 'estudo', duration_days: 30 });
+    const rival = await create(1, 100, 'rival');
+    assert.equal((await accept(7, rival.body.token)).status, 200, 'com 2 ativas + 1 concluída, abre a 3.ª');
+    resetDb();
+    for (const id of [701, 702, 703]) db.missions.push({ id, user_id: 7, partner_id: null, mode: 'solo', status: 'active', title: 'x', category: 'estudo', duration_days: 30 });
+    const duo = await create(1, 100, 'duo');
+    assert.equal((await accept(7, duo.body.token)).status, 200, 'Duo entra na missão do dono');
   });
 
   test('negado: o próprio convite, usado, vencido, cancelado e inexistente', async () => {

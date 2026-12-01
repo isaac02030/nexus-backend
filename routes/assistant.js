@@ -14,6 +14,11 @@ const Anthropic = AnthropicSDK.default || AnthropicSDK.Anthropic || AnthropicSDK
 const DEFAULT_ASSISTANT_MODEL = 'claude-haiku-5-5';
 const ALLOWED_ASSISTANT_MODELS = Object.freeze(['claude-haiku-5-5', 'claude-sonnet-5-5']);
 const ASSISTANT_MAX_TOKENS = 2000;
+// Onde o modelo roda (decisão de 01/12, privacidade): só nos EUA. Campo
+// inference_geo do corpo de POST /v1/messages, tipado no SDK 1.15.0; custa
+// 1,1x o preço padrão (platform.claude.com, «Data residency»). Fixo, sem
+// variável de ambiente: mudar exige PR e o sim do dono do projeto.
+const ASSISTANT_INFERENCE_GEO = 'us';
 
 // Filtro de crise antes da IA (decisão de 22/11): a pergunta e os campos
 // livres da missão que entram no prompt passam pelo mesmo classificador das
@@ -365,6 +370,7 @@ async function callModel(prompt) {
     message = await aiClient().messages.create({
       model,
       max_tokens: ASSISTANT_MAX_TOKENS,
+      inference_geo: ASSISTANT_INFERENCE_GEO,
       system: SYSTEM_PROMPT,
       messages: [{ role: 'user', content: prompt }],
       output_config: { effort: 'low' }

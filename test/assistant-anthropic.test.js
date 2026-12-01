@@ -82,7 +82,7 @@ describe('Grande Irmão no Claude (Anthropic)', { concurrency: 1 }, () => {
     delete process.env.ASSISTANT_MODEL;
   });
 
-  test('o pedido: Haiku 5.5, max_tokens 2000, system, 1 mensagem user, effort low, com sinal de tempo', async () => {
+  test('o pedido: Haiku 5.5, max_tokens 2000, system, 1 mensagem user, effort low, inference_geo us, com sinal de tempo', async () => {
     const res = await ask(nextUser++);
     assert.equal(res.body.source, 'ai');
     assert.equal(res.body.model, 'claude-haiku-5-5');
@@ -94,6 +94,7 @@ describe('Grande Irmão no Claude (Anthropic)', { concurrency: 1 }, () => {
     assert.equal(p.messages[0].role, 'user');
     assert.match(p.messages[0].content, /<pergunta>\nqual tênis serve para caminhar\?\n<\/pergunta>/);
     assert.deepEqual(p.output_config, { effort: 'low' });
+    assert.equal(p.inference_geo, 'us', 'processar só nos EUA (decisão de 01/12)');
     for (const proibido of ['temperature', 'top_p', 'top_k', 'thinking', 'tools']) assert.equal(proibido in p, false, proibido);
     assert.equal(p.messages.some((m) => m.role === 'assistant'), false, 'sem prefill');
   });

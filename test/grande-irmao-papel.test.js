@@ -166,7 +166,7 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
     assert.deepEqual(res.body, { saved: true, context: 'Faço um app; estou no básico.', message: 'Contexto guardado.' });
     const q = st.queries.find((item) => /^UPDATE missions m SET context/.test(item.text));
     assert.match(q.text, /WHERE m\.id = \$1 AND/);
-    assert.deepEqual(q.params, [7, 1, 'Faço um app; estou no básico.']);
+    assert.deepEqual(q.params, [7, 1, 'Faço um app; estou no básico.', false]);
     // Gravar não gasta: depois de gravar 2 vezes, só a resposta real da IA
     // conta (uma a menos, não três). Outra pessoa: o contador é por pessoa.
     st.mission.user_id = 32;

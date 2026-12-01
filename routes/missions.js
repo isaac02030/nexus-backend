@@ -11,6 +11,7 @@ const { parseArea, parseSubject } = require('../lib/community-access');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission } = require('../lib/mission-public');
 const { reserveContextSave, releaseContextSave, markContextSaved } = require('../lib/context-gate');
+const { clearEndedMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
 // de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).
@@ -30,6 +31,8 @@ const CONTEXT_NOT_TEXT_MESSAGE = 'O contexto precisa ser um texto. Escreva de no
 const CONTEXT_UNAVAILABLE_MESSAGE = 'Ainda não dá para guardar o contexto. Tente de novo mais tarde.';
 const CONTEXT_SAVED_MESSAGE = 'Contexto guardado.';
 const CONTEXT_LIMIT_MESSAGE = 'Você já atualizou o contexto 5 vezes hoje. Amanhã dá para mudar de novo.';
+const CONTEXT_ENDED_MESSAGE = 'Esta missão já terminou, então o contexto não é guardado. Para o Grande Irmão te acompanhar, comece uma missão nova.';
+const FINAL_STATUS_SQL = FINAL_MISSION_STATUSES.map((s) => `'${s}'`).join(', ');
 const CONTEXT_CRISIS_MESSAGE = 'O contexto não foi guardado. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
 
 // Vazio vira null (apaga o contexto). Não texto ou longo demais: erro.
@@ -503,13 +506,29 @@ router.patch('/:id/context', auth, async (req, res) => {
   }
   let saved = false;
   try {
+    // Missão terminada não guarda contexto novo (decisão de 01/12: o
+    // contexto sai no fim da missão). Esvaziar ($4) vale sempre.
+    const clearing = choice.value === null;
     const result = await db.query(
       `UPDATE missions m SET context = $3
        WHERE m.id = $1 AND ${missionParticipantWhere('m', '$2')}
+         AND ($4::boolean OR m.status NOT IN (${FINAL_STATUS_SQL}))
        RETURNING m.id, m.context`,
-      [missionId, userId, choice.value]
+      [missionId, userId, choice.value, clearing]
     );
-    if (!result.rows[0]) return res.status(404).json({ error: 'Missão não encontrada.' });
+    if (!result.rows[0]) {
+      if (!clearing) {
+        const ended = await db.query(
+          `SELECT 1 FROM missions m
+           WHERE m.id = $1 AND ${missionParticipantWhere('m', '$2')}
+             AND m.status IN (${FINAL_STATUS_SQL})
+           LIMIT 1`,
+          [missionId, userId]
+        );
+        if (ended.rows[0]) return res.status(409).json({ error: CONTEXT_ENDED_MESSAGE, code: 'mission_ended' });
+      }
+      return res.status(404).json({ error: 'Missão não encontrada.' });
+    }
     saved = true;
     // A próxima pergunta não pede o contexto de novo (sem loop).
     markContextSaved(userId, missionId);
@@ -592,6 +611,8 @@ router.post('/:id/abandon', auth, async (req, res) => {
     }
 
     if (await endLinkedMissionMatch(missionId, userId, { abandon: true })) {
+      // A missão de quem saiu virou 'abandoned': o contexto sai (01/12).
+      await clearEndedMissionContext(db, { missionId, userId });
       return res.json({ success: true, message: 'Saíste da missão. A outra pessoa continua em solo.' });
     }
 
@@ -607,6 +628,8 @@ router.post('/:id/abandon', auth, async (req, res) => {
          WHERE id = $1`,
         [missionId]
       );
+      // Missão encerrada: o contexto e o resumo do assistente saem (01/12).
+      await clearEndedMissionContext(db, { missionId, userId });
 
       return res.json({
         success: true,

@@ -133,7 +133,7 @@ function handle(sql, params = []) {
   const participation = answerParticipation(text, params, missionsFromAreas(db.areas),
     { reminder_time: '08:00', timezone: 'Europe/Lisbon' });
   if (participation) return participation;
-  if (/^SELECT (\*|id, slug) FROM communities WHERE slug = \$1$/.test(text)) {
+  if (/^SELECT (\*|id, slug|id, slug, area) FROM communities WHERE slug = \$1$/.test(text)) {
     return { rows: db.communities.filter((c) => c.slug === params[0]) };
   }
   if (/^SELECT cp\.id, cp\.user_id, \(to_jsonb\(cp\) ->> 'hidden_at'\) IS NOT NULL AS hidden FROM community_posts cp WHERE cp\.id = \$1 AND cp\.community_id = \$2$/.test(text)) {
@@ -310,7 +310,7 @@ describe('apoios, destaques e lista', { concurrency: 1 }, () => {
     assert.equal(res.body.area, 'mente');
     assert.equal(res.body.days_needed, 7);
     assert.equal(res.body.days_left, 7);
-    assert.equal(res.body.message, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 7.');
+    assert.equal(res.body.message, 'Para participar, comece uma missão de Mente e cumpra 7 dias.');
     assert.equal(inserts(), 0);
   });
 

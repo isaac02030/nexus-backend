@@ -73,6 +73,7 @@ test('Postgres: missão do rival não é da pessoa (mérito, post e rolagem); Du
   const app = express();
   app.use(express.json());
   app.use('/api/communities', require('../routes/communities'));
+  app.use('/api/missions', require('../routes/missions'));
   const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
   t.after(() => new Promise((r) => server.close(r)));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -194,9 +195,9 @@ test('Postgres: missão do rival não é da pessoa (mérito, post e rolagem); Du
   assert.equal(j21.status, 403);
   assert.equal(j21.body.code, 'participation_locked');
   assert.equal(j21.body.days_left, 1);
-  assert.equal(j21.body.message, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 1.');
+  assert.equal(j21.body.message, 'Para participar, cumpra 7 dias numa missão de Mente. Falta 1.');
   const page21 = await (await fetch(`${base}/api/communities/estudos`, { headers: as(21) })).json();
-  assert.deepEqual(page21.participation, { allowed: false, days_done: 6, days_needed: 7, days_left: 1, area: 'mente' });
+  assert.deepEqual(page21.participation, { allowed: false, days_done: 6, days_needed: 7, days_left: 1, area: 'mente', has_mission: true });
   assert.equal(page21.access.can_read_forum, true);
   assert.equal(page21.posts.length, 1, 'olhar continua livre');
 
@@ -222,4 +223,45 @@ test('Postgres: missão do rival não é da pessoa (mérito, post e rolagem); Du
   const members = (await q(`SELECT user_id FROM community_members cm JOIN communities c ON c.id = cm.community_id
                             WHERE c.slug = 'estudos' ORDER BY user_id`)).rows.map((r) => r.user_id);
   assert.deepEqual(members, [20]);
+
+  // ---- Denúncia (01/12): quem não participa não esconde sozinho; vai para a fila ----
+  const post20 = (await q(`SELECT cp.id FROM community_posts cp JOIN users u ON u.id = cp.user_id WHERE u.id = 20`)).rows[0].id;
+  const reportAs = async (id, reason) => (await fetch(`${base}/api/communities/estudos/posts/${post20}/report`, {
+    method: 'POST', headers: as(id), body: JSON.stringify({ reason })
+  })).status;
+  assert.equal(await reportAs(21, 'perigoso'), 201, 'quem tem 6 dias denuncia');
+  assert.equal(await reportAs(22, 'spam'), 201);
+  assert.equal(await reportAs(24, 'spam'), 201);
+  let hidden = (await q('SELECT hidden_at FROM community_posts WHERE id = $1', [post20])).rows[0].hidden_at;
+  assert.equal(hidden, null, '3 pessoas sem os 7 dias (uma com «perigoso») não escondem');
+  const fila = await (await fetch(`${base}/api/communities/admin/hidden-posts`, { headers: as(1) })).json();
+  assert.equal(fila.posts.length, 0);
+  assert.deepEqual(fila.pending.map((p) => [p.id, p.priority, p.reports.length, p.hidden]), [[post20, 'alta', 3, false]]);
+  assert.equal(JSON.stringify(fila).includes('reporter_id'), false);
+  // 25 participa (7 dias em Mente): «perigoso» esconde na hora; só a dele marca o alerta.
+  await q(`INSERT INTO users (id, username, email, password, adult_confirmed_at) VALUES (25,'p25','p25@exemplo.test','x',NOW())`);
+  await days(await areaMission(25, 'mente', 'active'), 25, [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(await reportAs(25, 'perigoso'), 201);
+  hidden = (await q('SELECT hidden_at, hidden_reason FROM community_posts WHERE id = $1', [post20])).rows[0];
+  assert.notEqual(hidden.hidden_at, null);
+  assert.equal(hidden.hidden_reason, 'perigoso');
+  const marked = (await q('SELECT reporter_id FROM community_post_reports WHERE post_id = $1 AND hid_post_at IS NOT NULL', [post20])).rows;
+  assert.deepEqual(marked.map((r) => r.reporter_id), [25]);
+
+  // ---- No máximo 3 missões ativas (01/12), com dois pedidos ao mesmo tempo ----
+  await q(`INSERT INTO users (id, username, email, password, adult_confirmed_at) VALUES (26,'p26','p26@exemplo.test','x',NOW())`);
+  await areaMission(26, 'mente', 'active');
+  await areaMission(26, 'corpo', 'active');
+  await areaMission(26, 'rotina', 'completed');
+  // Duo de outra pessoa em que 26 é parceira: não conta.
+  await q(`INSERT INTO missions (user_id, partner_id, title, category, mode, status) VALUES (25, 26, 't', 'c', 'parceiro', 'active')`);
+  const create = () => fetch(`${base}/api/missions`, { method: 'POST', headers: as(26), body: JSON.stringify({ title: 'Nova', category: 'estudo' }) })
+    .then(async (r) => ({ status: r.status, body: await r.json() }));
+  const both = await Promise.all([create(), create()]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [201, 409], 'só um passa do limite');
+  const refused = both.find((r) => r.status === 409).body;
+  assert.equal(refused.code, 'mission_limit');
+  assert.equal(refused.error, 'Você já tem 3 missões ativas. Termine ou abandone uma para abrir outra.');
+  const active26 = (await q(`SELECT COUNT(*)::int AS n FROM missions WHERE user_id = 26 AND status = 'active'`)).rows[0].n;
+  assert.equal(active26, 3);
 });

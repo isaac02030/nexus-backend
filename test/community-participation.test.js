@@ -24,21 +24,22 @@ function executorWith(missionsFor, clock = {}) {
 }
 
 describe('participar por mérito: a conta dos 7 dias', () => {
-  test('o número e o texto (esperando o sim do dono do projeto) ficam num lugar só', () => {
+  test('o número e as frases aprovadas (01/12) ficam num lugar só', () => {
     assert.equal(rules.PARTICIPATION_DAYS, 7);
     assert.equal(rules.participationLockedMessage('mente', 3), 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 3.');
     assert.equal(rules.participationLockedMessage('corpo', 7), 'Para participar, cumpra 7 dias numa missão de Corpo. Faltam 7.');
-    assert.equal(rules.participationLockedMessage('rotina', 1), 'Para participar, cumpra 7 dias numa missão de Rotina. Faltam 1.');
+    assert.equal(rules.participationLockedMessage('rotina', 1), 'Para participar, cumpra 7 dias numa missão de Rotina. Falta 1.');
+    assert.equal(rules.participationLockedMessage('mente', 7, false), 'Para participar, comece uma missão de Mente e cumpra 7 dias.');
   });
 
-  test('denúncia aberta por ora (constante fácil de trocar)', () => {
+  test('denúncia aberta a toda conta 18+ (decisão de 01/12; constante fácil de trocar)', () => {
     assert.equal(rules.REPORT_NEEDS_PARTICIPATION, false);
   });
 
   test('negado: 6 dias não participa; 7 participa; mais de 7 continua 0 faltando', () => {
-    assert.deepEqual(rules.participationFor(6, 'mente'), { allowed: false, days_done: 6, days_needed: 7, days_left: 1, area: 'mente' });
-    assert.deepEqual(rules.participationFor(7, 'mente'), { allowed: true, days_done: 7, days_needed: 7, days_left: 0, area: 'mente' });
-    assert.deepEqual(rules.participationFor(20, 'corpo'), { allowed: true, days_done: 20, days_needed: 7, days_left: 0, area: 'corpo' });
+    assert.deepEqual(rules.participationFor(6, 'mente'), { allowed: false, days_done: 6, days_needed: 7, days_left: 1, area: 'mente', has_mission: true });
+    assert.deepEqual(rules.participationFor(7, 'mente'), { allowed: true, days_done: 7, days_needed: 7, days_left: 0, area: 'mente', has_mission: true });
+    assert.deepEqual(rules.participationFor(20, 'corpo'), { allowed: true, days_done: 20, days_needed: 7, days_left: 0, area: 'corpo', has_mission: true });
   });
 
   test('negado: comunidade sem área ou área inválida nunca libera', () => {
@@ -57,8 +58,19 @@ describe('participar por mérito: a conta dos 7 dias', () => {
       area: 'rotina',
       days_done: 4,
       days_needed: 7,
-      days_left: 3
+      days_left: 3,
+      has_mission: true
     });
+  });
+
+  test('sem nenhuma missão da área: «comece uma missão»; com missão e 0 dias: «Faltam 7.»', async () => {
+    const none = await rules.participationOf(5, 'mente', executorWith(() => []));
+    assert.equal(none.has_mission, false);
+    assert.equal(rules.participationLockedBody(none).message, 'Para participar, comece uma missão de Mente e cumpra 7 dias.');
+    const zero = await rules.participationOf(5, 'mente', executorWith(() => [fakeMission(1, 0)]));
+    assert.equal(zero.has_mission, true);
+    assert.equal(zero.days_done, 0);
+    assert.equal(rules.participationLockedBody(zero).message, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 7.');
   });
 
   test('dias que contam numa missão: distintos, de 1 até o último dia', () => {

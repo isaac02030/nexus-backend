@@ -261,6 +261,30 @@ async function participationRefusal(userId, community) {
   return { status: 403, body: access.body };
 }
 
+// Denúncias que contam para ESCONDER (decisão de 01/12, «Sim nas 3»): só as
+// de quem participa da área (7 dias cumpridos). A de quem ainda não participa
+// fica gravada e vai para a fila do admin, mas não esconde sozinha (nem pelo
+// «perigoso») e não entra nas 3 pessoas. A conta é feita na hora de contar.
+// Comunidade sem área (antiga): todas contam, como antes.
+// rows: [{ reporter_id, reason, fast_track, total }]; known: Map id -> bool.
+async function countingReportRows(rows, community, executor, known) {
+  if (!isValidArea(community.area)) return rows;
+  const cache = new Map(known);
+  const counted = [];
+  for (const row of rows) {
+    const id = Number(row.reporter_id);
+    if (!cache.has(id)) cache.set(id, (await participationOf(id, community.area, executor)).allowed);
+    if (cache.get(id)) counted.push(row);
+  }
+  return counted;
+}
+
+// Quem denuncia participa da área? (comunidade sem área: sim, como antes).
+async function reporterParticipates(userId, community, executor) {
+  if (!isValidArea(community.area)) return true;
+  return (await participationOf(userId, community.area, executor)).allowed;
+}
+
 // O post é de quem pede? (is_mine). O user_id serve só dentro do servidor,
 // para saber o dono, filtrar escondidos e conferir apoios. Nunca sai na resposta.
 function isMine(authorId, userId) {
@@ -313,6 +337,40 @@ router.get('/admin/hidden-posts', auth, async (req, res) => {
        LIMIT 100`,
       [URGENT_REASON, REPEAT_ALERT_POSTS]
     );
+    // Fila de denúncias que ainda não esconderam o post (decisão de 01/12):
+    // a de quem não participa da área (sem os 7 dias) não esconde sozinha e
+    // vem para cá; as de quem participa e ainda não chegaram a 3 também.
+    // Só denúncias depois da última restauração. repeat_reporter_alert:
+    // alguém que denunciou este post denunciou 2 ou mais posts nas últimas
+    // 24 horas (sem dizer quem).
+    const pendingRes = await db.query(
+      `SELECT cp.id, cp.community_id, c.slug AS community_slug, cp.user_id,
+              u.username, cp.content, cp.created_at,
+              json_agg(json_build_object(
+                'reason', r.reason,
+                'details', r.details,
+                'created_at', r.created_at
+              ) ORDER BY r.created_at) AS reports,
+              bool_or(r.reason = $1) AS urgent,
+              bool_or((
+                SELECT COUNT(DISTINCT r4.post_id)
+                FROM community_post_reports r4
+                WHERE r4.reporter_id = r.reporter_id
+                  AND r4.created_at > NOW() - INTERVAL '24 hours'
+              ) >= $2) AS repeat_reporter_alert,
+              MIN(r.created_at) AS first_report_at
+       FROM community_posts cp
+       JOIN communities c ON c.id = cp.community_id
+       JOIN users u ON u.id = cp.user_id
+       JOIN community_post_reports r
+         ON r.post_id = cp.id
+        AND (cp.restored_at IS NULL OR r.created_at > cp.restored_at)
+       WHERE cp.hidden_at IS NULL
+       GROUP BY cp.id, c.slug, u.username
+       ORDER BY urgent DESC, first_report_at ASC
+       LIMIT 100`,
+      [URGENT_REASON, REPEAT_ALERT_POSTS]
+    );
     // Prioridade alta: alguma denúncia "perigoso" (saúde). Vêm primeiro.
     // repeat_reporter_alert: alguém que ajudou a esconder este post escondeu
     // 2 ou mais posts nas últimas 24 horas. Só o alerta, nunca quem é.
@@ -321,6 +379,12 @@ router.get('/admin/hidden-posts', auth, async (req, res) => {
         ...post,
         priority: urgent ? 'alta' : 'normal',
         hidden_reason_label: reasonLabel(post.hidden_reason)
+      })),
+      // Denunciados e ainda visíveis (o admin confere; apagar já existe).
+      pending: pendingRes.rows.map(({ urgent, user_id: _autor, first_report_at: _f, ...post }) => ({
+        ...post,
+        hidden: false,
+        priority: urgent ? 'alta' : 'normal'
       }))
     });
   } catch (err) {
@@ -899,7 +963,7 @@ async function supportTarget(req, res) {
     res.status(404).json({ error: REPORT_POST_NOT_FOUND_MESSAGE });
     return null;
   }
-  const commRes = await db.query('SELECT * FROM communities WHERE slug = $1', [req.params.slug]);
+  const commRes = await db.query('SELECT id, slug, area FROM communities WHERE slug = $1', [req.params.slug]);
   const community = commRes.rows[0];
   if (!community) {
     res.status(404).json({ error: 'Comunidade não encontrada.' });
@@ -1290,10 +1354,11 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
     const community = commRes.rows[0];
     if (!community) return refuse(404, { error: 'Comunidade não encontrada.' });
 
-    // Denunciar (decisão de 30/11, ainda esperando o dono do projeto):
-    // por ora ABERTO a quem lê (18+), sem ser membro e sem os 7 dias, para
-    // ninguém ficar sem como avisar de um post ruim. Com a constante em true,
-    // pede os 7 dias da área (lib/community-participation.js).
+    // Denunciar (decisão de 01/12, «Sim nas 3»): ABERTO a toda conta 18+,
+    // sem ser membro e sem os 7 dias, para ninguém ficar sem como avisar de
+    // um post ruim. A de quem ainda não participa não esconde sozinha: vai
+    // para a fila do admin (countingReportRows). Com a constante em true,
+    // pediria os 7 dias da área (lib/community-participation.js).
     if (participationRules.REPORT_NEEDS_PARTICIPATION) {
       const refusal = await participationRefusal(userId, community);
       if (refusal) return refuse(refusal.status, refusal.body);
@@ -1328,8 +1393,11 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
 
     // "perigoso" esconde sozinho só dentro da cota de 3 por pessoa em 24
     // horas. Fora da cota, a denúncia vale como comum (entra nas 3 pessoas).
+    // Quem ainda não participa (sem os 7 dias): a denúncia vale, mas não
+    // esconde sozinha nem usa a cota do «perigoso».
+    const participates = await reporterParticipates(userId, community, client);
     let fastTrack = false;
-    if (reason === URGENT_REASON) {
+    if (reason === URGENT_REASON && participates) {
       const quotaRes = await client.query(
         `SELECT COUNT(*) AS total
          FROM community_post_reports
@@ -1356,27 +1424,29 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
     if (!post.hidden_at) {
       const since = post.restored_at || null;
       const countRes = await client.query(
-        `SELECT reason, fast_track, COUNT(*) AS total
+        `SELECT reporter_id, reason, fast_track, COUNT(*) AS total
          FROM community_post_reports
          WHERE post_id = $1
            AND ($2::timestamptz IS NULL OR created_at > $2::timestamptz)
-         GROUP BY reason, fast_track`,
+         GROUP BY reporter_id, reason, fast_track`,
         [postId, since]
       );
-      if (shouldHide(countRes.rows)) {
+      const counted = await countingReportRows(countRes.rows, community, client, [[Number(userId), participates]]);
+      if (shouldHide(counted)) {
         await client.query(
           `UPDATE community_posts
            SET hidden_at = NOW(), hidden_reason = $2
            WHERE id = $1 AND hidden_at IS NULL`,
-          [postId, pickHiddenReason(countRes.rows)]
+          [postId, pickHiddenReason(counted)]
         );
         // Marca as denúncias que contaram, para o alerta do admin.
         await client.query(
           `UPDATE community_post_reports
            SET hid_post_at = NOW()
            WHERE post_id = $1
-             AND ($2::timestamptz IS NULL OR created_at > $2::timestamptz)`,
-          [postId, since]
+             AND ($2::timestamptz IS NULL OR created_at > $2::timestamptz)
+             AND reporter_id = ANY($3::int[])`,
+          [postId, since, counted.map((r) => Number(r.reporter_id))]
         );
       }
     }
@@ -1637,10 +1707,11 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
     const community = commRes.rows[0];
     if (!community) return refuse(404, { error: 'Comunidade não encontrada.' });
 
-    // Denunciar (decisão de 30/11, ainda esperando o dono do projeto):
-    // por ora ABERTO a quem lê (18+), sem ser membro e sem os 7 dias, para
-    // ninguém ficar sem como avisar de um post ruim. Com a constante em true,
-    // pede os 7 dias da área (lib/community-participation.js).
+    // Denunciar (decisão de 01/12, «Sim nas 3»): ABERTO a toda conta 18+,
+    // sem ser membro e sem os 7 dias, para ninguém ficar sem como avisar de
+    // um post ruim. A de quem ainda não participa não esconde sozinha: vai
+    // para a fila do admin (countingReportRows). Com a constante em true,
+    // pediria os 7 dias da área (lib/community-participation.js).
     if (participationRules.REPORT_NEEDS_PARTICIPATION) {
       const refusal = await participationRefusal(userId, community);
       if (refusal) return refuse(refusal.status, refusal.body);
@@ -1668,8 +1739,11 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
       return refuse(400, { error: COMMENT_OWN_REPORT_MESSAGE });
     }
 
+    // Quem ainda não participa (sem os 7 dias): a denúncia vale, mas não
+    // esconde sozinha nem usa a cota do «perigoso».
+    const participates = await reporterParticipates(userId, community, client);
     let fastTrack = false;
-    if (reason === URGENT_REASON) {
+    if (reason === URGENT_REASON && participates) {
       const quotaRes = await client.query(
         `SELECT COUNT(*) AS total FROM community_comment_reports
          WHERE reporter_id = $1 AND fast_track = true
@@ -1694,26 +1768,28 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
     if (!comment.hidden_at) {
       const since = comment.restored_at || null;
       const countRes = await client.query(
-        `SELECT reason, fast_track, COUNT(*) AS total
+        `SELECT reporter_id, reason, fast_track, COUNT(*) AS total
          FROM community_comment_reports
          WHERE comment_id = $1
            AND ($2::timestamptz IS NULL OR created_at > $2::timestamptz)
-         GROUP BY reason, fast_track`,
+         GROUP BY reporter_id, reason, fast_track`,
         [commentId, since]
       );
-      if (shouldHide(countRes.rows)) {
+      const counted = await countingReportRows(countRes.rows, community, client, [[Number(userId), participates]]);
+      if (shouldHide(counted)) {
         await client.query(
           `UPDATE community_comments
            SET hidden_at = NOW(), hidden_reason = $2
            WHERE id = $1 AND hidden_at IS NULL`,
-          [commentId, pickHiddenReason(countRes.rows)]
+          [commentId, pickHiddenReason(counted)]
         );
         await client.query(
           `UPDATE community_comment_reports
            SET hid_comment_at = NOW()
            WHERE comment_id = $1
-             AND ($2::timestamptz IS NULL OR created_at > $2::timestamptz)`,
-          [commentId, since]
+             AND ($2::timestamptz IS NULL OR created_at > $2::timestamptz)
+             AND reporter_id = ANY($3::int[])`,
+          [commentId, since, counted.map((r) => Number(r.reporter_id))]
         );
       }
     }
@@ -1750,7 +1826,7 @@ async function commentSupportTarget(req, res) {
     res.status(404).json({ error: COMMENT_NOT_FOUND_MESSAGE });
     return null;
   }
-  const commRes = await db.query('SELECT * FROM communities WHERE slug = $1', [req.params.slug]);
+  const commRes = await db.query('SELECT id, slug, area FROM communities WHERE slug = $1', [req.params.slug]);
   const community = commRes.rows[0];
   if (!community) {
     res.status(404).json({ error: 'Comunidade não encontrada.' });

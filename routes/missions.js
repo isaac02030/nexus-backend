@@ -10,6 +10,7 @@ const { validateMissionWeekdays } = require('../lib/mission-days');
 const { parseArea, parseSubject } = require('../lib/community-access');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission } = require('../lib/mission-public');
+const { canOpenMission, missionLimitBody } = require('../lib/mission-limit');
 const { reserveContextSave, releaseContextSave, markContextSaved } = require('../lib/context-gate');
 const { clearEndedMissionContext, clearLeftDuoMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
 
@@ -265,9 +266,23 @@ router.post('/', auth, async (req, res) => {
     return res.status(400).json({ error: contextChoice.error, code: contextChoice.code });
   }
 
+  let client;
+  let committed = false;
   try {
     await healPairedMissionParticipants();
     await healWaitingSoloMissions();
+
+    // No máximo 3 missões ativas (decisão de 01/12, lib/mission-limit.js).
+    // A linha da pessoa fica travada até o fim: dois pedidos ao mesmo tempo
+    // não passam do limite.
+    client = await db.connect();
+    await client.query('BEGIN');
+    await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    if (!(await canOpenMission(userId, client))) {
+      await client.query('ROLLBACK');
+      committed = true;
+      return res.status(409).json(missionLimitBody());
+    }
 
     const requestedMode = ['parceiro', 'rival'].includes(mode) ? mode : 'solo';
     // A coluna mission_weekdays vem da migração 004. Só entra no INSERT
@@ -302,7 +317,7 @@ router.post('/', auth, async (req, res) => {
       extraParams.push(contextChoice.value);
       extraValues.push(`$${14 + extraParams.length}`);
     }
-    const result = await db.query(
+    const result = await client.query(
       `INSERT INTO missions (
          user_id, title, category, level, mode, match_preference, description,
          daily_minimum, commitment_window, why_it_matters, fallback_plan, proof_mode,
@@ -343,13 +358,17 @@ router.post('/', auth, async (req, res) => {
 
     const now = new Date();
     const endsAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-    const activated = await db.query(
+    const activated = await client.query(
       `UPDATE missions
        SET status = 'active', started_at = $1, ends_at = $2
        WHERE id = $3
        RETURNING *`,
       [now, endsAt, result.rows[0].id]
     );
+    await client.query('COMMIT');
+    committed = true;
+    client.release();
+    client = null;
 
     let mission = activated.rows[0];
     const matchingEnabled = isMatchingEnabled();
@@ -385,6 +404,13 @@ router.post('/', auth, async (req, res) => {
       });
     }
     res.status(500).json({ error: 'Erro ao criar missao.' });
+  } finally {
+    if (client) {
+      if (!committed) {
+        try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
+      }
+      client.release();
+    }
   }
 });
 

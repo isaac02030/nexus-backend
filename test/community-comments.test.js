@@ -90,7 +90,7 @@ function handle(sql, params = []) {
   if (participation) return participation;
 
   if (/^SELECT \* FROM communities WHERE slug = \$1/i.test(text)
-      || /^SELECT id, slug FROM communities WHERE slug = \$1/i.test(text)) {
+      || /^SELECT id, slug(, area)? FROM communities WHERE slug = \$1/i.test(text)) {
     const c = db.communities.find((item) => item.slug === params[0]);
     return { rows: c ? [{ ...c }] : [] };
   }
@@ -188,20 +188,13 @@ function handle(sql, params = []) {
     return { rows: [{ id: db.reports.length }], rowCount: 1 };
   }
 
-  if (/FROM community_comment_reports WHERE comment_id = \$1 AND/i.test(text) && /GROUP BY reason, fast_track/i.test(text)) {
+  // Uma linha por denúncia (1 por pessoa e comentário), com quem denunciou.
+  if (/FROM community_comment_reports WHERE comment_id = \$1 AND/i.test(text) && /GROUP BY reporter_id, reason, fast_track/i.test(text)) {
     maybeMissing(text);
     const since = params[1];
-    const counts = new Map();
-    for (const r of db.reports) {
-      if (r.comment_id !== Number(params[0])) continue;
-      if (since != null && !(r.created_at > since)) continue;
-      const key = `${r.reason}|${r.fast_track}`;
-      counts.set(key, (counts.get(key) || 0) + 1);
-    }
-    const rows = [...counts].map(([key, total]) => {
-      const [reason, fastTrack] = key.split('|');
-      return { reason, fast_track: fastTrack === 'true', total: String(total) };
-    });
+    const rows = db.reports
+      .filter((r) => r.comment_id === Number(params[0]) && (since == null || r.created_at > since))
+      .map((r) => ({ reporter_id: r.reporter_id, reason: r.reason, fast_track: r.fast_track, total: '1' }));
     return { rows };
   }
 
@@ -221,6 +214,7 @@ function handle(sql, params = []) {
     for (const r of db.reports) {
       if (r.comment_id !== Number(params[0])) continue;
       if (params[1] != null && !(r.created_at > params[1])) continue;
+      if (!params[2].includes(r.reporter_id)) continue;
       r.hid_comment_at = ++db.clock;
       n += 1;
     }
@@ -437,7 +431,7 @@ describe('comentários nos posts da comunidade', { concurrency: 1 }, () => {
     assert.equal(res.body.area, 'mente');
     assert.equal(res.body.days_done, 0);
     assert.equal(res.body.days_left, 7);
-    assert.equal(res.body.message, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 7.');
+    assert.equal(res.body.message, 'Para participar, comece uma missão de Mente e cumpra 7 dias.');
     assert.equal(res.body.community_area, 'mente');
     assert.equal(insertedComment(), false);
 
@@ -474,6 +468,17 @@ describe('comentários nos posts da comunidade', { concurrency: 1 }, () => {
     });
     assert.equal(res.status, 201);
     assert.equal(insertedReport(), true);
+  });
+
+  test('negado: «perigoso» de quem não participa não esconde o comentário sozinho', async () => {
+    db.areas.delete(LEITOR); // sem os 7 dias, sem ser membro
+    const res = await request('POST', `${caminho}/${COMENTARIO_ID}/report`, {
+      token: tokenFor(LEITOR), body: { reason: 'perigoso' }
+    });
+    assert.equal(res.status, 201);
+    assert.equal(db.comments[0].hidden_at, null);
+    assert.equal(db.reports[0].fast_track, false);
+    assert.equal(db.reports[0].hid_comment_at, null);
   });
 
   test('sem migração 018: 503 calmo, sem 500', async () => {

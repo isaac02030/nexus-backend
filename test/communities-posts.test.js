@@ -413,7 +413,7 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     assert.equal(res.body.days_done, 6);
     assert.equal(res.body.days_needed, 7);
     assert.equal(res.body.days_left, 1);
-    assert.equal(res.body.message, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 1.');
+    assert.equal(res.body.message, 'Para participar, cumpra 7 dias numa missão de Mente. Falta 1.');
     assert.equal(res.body.error, res.body.message);
     assert.equal(res.body.community_area, 'mente');
     assert.equal(insertedPost(), false);
@@ -478,7 +478,8 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     assert.equal(res.status, 403);
     assert.equal(res.body.code, 'participation_locked');
     assert.equal(res.body.days_done, 0);
-    assert.equal(res.body.message, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 7.');
+    assert.equal(res.body.message, 'Para participar, comece uma missão de Mente e cumpra 7 dias.');
+    assert.equal(res.body.has_mission, false);
     assert.equal(insertedPost(), false);
   });
 
@@ -660,8 +661,8 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     assert.equal(res.body.access.can_read_forum, true);
     assert.equal(res.body.access.can_post_forum, false);
     assert.equal(res.body.access.post_code, 'participation_locked');
-    assert.equal(res.body.access.post_requirement, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 7.');
-    const expected = { allowed: false, days_done: 0, days_needed: 7, days_left: 7, area: 'mente' };
+    assert.equal(res.body.access.post_requirement, 'Para participar, comece uma missão de Mente e cumpra 7 dias.');
+    const expected = { allowed: false, days_done: 0, days_needed: 7, days_left: 7, area: 'mente', has_mission: false };
     assert.deepEqual(res.body.access.participation, expected);
     assert.deepEqual(res.body.participation, expected);
     assert.equal(res.body.posts.length, 1);

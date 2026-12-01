@@ -232,11 +232,11 @@ describe('Maratona da comunidade', { concurrency: 1 }, () => {
     assert.ok(Array.isArray(list.body.marathons));
     assert.equal(list.body.can_join, false);
     assert.equal(list.body.can_create, false);
-    assert.deepEqual(list.body.participation, { allowed: false, days_done: 0, days_needed: 7, days_left: 7, area: 'mente' });
+    assert.deepEqual(list.body.participation, { allowed: false, days_done: 0, days_needed: 7, days_left: 7, area: 'mente', has_mission: false });
     const res = await call('POST', '/api/community-missions/foco/40/join', { token: tokenFor(2) });
     assert.equal(res.status, 403);
     assert.equal(res.body.code, 'participation_locked');
-    assert.equal(res.body.message, 'Para participar, cumpra 7 dias numa missão de Mente. Faltam 7.');
+    assert.equal(res.body.message, 'Para participar, comece uma missão de Mente e cumpra 7 dias.');
     assert.equal(wrote('community_mission_participants'), false);
   });
 

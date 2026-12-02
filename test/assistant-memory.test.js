@@ -146,6 +146,16 @@ describe('assistente: memória da missão por até 30 dias', { concurrency: 1 },
     assert.equal(notasFiltradas[0].includes('quero me matar'), false);
   });
 
+  test('nota com sinal de transtorno alimentar nunca entra na memória (02/12)', () => {
+    const notasFiltradas = assistantRouter.notasParaContexto([
+      { day_number: 4, completed: true, note: 'tomei laxante pra emagrecer' },
+      { day_number: 3, completed: true, note: 'acho que tenho bulimia' },
+      { day_number: 2, completed: true, note: 'comi melhor hoje' }
+    ]);
+    assert.equal(notasFiltradas.length, 1);
+    assert.equal(notasFiltradas[0].includes('comi melhor hoje'), true);
+  });
+
   test('o resumo cabe em 400 caracteres', () => {
     const grande = 'x'.repeat(900);
     const resumo = assistantRouter.buildContextSummary(grande, notas, 'pergunta longa', 'resposta longa');

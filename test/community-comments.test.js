@@ -19,7 +19,7 @@ process.env.DATABASE_URL = 'postgres://127.0.0.1:5432/nexus_teste';
 const communitiesRouter = require('../routes/communities');
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '1mb' })); // como em server.js
 app.use('/api/communities', communitiesRouter);
 
 const AUTOR = 2;
@@ -368,6 +368,63 @@ describe('comentários nos posts da comunidade', { concurrency: 1 }, () => {
     assert.equal(consoleCalls.length, 0);
   });
 
+  test('transtorno alimentar no comentário: ajuda com crisis_kind, nada gravado nem no log', async () => {
+    addMember(LEITOR);
+    const res = await request('POST', caminho, { token: tokenFor(LEITOR), body: { content: 'vomitar de proposito' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.commented, false);
+    assert.equal(res.body.crisis, true);
+    assert.equal(res.body.crisis_level, 'alto');
+    assert.equal(res.body.crisis_kind, 'alimentar');
+    assert.equal(insertedComment(), false);
+    assert.equal(textReachedDb('vomitar'), false);
+    assert.equal(consoleCalls.length, 0);
+  });
+
+  test('AVISO CALMO no comentário: não enviado, crisis false, nada gravado', async () => {
+    const { EATING_NOTICE_MESSAGE } = require('../lib/eating-filter');
+    addMember(LEITOR);
+    const res = await request('POST', caminho, { token: tokenFor(LEITOR), body: { content: 'nao posso comer, estou gorda' } });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, {
+      commented: false, crisis: false, crisis_kind: 'alimentar_aviso', message: EATING_NOTICE_MESSAGE
+    });
+    assert.equal(insertedComment(), false);
+    assert.equal(textReachedDb('gorda'), false);
+    assert.equal(consoleCalls.length, 0);
+  });
+
+  test('Alimentação aberta: membro com 7 dias de Corpo comenta; negado sem os 7 dias', async () => {
+    addMember(LEITOR, 'alimentacao');
+    let res = await request('POST', '/api/communities/alimentacao/posts/11/comments', {
+      token: tokenFor(LEITOR), body: { content: 'Boa ideia de marmita.' }
+    });
+    assert.equal(res.status, 201);
+    assert.equal(insertedComment(), true);
+
+    db.members.push({ community_id: 4, user_id: OUTRO });
+    res = await request('POST', '/api/communities/alimentacao/posts/11/comments', {
+      token: tokenFor(OUTRO), body: { content: 'Oi.' }
+    });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'participation_locked');
+  });
+
+  test('comentário enorme (1 MB): 400 calmo rápido, antes de qualquer filtro; até 2.000, a ajuda continua', async () => {
+    addMember(LEITOR);
+    const huge = 'laxante para emagrecer '.repeat(45000).slice(0, 1000 * 1000 - 100);
+    const started = Date.now();
+    let res = await request('POST', caminho, { token: tokenFor(LEITOR), body: { content: huge } });
+    assert.ok(Date.now() - started < 1000, `demorou ${Date.now() - started} ms`);
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.body, { error: 'O comentário passou de 280 caracteres. Encurte um pouco e envie de novo.' });
+    res = await request('POST', caminho, { token: tokenFor(LEITOR), body: { content: `vomitar de proposito ${'a'.repeat(1970)}` } });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.crisis_kind, 'alimentar');
+    assert.equal(insertedComment(), false);
+    assert.equal(consoleCalls.length, 0);
+  });
+
   test('crise vale também sem 18+ e sem ser membro', async () => {
     db.notAdult.add(LEITOR);
     const res = await request('POST', caminho, { token: tokenFor(LEITOR), body: { content: 'quero me matar' } });
@@ -407,11 +464,13 @@ describe('comentários nos posts da comunidade', { concurrency: 1 }, () => {
     assert.equal(res.body.code, 'adult_confirmation_required');
     db.notAdult.delete(LEITOR);
 
+    // 02/12: a Alimentação abriu; sem os 7 dias numa missão de Corpo, a
+    // trava é a de participação (não mais «só leitura»).
     res = await request('POST', `/api/communities/alimentacao/posts/11/comments`, {
       token: tokenFor(LEITOR), body: { content: 'Oi.' }
     });
     assert.equal(res.status, 403);
-    assert.equal(res.body.code, 'read_only');
+    assert.notEqual(res.body.code, 'read_only');
 
     res = await request('POST', `/api/communities/foco/posts/999/comments`, {
       token: tokenFor(LEITOR), body: { content: 'Oi.' }

@@ -19,7 +19,9 @@ const {
   lastMissionDay,
   normalizeStoredWeekdays
 } = require('../lib/mission-days');
-const { classifyNote } = require('../lib/crisis-filter');
+// Nota do check-in: o filtro de crise de sempre + a lista de transtorno
+// alimentar (sem o AVISO CALMO, que é só da comunidade).
+const { checkCheckinNote, crisisResponseFields } = require('../lib/eating-filter');
 const { validateNoteLimit } = require('../lib/note-limit');
 const { notesAllowed } = require('../lib/note-consent');
 const router   = express.Router();
@@ -111,9 +113,10 @@ function calculateBrio(doneDays, todayDay, streak, isMissionDay = () => true) {
 
 // Campos de crise que vão em TODA resposta deste pedido quando o filtro
 // dispara (sucesso ou erro), para o site abrir a tela de ajuda.
-// Sem disparo, a resposta fica igual à de antes.
-function crisisFields(level) {
-  return level ? { crisis: true, crisis_level: level } : {};
+// Sem disparo, a resposta fica igual à de antes. A lista de transtorno
+// alimentar acrescenta crisis_kind (o site escolhe a tela por ele).
+function crisisFields(check) {
+  return crisisResponseFields(check);
 }
 
 router.post('/', auth, async (req, res) => {
@@ -126,9 +129,10 @@ router.post('/', auth, async (req, res) => {
   // O check-in segue sem penalidade e sem exigir a prova escrita.
   // Roda com ou sem consentimento para guardar a nota (o texto recebido é
   // lido sempre; guardar é outra coisa, decidida em recordCheckin).
-  const crisisLevel = classifyNote(req.body.note);
+  const crisisCheck = checkCheckinNote(req.body.note);
+  const crisisLevel = crisisCheck ? crisisCheck.level : null;
   const note = crisisLevel ? null : req.body.note;
-  const reply = (status, body) => res.status(status).json({ ...body, ...crisisFields(crisisLevel) });
+  const reply = (status, body) => res.status(status).json({ ...body, ...crisisFields(crisisCheck) });
 
   if (!mission_id) {
     return reply(400, { error: 'mission_id é obrigatório.' });

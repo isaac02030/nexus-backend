@@ -3,6 +3,7 @@ const AnthropicSDK = require('@anthropic-ai/sdk');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { classifyNote } = require('../lib/crisis-filter');
+const { checkCheckinNote } = require('../lib/eating-filter');
 const { missionDayContext, isFreeDay } = require('../lib/mission-today');
 const { dayKey, consumeContextSaved } = require('../lib/context-gate');
 
@@ -171,11 +172,11 @@ function dadoDoPrompt(valor, vazio) {
 
 // A memória guarda o começo (fatos antigos, como as palavras do dia 2) e o
 // fim (o que aconteceu agora). Nada de crise entra: as notas já são filtradas
-// antes de virar contexto.
+// antes de virar contexto (também pela lista de transtorno alimentar).
 function notasParaContexto(checkins) {
   if (!Array.isArray(checkins)) return [];
   return checkins
-    .filter(item => item && item.completed && item.note && item.note.trim() && !classifyNote(item.note))
+    .filter(item => item && item.completed && item.note && item.note.trim() && !checkCheckinNote(item.note))
     .slice(0, ASSISTANT_CONTEXT_NOTES)
     .map(item => 'Dia ' + item.day_number + ': ' + item.note.trim().replace(/\s+/g, ' ').slice(0, 80));
 }

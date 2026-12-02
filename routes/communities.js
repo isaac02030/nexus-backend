@@ -7,6 +7,9 @@ const express  = require('express');
 const { db } = require('../lib/db');
 const auth     = require('../middleware/auth');
 const { classifyNote } = require('../lib/crisis-filter');
+// Posts e comentários: o filtro de crise de sempre + a lista de transtorno
+// alimentar (decisão de 27/11, revisão do profissional em 02/12).
+const { checkCommunityText, crisisResponseFields, noticeResponseFields } = require('../lib/eating-filter');
 const { NOTE_MAX_CHARS, noteLength } = require('../lib/note-limit');
 const { ensureAdmin } = require('../lib/admin');
 const { makeAdultGate, adultRequiredBody } = require('../lib/adult-gate');
@@ -1203,12 +1206,16 @@ router.post('/:slug/posts', auth, async (req, res) => {
   // Filtro de crise antes de tudo, o mesmo do check-in. Se dispara, o post
   // não é gravado, o texto não vai para log nem para a IA, e a resposta
   // leva crisis + crisis_level para o site abrir a tela de ajuda.
-  const crisisLevel = typeof content === 'string' ? classifyNote(content) : null;
-  if (crisisLevel) {
+  // Lista de transtorno alimentar: a resposta leva também crisis_kind; o
+  // AVISO CALMO não publica, não é crise (crisis: false) e só leva o código.
+  const crisisCheck = typeof content === 'string' ? checkCommunityText(content) : null;
+  if (crisisCheck && crisisCheck.level === 'aviso') {
+    return res.status(200).json({ posted: false, ...noticeResponseFields() });
+  }
+  if (crisisCheck) {
     return res.status(200).json({
       posted: false,
-      crisis: true,
-      crisis_level: crisisLevel,
+      ...crisisResponseFields(crisisCheck),
       message: POST_CRISIS_MESSAGE
     });
   }
@@ -1577,12 +1584,15 @@ router.post('/:slug/posts/:postId/comments', auth, async (req, res) => {
 
   // Filtro antes de qualquer validação ou gravação: sem texto no banco,
   // sem texto em log, sem ida para a IA. A tela abre a ajuda com crisis.
-  const crisisLevel = typeof content === 'string' ? classifyNote(content) : null;
-  if (crisisLevel) {
+  // Mesma lista de transtorno alimentar e mesmo AVISO CALMO dos posts.
+  const crisisCheck = typeof content === 'string' ? checkCommunityText(content) : null;
+  if (crisisCheck && crisisCheck.level === 'aviso') {
+    return res.status(200).json({ commented: false, ...noticeResponseFields() });
+  }
+  if (crisisCheck) {
     return res.status(200).json({
       commented: false,
-      crisis: true,
-      crisis_level: crisisLevel,
+      ...crisisResponseFields(crisisCheck),
       message: COMMENT_CRISIS_MESSAGE
     });
   }

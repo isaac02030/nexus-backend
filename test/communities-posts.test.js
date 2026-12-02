@@ -545,34 +545,60 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     assert.equal(res.body.code, 'community_without_area');
   });
 
-  test('só leitura: ligado só na Alimentação (decisão de 27/11)', () => {
+  // 02/12: a lista de transtorno alimentar foi revisada pelo profissional e a
+  // Alimentação abriu. Segue a regra dos 7 dias, como as outras.
+  test('só leitura: lista vazia, a Alimentação está aberta (02/12)', () => {
     const { READ_ONLY_COMMUNITY_SLUGS, isReadOnlyCommunity } = require('../lib/community-access');
-    assert.deepEqual(READ_ONLY_COMMUNITY_SLUGS, ['alimentacao']);
-    assert.equal(isReadOnlyCommunity('alimentacao'), true);
+    assert.deepEqual(READ_ONLY_COMMUNITY_SLUGS, []);
+    assert.equal(isReadOnlyCommunity('alimentacao'), false);
     assert.equal(isReadOnlyCommunity('corrida'), false);
   });
 
-  test('negado: postar na Alimentação, mesmo com missão ativa de Corpo: 403 read_only, nada gravado', async () => {
+  test('Alimentação: membro com 7 dias numa missão de Corpo posta (201)', async () => {
     makeMember(2, { areas: ['corpo'], communityId: 8 });
     const res = await request('POST', '/api/communities/alimentacao/posts', {
       token: tokenFor(2), body: { content: 'uma dica de almoço' }
     });
+    assert.equal(res.status, 201);
+    assert.equal(insertedPost(), true);
+    assert.equal(db.posts[0].community_id, 8);
+  });
+
+  test('negado: Alimentação sem os 7 dias numa missão de Corpo: 403 participation_locked, nada gravado', async () => {
+    makeMember(2, { areas: ['mente'], communityId: 8 });
+    const res = await request('POST', '/api/communities/alimentacao/posts', {
+      token: tokenFor(2), body: { content: 'uma dica de almoço' }
+    });
     assert.equal(res.status, 403);
-    assert.equal(res.body.code, 'read_only');
-    assert.equal(res.body.error, 'Os posts aqui abrem em breve. Por enquanto, dá para ler.');
+    assert.equal(res.body.code, 'participation_locked');
+    assert.equal(res.body.area, 'corpo');
     assert.equal(insertedPost(), false);
   });
 
-  test('ler a Alimentação funciona (com e sem missão), sem poder postar', async () => {
+  test('negado: Alimentação, quem não é membro não posta, mesmo com os 7 dias', async () => {
+    db.activeAreas.set(2, ['corpo']);
+    const res = await request('POST', '/api/communities/alimentacao/posts', {
+      token: tokenFor(2), body: { content: 'uma dica de almoço' }
+    });
+    assert.equal(res.status, 403);
+    assert.notEqual(res.body.code, 'read_only');
+    assert.equal(insertedPost(), false);
+  });
+
+  test('ler a Alimentação funciona; postar só com os 7 dias', async () => {
     db.posts.push({ id: 1, community_id: 8, user_id: 9, content: 'dica antiga' });
     makeMember(2, { areas: ['corpo'], communityId: 8 });
+    makeMember(5, { areas: ['mente'], communityId: 8 });
+    const can = {};
     for (const user of [2, 5]) {
       const res = await request('GET', '/api/communities/alimentacao', { token: tokenFor(user) });
       assert.equal(res.status, 200);
       assert.equal(res.body.access.can_read_forum, true);
-      assert.equal(res.body.access.can_post_forum, false);
+      assert.notEqual(res.body.access.post_code, 'read_only');
       assert.equal(res.body.posts.length, 1);
+      can[user] = res.body.access.can_post_forum;
     }
+    assert.deepEqual(can, { 2: true, 5: false });
   });
 
   test('outra comunidade de Corpo continua aberta para posts', async () => {
@@ -813,6 +839,86 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     });
     assert.equal(res.body.crisis, true);
     assert.equal(insertedPost(), false);
+  });
+
+  // ---------- Lista de transtorno alimentar (02/12) ----------
+  test('transtorno alimentar ALTO: não grava, crisis_kind alimentar, nada no banco nem no log', async () => {
+    makeMember(1, { areas: ['corpo'], communityId: 8 });
+    const res = await request('POST', '/api/communities/alimentacao/posts', {
+      token: tokenFor(1), body: { content: 'tomei laxante pra emagrecer' }
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.posted, false);
+    assert.equal(res.body.crisis, true);
+    assert.equal(res.body.crisis_level, 'alto');
+    assert.equal(res.body.crisis_kind, 'alimentar');
+    assert.equal(res.body.post, undefined);
+    assert.equal(insertedPost(), false);
+    assert.equal(textReachedDb('laxante'), false);
+    assert.equal(JSON.stringify(res.body).includes('laxante'), false);
+    assert.equal(consoleCalls.length, 0);
+  });
+
+  test('transtorno alimentar vale em TODAS as comunidades e para quem não é membro', async () => {
+    makeMember(1);
+    for (const [user, slug] of [[1, 'foco'], [9, 'corrida']]) {
+      const res = await request('POST', `/api/communities/${slug}/posts`, {
+        token: tokenFor(user), body: { content: 'thinspo' }
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.crisis, true);
+      assert.equal(res.body.crisis_level, 'medio');
+      assert.equal(res.body.crisis_kind, 'alimentar_suave');
+    }
+    assert.equal(insertedPost(), false);
+    assert.equal(textReachedDb('thinspo'), false);
+  });
+
+  test('outra pessoa: tela suave (alimentar_outra), nada publicado nem guardado', async () => {
+    makeMember(1, { areas: ['corpo'], communityId: 8 });
+    const res = await request('POST', '/api/communities/alimentacao/posts', {
+      token: tokenFor(1), body: { content: 'minha prima tem bulimia e estou preocupada' }
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.crisis_kind, 'alimentar_outra');
+    assert.equal(res.body.crisis_level, 'medio');
+    assert.equal(insertedPost(), false);
+    assert.equal(textReachedDb('prima'), false);
+    assert.equal(consoleCalls.length, 0);
+  });
+
+  test('AVISO CALMO: post não publicado, crisis false, só o código; nada no banco nem no log', async () => {
+    const { EATING_NOTICE_MESSAGE } = require('../lib/eating-filter');
+    makeMember(1, { areas: ['corpo'], communityId: 8 });
+    const res = await request('POST', '/api/communities/alimentacao/posts', {
+      token: tokenFor(1), body: { content: 'nao posso comer doce, vou engordar' }
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, {
+      posted: false, crisis: false, crisis_kind: 'alimentar_aviso', message: EATING_NOTICE_MESSAGE
+    });
+    assert.equal(insertedPost(), false);
+    assert.equal(textReachedDb('engordar'), false);
+    assert.equal(consoleCalls.length, 0);
+  });
+
+  test('negado (não dispara): hábito do dia a dia na Alimentação é publicado normalmente', async () => {
+    makeMember(1, { areas: ['corpo'], communityId: 8 });
+    const res = await request('POST', '/api/communities/alimentacao/posts', {
+      token: tokenFor(1), body: { content: 'quero cortar acucar e comer mais legumes' }
+    });
+    assert.equal(res.status, 201);
+    assert.equal(res.body.crisis, undefined);
+    assert.equal(res.body.crisis_kind, undefined);
+    assert.equal(insertedPost(), true);
+  });
+
+  test('crise de sempre: resposta igual à de antes (sem crisis_kind)', async () => {
+    makeMember(1);
+    const res = await request('POST', '/api/communities/foco/posts', {
+      token: tokenFor(1), body: { content: 'sinto que sou um peso' }
+    });
+    assert.deepEqual(Object.keys(res.body).sort(), ['crisis', 'crisis_level', 'message', 'posted']);
   });
 
   test('crise num post longo demais ainda mostra a ajuda', async () => {

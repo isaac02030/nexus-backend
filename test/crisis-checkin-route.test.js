@@ -213,6 +213,58 @@ describe('filtro de crise na rota de check-in', { concurrency: 1 }, () => {
     assertNowhere('saida');
   });
 
+  // ---------- Lista de transtorno alimentar (02/12) ----------
+  test('transtorno alimentar na nota: check-in conta, nota não gravada, crisis_kind', async () => {
+    const res = await post({ mission_id: 10, note: 'ha tres dias que nao como' });
+
+    assert.equal(res.status, 201);
+    assert.equal(res.body.crisis, true);
+    assert.equal(res.body.crisis_level, 'alto');
+    assert.equal(res.body.crisis_kind, 'alimentar');
+    assert.equal(res.body.checkin.note, null);
+    assert.equal(db.checkins[0].note, null);
+    assertNowhere('nao como');
+    assert.deepEqual(logged, []);
+  });
+
+  test('1.ª pessoa e outra pessoa na nota: tela suave, nota não gravada', async () => {
+    for (const [note, kind] of [['acho que tenho bulimia', 'alimentar_suave'],
+      ['minha prima tem bulimia e estou preocupada', 'alimentar_outra']]) {
+      resetDb();
+      db.missions.set(10, missionRow());
+      const res = await post({ mission_id: 10, note });
+      assert.equal(res.status, 201);
+      assert.equal(res.body.crisis_level, 'medio');
+      assert.equal(res.body.crisis_kind, kind);
+      assert.equal(db.checkins[0].note, null);
+      assertNowhere('bulimia');
+    }
+    assert.deepEqual(logged, []);
+  });
+
+  test('AVISO CALMO não existe na nota: «não posso comer, vou engordar» é gravada como sempre', async () => {
+    const res = await post({ mission_id: 10, note: 'nao posso comer, vou engordar' });
+
+    assert.equal(res.status, 201);
+    assert.equal('crisis' in res.body, false);
+    assert.equal('crisis_kind' in res.body, false);
+    assert.equal(db.checkins[0].note, 'nao posso comer, vou engordar');
+  });
+
+  test('negado (não dispara): nota de hábito é gravada sem campos de crise', async () => {
+    const res = await post({ mission_id: 10, note: 'fiz jejum intermitente hoje e comi melhor' });
+
+    assert.equal(res.status, 201);
+    assert.equal('crisis' in res.body, false);
+    assert.equal(db.checkins[0].note, 'fiz jejum intermitente hoje e comi melhor');
+  });
+
+  test('crise de sempre na nota: resposta sem crisis_kind (igual à de antes)', async () => {
+    const res = await post({ mission_id: 10, note: 'nao vejo saida' });
+    assert.equal(res.body.crisis_level, 'medio');
+    assert.equal('crisis_kind' in res.body, false);
+  });
+
   test('dia difícil sem confirmar o mínimo: 400, nada gravado, mas o sinal de ajuda vai', async () => {
     const res = await post({ mission_id: 10, difficult: true, note: 'quero morrer' });
 

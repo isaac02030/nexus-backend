@@ -136,6 +136,7 @@ if (require.main === module) {
   const { closeDb } = require('./lib/db');
   const { stopReminderScheduler } = require('./routes/notifications');
   const { createShutdown } = require('./lib/shutdown');
+  const { installUnhandledRejectionHandler } = require('./lib/unhandled-rejection');
 
   const server = app.listen(PORT, () => {
     console.log(`🔥 Nexus API a correr em http://localhost:${PORT}`);
@@ -144,6 +145,10 @@ if (require.main === module) {
   const shutdown = createShutdown({ server, closeDb, stopTimers: stopReminderScheduler });
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
+  // Promessa rejeitada sem catch: registra só o código ou o nome do erro
+  // (nunca texto de pessoa) e encerra de forma ordenada, com saída 1, para o
+  // provedor reiniciar. Sem processo vivo em estado incerto.
+  installUnhandledRejectionHandler({ shutdown });
 }
 
 module.exports = app;

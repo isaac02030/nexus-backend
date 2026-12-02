@@ -7,7 +7,7 @@ const express = require('express');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { classifyNote } = require('../lib/crisis-filter');
-const { NOTE_MAX_CHARS, noteLength, validateNoteLimit } = require('../lib/note-limit');
+const { NOTE_MAX_CHARS, noteLength, validateNoteLimit, tooLongToFilter } = require('../lib/note-limit');
 const { messagesAllowedSql } = require('../lib/notification-preferences');
 const { sendNotification } = require('./notifications');
 const { endMatchInTransaction } = require('./missions');
@@ -160,6 +160,9 @@ router.post('/', auth, async (req, res) => {
   const { mission_id, content } = req.body || {};
   const userId = req.user.userId;
 
+  // Texto enorme já é seguro aqui: o filtro só lê os primeiros 1.000
+  // caracteres (regra de antes, com teste: crise no começo de um texto
+  // enorme ainda mostra a ajuda). Por isso esta rota não usa o teto de 2.000.
   const tooBig = typeof content === 'string' && noteLength(content) > MESSAGE_HARD_MAX_CHARS;
 
   // Antes de qualquer consulta ao banco (e antes da checagem de duplicata):
@@ -369,6 +372,8 @@ router.post('/:messageId/report', auth, async (req, res) => {
   const userId = req.user.userId;
   const { reason, details } = req.body || {};
 
+  // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
+  if (tooLongToFilter(details)) return res.status(400).json({ error: MREPORT_DETAILS_TOO_LONG_MESSAGE });
   const crisisLevel = typeof details === 'string' ? classifyNote(details) : null;
   const refuse = (status, payload) => {
     if (crisisLevel) {

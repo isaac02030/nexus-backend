@@ -1321,6 +1321,8 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
   const userId = req.user.userId;
   const { reason, details } = req.body || {};
 
+  // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
+  if (tooLongToFilter(details)) return res.status(400).json({ error: REPORT_DETAILS_TOO_LONG_MESSAGE });
   const crisisLevel = typeof details === 'string' ? classifyNote(details) : null;
   const refuse = (status, payload) => {
     if (crisisLevel) {
@@ -1683,6 +1685,8 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
   const userId = req.user.userId;
   const { reason, details } = req.body || {};
 
+  // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
+  if (tooLongToFilter(details)) return res.status(400).json({ error: COMMENT_DETAILS_TOO_LONG_MESSAGE });
   const crisisLevel = typeof details === 'string' ? classifyNote(details) : null;
   const refuse = (status, payload) => {
     if (crisisLevel) {
@@ -1940,6 +1944,16 @@ router.post('/', auth, async (req, res) => {
   const name = optionalText(req.body?.name);
   const topic = optionalText(req.body?.category);
   const description = optionalText(req.body?.description);
+
+  // Texto enorme: o 400 de cada campo antes de qualquer filtro.
+  for (const [field, error, code] of [
+    [req.body?.name, CREATE_NAME_MESSAGE, 'invalid_name'],
+    [req.body?.category, CREATE_TOPIC_MESSAGE, 'invalid_topic'],
+    [req.body?.description, CREATE_DESCRIPTION_MESSAGE, 'invalid_description'],
+    [icon, CREATE_ICON_MESSAGE, 'invalid_icon']
+  ]) {
+    if (tooLongToFilter(field)) return res.status(400).json({ error, code });
+  }
 
   // Crise primeiro: nada é gravado e o texto não vai para log nem para o banco.
   for (const field of [req.body?.name, req.body?.category, req.body?.description, icon]) {

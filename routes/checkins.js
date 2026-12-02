@@ -22,7 +22,7 @@ const {
 // Nota do check-in: o filtro de crise de sempre + a lista de transtorno
 // alimentar (sem o AVISO CALMO, que é só da comunidade).
 const { checkCheckinNote, crisisResponseFields } = require('../lib/eating-filter');
-const { validateNoteLimit } = require('../lib/note-limit');
+const { validateNoteLimit, tooLongToFilter, NOTE_TOO_LONG_MESSAGE } = require('../lib/note-limit');
 const { notesAllowed } = require('../lib/note-consent');
 const router   = express.Router();
 
@@ -129,6 +129,8 @@ router.post('/', auth, async (req, res) => {
   // O check-in segue sem penalidade e sem exigir a prova escrita.
   // Roda com ou sem consentimento para guardar a nota (o texto recebido é
   // lido sempre; guardar é outra coisa, decidida em recordCheckin).
+  // Nota enorme: o 400 de «frase longa» antes de qualquer filtro (nada gravado).
+  if (tooLongToFilter(req.body.note)) return res.status(400).json({ error: NOTE_TOO_LONG_MESSAGE });
   const crisisCheck = checkCheckinNote(req.body.note);
   const crisisLevel = crisisCheck ? crisisCheck.level : null;
   const note = crisisLevel ? null : req.body.note;

@@ -19,7 +19,7 @@ process.env.DATABASE_URL = 'postgres://127.0.0.1:5432/nexus_teste';
 const communitiesRouter = require('../routes/communities');
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '1mb' })); // como em server.js
 app.use('/api/communities', communitiesRouter);
 
 const AUTOR = 2;
@@ -408,6 +408,21 @@ describe('comentários nos posts da comunidade', { concurrency: 1 }, () => {
     });
     assert.equal(res.status, 403);
     assert.equal(res.body.code, 'participation_locked');
+  });
+
+  test('comentário enorme (1 MB): 400 calmo rápido, antes de qualquer filtro; até 2.000, a ajuda continua', async () => {
+    addMember(LEITOR);
+    const huge = 'laxante para emagrecer '.repeat(45000).slice(0, 1000 * 1000 - 100);
+    const started = Date.now();
+    let res = await request('POST', caminho, { token: tokenFor(LEITOR), body: { content: huge } });
+    assert.ok(Date.now() - started < 1000, `demorou ${Date.now() - started} ms`);
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.body, { error: 'O comentário passou de 280 caracteres. Encurte um pouco e envie de novo.' });
+    res = await request('POST', caminho, { token: tokenFor(LEITOR), body: { content: `vomitar de proposito ${'a'.repeat(1970)}` } });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.crisis_kind, 'alimentar');
+    assert.equal(insertedComment(), false);
+    assert.equal(consoleCalls.length, 0);
   });
 
   test('crise vale também sem 18+ e sem ser membro', async () => {

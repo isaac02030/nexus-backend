@@ -16,7 +16,7 @@ const communitiesRouter = require('../routes/communities');
 const communityMissionsRouter = require('../routes/community-missions');
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '1mb' })); // como em server.js
 app.use('/api/communities', communitiesRouter);
 
 // Banco simulado: só o necessário para comunidades, membros e posts.
@@ -911,6 +911,47 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     assert.equal(res.body.crisis, undefined);
     assert.equal(res.body.crisis_kind, undefined);
     assert.equal(insertedPost(), true);
+  });
+
+  test('texto enorme (1 MB): 400 calmo rápido, antes de qualquer filtro, nada gravado', async () => {
+    makeMember(1, { areas: ['corpo'], communityId: 8 });
+    const huge = 'laxante para emagrecer '.repeat(45000).slice(0, 1000 * 1000 - 100);
+    const started = Date.now();
+    const res = await request('POST', '/api/communities/alimentacao/posts', { token: tokenFor(1), body: { content: huge } });
+    assert.ok(Date.now() - started < 1000, `demorou ${Date.now() - started} ms`);
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.body, { error: 'O post passou de 280 caracteres. Encurte um pouco e envie de novo.' });
+    assert.equal(insertedPost(), false);
+    assert.equal(consoleCalls.length, 0);
+  });
+
+  test('texto enorme sem 18+: o portão não passa o texto pelo filtro (403 rápido, sem travar)', async () => {
+    db.notAdult.add(1);
+    const huge = 'laxante para emagrecer '.repeat(45000).slice(0, 1000 * 1000 - 100);
+    const started = Date.now();
+    const res = await request('POST', '/api/communities/alimentacao/posts', { token: tokenFor(1), body: { content: huge } });
+    assert.ok(Date.now() - started < 1000, `demorou ${Date.now() - started} ms`);
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'adult_confirmation_required');
+    assert.equal(insertedPost(), false);
+  });
+
+  test('teto de 2.000: até o teto nada muda (a crise ainda mostra a ajuda); acima, 400', async () => {
+    makeMember(1, { areas: ['corpo'], communityId: 8 });
+    const atCap = `tomei laxante pra emagrecer ${'a'.repeat(2000)}`.slice(0, 2000);
+    let res = await request('POST', '/api/communities/alimentacao/posts', { token: tokenFor(1), body: { content: atCap } });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.crisis_kind, 'alimentar');
+    // Emoji conta 1: 2.000 emojis (4.000 unidades) ainda estão no teto.
+    res = await request('POST', '/api/communities/alimentacao/posts', {
+      token: tokenFor(1), body: { content: `quero me matar ${'🙂'.repeat(1985)}` }
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.crisis, true);
+    res = await request('POST', '/api/communities/alimentacao/posts', { token: tokenFor(1), body: { content: `${atCap}a` } });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.crisis, undefined);
+    assert.equal(insertedPost(), false);
   });
 
   test('crise de sempre: resposta igual à de antes (sem crisis_kind)', async () => {

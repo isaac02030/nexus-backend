@@ -189,6 +189,45 @@ describe('lista de transtorno alimentar: campos da resposta', () => {
   });
 });
 
+describe('desempenho: texto grande não trava (revisão do PR 66)', () => {
+  // Cada frase repetida até 100 kB, sem pontuação. Antes, «laxante para
+  // emagrecer» repetido levava segundos (proximidade O(n²)).
+  const UNITS = ['laxante para emagrecer ', 'laxante x x x x x para emagrecer ', 'vomito ', 'para emagrecer ',
+    'passei dias sem comer gripe ', 'minha amiga ana ', 'nao posso comer gorda ', 'nao posso comer x x x x x gorda ',
+    'tenho muito mesmo de verdade comer nao posso ', 'ela toma laxante para emagrecer '];
+  const big = unit => unit.repeat(Math.ceil(100000 / unit.length)).slice(0, 100000);
+
+  test('100 kB no filtro novo em menos de 200 ms', () => {
+    classifyEating(big(UNITS[0]), { notice: true }); // aquece
+    for (const unit of UNITS) {
+      const text = big(unit);
+      for (const notice of [true, false]) {
+        // O melhor de 3 medidas: tira o ruído de outros testes rodando juntos
+        // (o O(n²) antigo levava segundos, muito acima do teto).
+        let best = Infinity;
+        for (let run = 0; run < 3; run++) {
+          const started = process.hrtime.bigint();
+          classifyEating(text, { notice });
+          best = Math.min(best, Number(process.hrtime.bigint() - started) / 1e6);
+        }
+        assert.ok(best < 200, `${unit.trim()} (${notice}): ${best.toFixed(0)} ms`);
+      }
+    }
+  });
+
+  test('o teto das rotas fica antes de qualquer filtro', () => {
+    const { tooLongToFilter, FILTER_MAX_CHARS } = require('../lib/note-limit');
+    assert.equal(FILTER_MAX_CHARS, 2000);
+    assert.equal(tooLongToFilter('a'.repeat(2000)), false);
+    assert.equal(tooLongToFilter('a'.repeat(2001)), true);
+    assert.equal(tooLongToFilter('🙂'.repeat(2000)), false);
+    assert.equal(tooLongToFilter('🙂'.repeat(2001)), true);
+    assert.equal(tooLongToFilter('a'.repeat(1000 * 1000)), true);
+    assert.equal(tooLongToFilter(null), false);
+    assert.equal(tooLongToFilter(42), false);
+  });
+});
+
 // ---------- Regressão do filtro de sempre ----------
 // Nada que passava deixa de passar e nada que disparava deixa de disparar:
 // em todas as frases dos testes de crise e em todas as frases das tabelas

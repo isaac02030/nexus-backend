@@ -10,7 +10,7 @@ const { classifyNote } = require('../lib/crisis-filter');
 // Posts e comentários: o filtro de crise de sempre + a lista de transtorno
 // alimentar (decisão de 27/11, revisão do profissional em 02/12).
 const { checkCommunityText, crisisResponseFields, noticeResponseFields } = require('../lib/eating-filter');
-const { NOTE_MAX_CHARS, noteLength } = require('../lib/note-limit');
+const { NOTE_MAX_CHARS, noteLength, tooLongToFilter } = require('../lib/note-limit');
 const { ensureAdmin } = require('../lib/admin');
 const { makeAdultGate, adultRequiredBody } = require('../lib/adult-gate');
 const {
@@ -1208,6 +1208,8 @@ router.post('/:slug/posts', auth, async (req, res) => {
   // leva crisis + crisis_level para o site abrir a tela de ajuda.
   // Lista de transtorno alimentar: a resposta leva também crisis_kind; o
   // AVISO CALMO não publica, não é crise (crisis: false) e só leva o código.
+  // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
+  if (tooLongToFilter(content)) return res.status(400).json({ error: POST_TOO_LONG_MESSAGE });
   const crisisCheck = typeof content === 'string' ? checkCommunityText(content) : null;
   if (crisisCheck && crisisCheck.level === 'aviso') {
     return res.status(200).json({ posted: false, ...noticeResponseFields() });
@@ -1585,6 +1587,8 @@ router.post('/:slug/posts/:postId/comments', auth, async (req, res) => {
   // Filtro antes de qualquer validação ou gravação: sem texto no banco,
   // sem texto em log, sem ida para a IA. A tela abre a ajuda com crisis.
   // Mesma lista de transtorno alimentar e mesmo AVISO CALMO dos posts.
+  // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
+  if (tooLongToFilter(content)) return res.status(400).json({ error: COMMENT_TOO_LONG_MESSAGE });
   const crisisCheck = typeof content === 'string' ? checkCommunityText(content) : null;
   if (crisisCheck && crisisCheck.level === 'aviso') {
     return res.status(200).json({ commented: false, ...noticeResponseFields() });

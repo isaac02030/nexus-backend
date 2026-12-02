@@ -14,7 +14,7 @@ const checkinsRouter = require('../routes/checkins');
 const { errorHandler } = require('../lib/error-handler');
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '1mb' })); // como em server.js
 app.use('/api/checkins', checkinsRouter);
 app.use(errorHandler);
 
@@ -257,6 +257,24 @@ describe('filtro de crise na rota de check-in', { concurrency: 1 }, () => {
     assert.equal(res.status, 201);
     assert.equal('crisis' in res.body, false);
     assert.equal(db.checkins[0].note, 'fiz jejum intermitente hoje e comi melhor');
+  });
+
+  test('nota enorme (1 MB): 400 calmo rápido, antes de qualquer filtro, nada gravado', async () => {
+    const huge = 'laxante para emagrecer '.repeat(45000).slice(0, 1000 * 1000 - 100);
+    const started = Date.now();
+    const res = await post({ mission_id: 10, note: huge });
+    assert.ok(Date.now() - started < 1000, `demorou ${Date.now() - started} ms`);
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.body, { error: 'A frase passou de 280 caracteres. Encurte um pouco e envie de novo.' });
+    assert.equal(db.checkins.length, 0);
+    assert.deepEqual(logged, []);
+  });
+
+  test('nota até 2.000 com crise: a ajuda continua como antes', async () => {
+    const res = await post({ mission_id: 10, note: `quero morrer ${'a'.repeat(1980)}` });
+    assert.equal(res.status, 201);
+    assert.equal(res.body.crisis, true);
+    assert.equal(db.checkins[0].note, null);
   });
 
   test('crise de sempre na nota: resposta sem crisis_kind (igual à de antes)', async () => {

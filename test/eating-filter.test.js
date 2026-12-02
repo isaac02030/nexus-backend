@@ -166,7 +166,12 @@ describe('lista de transtorno alimentar: campos da resposta', () => {
     assert.deepEqual(crisisResponseFields(NOTICE), {});
   });
 
-  test('AVISO CALMO: não é crise e só leva o código e a frase provisória', () => {
+  test('AVISO CALMO: frase aprovada em 02/12, palavra por palavra', () => {
+    assert.equal(EATING_NOTICE_MESSAGE, 'Esta comunidade é sobre hábito e comida do dia a dia. '
+      + 'Sem metas de peso, sem jejum longo, sem fotos de corpo. Se a comida está pesando, toque em Ajuda.');
+  });
+
+  test('AVISO CALMO: não é crise e só leva o código e a frase aprovada', () => {
     assert.deepEqual(noticeResponseFields(), {
       crisis: false, crisis_kind: 'alimentar_aviso', message: EATING_NOTICE_MESSAGE
     });

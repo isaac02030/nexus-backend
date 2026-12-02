@@ -18,7 +18,8 @@ process.env.NODE_ENV = 'test';
 
 const { classifyNote } = require('../lib/crisis-filter');
 const { classifyEating } = require('../lib/eating-filter');
-const { safeReason, installUnhandledRejectionLog } = require('../lib/unhandled-rejection');
+const { safeReason, installUnhandledRejectionHandler } = require('../lib/unhandled-rejection');
+const { createShutdown } = require('../lib/shutdown');
 
 const app = express();
 app.use(express.json({ limit: '1mb' })); // como em server.js
@@ -178,13 +179,94 @@ describe('promessa rejeitada sem tratamento', () => {
     assert.equal(safeReason(null), 'erro');
   });
 
-  test('o processo não cai e o log não tem o texto', () => {
-    const handlers = {};
+  // Desligamento de verdade (lib/shutdown.js) com servidor, banco, lembretes
+  // e exit falsos: prova a ordem e a saída 1, para o provedor reiniciar.
+  function fakeShutdown({ closeDbFails = false, serverHangs = false, timeoutMs = 10000 } = {}) {
+    const steps = [];
+    const exits = [];
     const lines = [];
+    const log = { log: (...args) => lines.push(args.join(' ')), error: (...args) => lines.push(args.join(' ')) };
+    const server = {
+      close(callback) {
+        steps.push('server.close');
+        if (!serverHangs) setImmediate(() => callback());
+      }
+    };
+    const shutdown = createShutdown({
+      server,
+      closeDb: async () => {
+        steps.push('closeDb');
+        if (closeDbFails) throw Object.assign(new Error('senha errada do banco'), { code: '28P01' });
+      },
+      stopTimers: () => steps.push('stopTimers'),
+      exit: code => exits.push(code),
+      log,
+      timeoutMs
+    });
+    return { shutdown, steps, exits, lines, log };
+  }
+
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+
+  test('registra o código, encerra em ordem e sai com 1; o log não tem o texto', async () => {
+    const { shutdown, steps, exits, lines, log } = fakeShutdown();
+    const handlers = {};
     const proc = { on: (event, fn) => { handlers[event] = fn; } };
-    installUnhandledRejectionLog({ proc, log: { error: (...args) => lines.push(args.join(' ')) } });
+    installUnhandledRejectionHandler({ proc, log, shutdown, exit: () => { throw new Error('não devia sair direto'); } });
     assert.equal(typeof handlers.unhandledRejection, 'function');
-    handlers.unhandledRejection(new RangeError('minha nota secreta'));
-    assert.deepEqual(lines, ['Promessa rejeitada sem tratamento: RangeError']);
+    handlers.unhandledRejection(new RangeError('minha nota secreta: quero morrer'));
+    // Uma segunda rejeição não começa outro desligamento.
+    handlers.unhandledRejection(Object.assign(new Error('outra nota'), { code: '42P01' }));
+    await tick();
+    await tick();
+    assert.deepEqual(steps, ['stopTimers', 'server.close', 'closeDb']);
+    assert.deepEqual(exits, [1]);
+    const all = lines.join('\n');
+    assert.ok(all.includes('RangeError'));
+    assert.equal(/nota|secreta|morrer/.test(all), false, all);
+  });
+
+  test('sai com 1 mesmo se o banco falhar ao fechar (e o log não tem a mensagem do erro)', async () => {
+    const { shutdown, exits, lines, log } = fakeShutdown({ closeDbFails: true });
+    const handlers = {};
+    installUnhandledRejectionHandler({ proc: { on: (e, fn) => { handlers[e] = fn; } }, log, shutdown });
+    handlers.unhandledRejection(new TypeError('texto'));
+    await tick();
+    await tick();
+    assert.deepEqual(exits, [1]);
+    assert.equal(lines.join(' ').includes('senha'), false);
+  });
+
+  test('com o servidor travado, o limite de tempo encerra com 1', async () => {
+    const { shutdown, steps, exits, log } = fakeShutdown({ serverHangs: true, timeoutMs: 20 });
+    const handlers = {};
+    installUnhandledRejectionHandler({ proc: { on: (e, fn) => { handlers[e] = fn; } }, log, shutdown });
+    handlers.unhandledRejection(new Error('x'));
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.deepEqual(steps, ['stopTimers', 'server.close']);
+    assert.deepEqual(exits, [1]);
+  });
+
+  test('sem desligamento passado, sai direto com 1', () => {
+    const handlers = {};
+    const exits = [];
+    installUnhandledRejectionHandler({
+      proc: { on: (e, fn) => { handlers[e] = fn; } }, log: { error() {} }, exit: code => exits.push(code)
+    });
+    handlers.unhandledRejection(new Error('x'));
+    assert.deepEqual(exits, [1]);
+  });
+
+  test('server.js liga o registro com o desligamento limpo', () => {
+    const source = require('fs').readFileSync(require('path').join(__dirname, '..', 'server.js'), 'utf8');
+    assert.match(source, /installUnhandledRejectionHandler\(\{ shutdown \}\)/);
+  });
+
+  test('SIGTERM continua saindo com 0 (o código mínimo só vale para o erro)', async () => {
+    const { shutdown, exits } = fakeShutdown();
+    shutdown('SIGTERM');
+    await tick();
+    await tick();
+    assert.deepEqual(exits, [0]);
   });
 });

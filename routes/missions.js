@@ -60,8 +60,8 @@ const PROOF_INVALID_MESSAGE = 'Escolha um modo de prova da lista.';
 
 // Teto de proteção (2.000, lib/note-limit.js) antes do filtro de crise.
 // Assunto e contexto usam a frase de «longo demais» que já existe. Os outros
-// campos do contrato não tinham limite nem frase: esta é PROVISÓRIA,
-// esperando o sim do dono do projeto.
+// campos do contrato não tinham limite nem frase: esta foi aprovada pelo
+// dono do projeto em 02/12.
 const MISSION_TEXT_TOO_LONG_MESSAGE = 'Um dos textos da missão ficou longo demais. Encurte um pouco e envie de novo.';
 function missionTooLong(body) {
   if (!body || typeof body !== 'object') return null;

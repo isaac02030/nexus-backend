@@ -24,6 +24,7 @@ const { db } = require('../lib/db');
 const auth     = require('../middleware/auth');
 const { makeAdultGate } = require('../lib/adult-gate');
 const { classifyNote } = require('../lib/crisis-filter');
+const { tooLongToFilter } = require('../lib/note-limit');
 const { isReadOnlyCommunity, READ_ONLY_MESSAGE } = require('../lib/community-access');
 const { participationOf, participationLockedBody } = require('../lib/community-participation');
 const router   = express.Router();
@@ -209,6 +210,10 @@ router.get('/:slug', auth, async (req, res) => {
 router.post('/:slug', auth, async (req, res) => {
   const userId = req.user.userId;
   const body = req.body || {};
+
+  // Texto enorme: o 400 de cada campo antes de qualquer filtro.
+  if (tooLongToFilter(body.title)) return res.status(400).json({ error: T.title, code: 'invalid_title' });
+  if (tooLongToFilter(body.description)) return res.status(400).json({ error: T.minimum, code: 'invalid_minimum' });
 
   // Crise primeiro: nada é gravado; o texto não vai para o banco nem para o log.
   for (const field of [body.title, body.description]) {

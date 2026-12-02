@@ -136,6 +136,10 @@ if (require.main === module) {
   const { closeDb } = require('./lib/db');
   const { stopReminderScheduler } = require('./routes/notifications');
   const { createShutdown } = require('./lib/shutdown');
+  const { installUnhandledRejectionLog } = require('./lib/unhandled-rejection');
+  // Uma promessa rejeitada sem catch não derruba mais o servidor; o log leva
+  // só o código ou o nome do erro, nunca texto de pessoa.
+  installUnhandledRejectionLog();
 
   const server = app.listen(PORT, () => {
     console.log(`🔥 Nexus API a correr em http://localhost:${PORT}`);

@@ -7,7 +7,8 @@ const express = require('express');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { validateMissionWeekdays } = require('../lib/mission-days');
-const { parseArea, parseSubject } = require('../lib/community-access');
+const { parseArea, parseSubject, SUBJECT_TOO_LONG_MESSAGE } = require('../lib/community-access');
+const { tooLongToFilter } = require('../lib/note-limit');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission } = require('../lib/mission-public');
 const { canOpenMission, missionLimitBody } = require('../lib/mission-limit');
@@ -56,6 +57,22 @@ const MISSION_LEVELS = Object.freeze(['iniciante', 'intermedio', 'intermediario'
 const PROOF_MODES = Object.freeze(['self_report', 'text_note', 'workout_proof', 'study_note', 'artifact_note']);
 const LEVEL_INVALID_MESSAGE = 'Escolha um nível da lista.';
 const PROOF_INVALID_MESSAGE = 'Escolha um modo de prova da lista.';
+
+// Teto de proteção (2.000, lib/note-limit.js) antes do filtro de crise.
+// Assunto e contexto usam a frase de «longo demais» que já existe. Os outros
+// campos do contrato não tinham limite nem frase: esta é PROVISÓRIA,
+// esperando o sim do dono do projeto.
+const MISSION_TEXT_TOO_LONG_MESSAGE = 'Um dos textos da missão ficou longo demais. Encurte um pouco e envie de novo.';
+function missionTooLong(body) {
+  if (!body || typeof body !== 'object') return null;
+  for (const field of MISSION_TEXT_FIELDS) {
+    if (!tooLongToFilter(body[field])) continue;
+    if (field === 'subject') return { error: SUBJECT_TOO_LONG_MESSAGE, code: 'invalid_subject' };
+    if (field === 'context') return { error: CONTEXT_TOO_LONG_MESSAGE, code: 'context_too_long' };
+    return { error: MISSION_TEXT_TOO_LONG_MESSAGE, code: 'text_too_long' };
+  }
+  return null;
+}
 
 function missionCrisisLevel(body) {
   if (!body || typeof body !== 'object') return null;
@@ -223,6 +240,9 @@ router.post('/', auth, async (req, res) => {
   } = req.body;
   const userId = req.user.userId;
 
+  // Texto enorme: 400 antes de qualquer filtro (nada gravado).
+  const tooLong = missionTooLong(req.body);
+  if (tooLong) return res.status(400).json(tooLong);
   const crisisLevel = missionCrisisLevel(req.body);
   if (crisisLevel) {
     return res.status(200).json({
@@ -517,6 +537,8 @@ router.get('/', auth, async (req, res) => {
 router.patch('/:id/context', auth, async (req, res) => {
   const userId = req.user.userId;
   const raw = req.body ? req.body.context : undefined;
+  // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
+  if (tooLongToFilter(raw)) return res.status(400).json({ error: CONTEXT_TOO_LONG_MESSAGE, code: 'context_too_long' });
   const crisis = typeof raw === 'string' ? classifyNote(raw) : null;
   if (crisis) {
     return res.status(200).json({ saved: false, crisis: true, crisis_level: crisis, message: CONTEXT_CRISIS_MESSAGE });

@@ -24,6 +24,12 @@ const {
 const { checkCheckinNote, crisisResponseFields } = require('../lib/eating-filter');
 const { validateNoteLimit, tooLongToFilter, NOTE_TOO_LONG_MESSAGE } = require('../lib/note-limit');
 const { notesAllowed } = require('../lib/note-consent');
+const {
+  validateTextNote,
+  sameTextNote,
+  TEXT_NOTE_SAME_AS_PREVIOUS_CODE,
+  TEXT_NOTE_SAME_AS_PREVIOUS_MESSAGE
+} = require('../lib/text-note');
 const router   = express.Router();
 
 function missionParticipantWhere(alias = 'm', userParam = '$2') {
@@ -48,11 +54,34 @@ function getProofValidation(proofMode, note) {
     return 'Esta missao exige um registo curto do que produziste hoje.';
   }
 
-  if (proofMode === 'text_note' && text.length < 8) {
-    return 'Esta missao exige uma nota curta antes do check-in.';
-  }
-
+  // text_note não usa mais o mínimo de 8 caracteres (trim().length < 8,
+  // frase «Esta missao exige uma nota curta antes do check-in.»). A regra
+  // nova está em lib/text-note.js e roda abaixo, só fora do dia difícil.
   return null;
+}
+
+// O check-in anterior da mesma pessoa nesta missão: o mais recente com dia
+// menor que o de hoje (no uso normal, o de ontem). Sem nota gravada, não há
+// o que comparar. A nota do par não entra. A resposta não devolve a nota.
+async function copiedPreviousNote(mission, userId, note) {
+  const today = await missionDayContext(mission, userId);
+  if (!Number.isInteger(today.dayNumber) || today.dayNumber < 1) return null;
+  const previous = await db.query(
+    `SELECT note
+     FROM checkins
+     WHERE mission_id = $1 AND user_id = $2 AND day_number < $3
+       AND note IS NOT NULL
+     ORDER BY day_number DESC
+     LIMIT 1`,
+    [mission.id, userId, today.dayNumber]
+  );
+  const earlier = previous.rows[0] && previous.rows[0].note;
+  if (typeof earlier !== 'string' || !earlier.trim()) return null;
+  if (!sameTextNote(note, earlier)) return null;
+  return {
+    error: TEXT_NOTE_SAME_AS_PREVIOUS_MESSAGE,
+    code: TEXT_NOTE_SAME_AS_PREVIOUS_CODE
+  };
 }
 
 // Pontos do Rival (decisão de 26/11): 10 por dia cumprido, sem bônus.
@@ -174,6 +203,14 @@ router.post('/', auth, async (req, res) => {
       : getProofValidation(mission.proof_mode, note);
     if (proofError) {
       return reply(400, { error: proofError });
+    }
+    // text_note: frase curta e concreta. O dia difícil e a crise não passam
+    // por aqui (o fluxo deles fica o de antes). A frase do erro é proposta.
+    if (!crisisLevel && !wantsDifficult && mission.proof_mode === 'text_note') {
+      const textNoteError = validateTextNote(note);
+      if (textNoteError) return reply(400, textNoteError);
+      const copied = await copiedPreviousNote(mission, userId, note);
+      if (copied) return reply(400, copied);
     }
 
     // Comum e difícil usam a mesma transação e a mesma trava da missão.

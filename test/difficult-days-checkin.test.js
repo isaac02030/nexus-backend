@@ -1049,13 +1049,14 @@ describe('dias difíceis no check-in', { concurrency: 1 }, () => {
       body: { mission_id: 52 }
     });
 
+    const lisbonDay = getMissionDayNumber(split.started, new Date(), 'Europe/Lisbon');
     assert.equal(zoned.status, 201);
     assert.equal(zoned.body.day, split.zoned);
     assert.notEqual(zoned.body.day, split.legacy);
     assert.equal(emptyZone.status, 201);
-    assert.equal(emptyZone.body.day, split.legacy);
+    assert.equal(emptyZone.body.day, lisbonDay);
     assert.equal(clockWithoutZone.status, 201);
-    assert.equal(clockWithoutZone.body.day, split.legacy);
+    assert.equal(clockWithoutZone.body.day, lisbonDay);
 
     const zonedStreak = await request('GET', '/api/checkins/50/streak', { token: tokenFor(1) });
     const legacyStreak = await request('GET', '/api/checkins/51/streak', { token: tokenFor(3) });

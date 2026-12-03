@@ -6,11 +6,28 @@
 const express = require('express');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
-const { validateMissionWeekdays } = require('../lib/mission-days');
+const { validateMissionWeekdays, missionDayContextFor } = require('../lib/mission-days');
+const { reminderClock } = require('../lib/mission-today');
+const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { parseArea, parseSubject, SUBJECT_TOO_LONG_MESSAGE } = require('../lib/community-access');
 const { tooLongToFilter } = require('../lib/note-limit');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission } = require('../lib/mission-public');
+
+// Dia do calendário para a tela. Não substitui started_at.
+// Sem início: day e local_date ficam null (a missão ainda não tem dia).
+function withMissionDay(row, clock, deviceTimezone, now) {
+  const pub = publicMission(row);
+  if (!pub || pub.started_at == null || pub.started_at === '') {
+    return { ...pub, day: null, local_date: null };
+  }
+  const ctx = missionDayContextFor(pub, clock.reminder_time, clock.timezone, now, deviceTimezone);
+  return {
+    ...pub,
+    day: Number.isInteger(ctx.dayNumber) ? ctx.dayNumber : null,
+    local_date: ctx.localDate || null
+  };
+}
 const { canOpenMission, missionLimitBody } = require('../lib/mission-limit');
 const { reserveContextSave, releaseContextSave, markContextSaved } = require('../lib/context-gate');
 const { clearEndedMissionContext, clearLeftDuoMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
@@ -455,7 +472,8 @@ router.get('/:id', auth, async (req, res) => {
       return res.status(404).json({ error: 'Missao nao encontrada.' });
     }
 
-    res.json(publicMission(result.rows[0]));
+    const clock = await reminderClock(req.user.userId);
+    res.json(withMissionDay(result.rows[0], clock, deviceTimezoneFromRequest(req), new Date()));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao obter missao.' });
   }
@@ -518,10 +536,13 @@ router.get('/', auth, async (req, res) => {
       [req.user.userId]
     );
 
-    res.json(result.rows.map(mission => publicMission({
+    const clock = await reminderClock(req.user.userId);
+    const now = new Date();
+    const deviceTimezone = deviceTimezoneFromRequest(req);
+    res.json(result.rows.map(mission => withMissionDay({
       ...mission,
       matching_enabled: isMatchingEnabled()
-    })));
+    }, clock, deviceTimezone, now)));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao listar missoes.' });
   }

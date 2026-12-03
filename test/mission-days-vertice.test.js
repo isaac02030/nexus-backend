@@ -160,7 +160,9 @@ describe('Grande Irmão e dias livres', { concurrency: 1 }, () => {
     const res = await request('GET', '/api/vertice/message', { token: tokenFor(1) });
 
     assert.equal(res.status, 200);
-    assert.deepEqual(res.body, {
+    assert.match(res.body.local_date, /^\d{4}-\d{2}-\d{2}$/);
+    const { local_date: _data, ...corpo } = res.body;
+    assert.deepEqual(corpo, {
       message: FREE_DAY_CHECKIN_MESSAGE,
       day: 5,
       mode: 'solo',
@@ -224,9 +226,10 @@ describe('Grande Irmão e dias livres', { concurrency: 1 }, () => {
     const res = await request('GET', '/api/vertice/message', { token: tokenFor(1) });
 
     // Dia 4 sem check-in: como antes, pede recuperação.
+    // O relógio é lido mesmo sem dias escolhidos: o dia segue o fuso da conta.
     assert.equal(res.body.message, 'Ontem caiu. Hoje recuperas.');
     assert.equal(res.body.free_day, undefined);
-    assert.equal(state.clockQueries, 0);
+    assert.equal(state.clockQueries, 1);
 
     reset();
     state.missions.push(mission({ started_at: startedForLegacyDay(5) }));
@@ -246,8 +249,8 @@ describe('Grande Irmão e dias livres', { concurrency: 1 }, () => {
     const res = await request('GET', '/api/vertice/message', { token: tokenFor(1) });
 
     assert.equal(res.body.message, 'Ontem caiu. Hoje recuperas.');
-    assert.deepEqual(Object.keys(res.body).sort(), ['day', 'message', 'mode', 'user_done']);
-    assert.equal(state.clockQueries, 0);
+    assert.deepEqual(Object.keys(res.body).sort(), ['day', 'local_date', 'message', 'mode', 'user_done']);
+    assert.equal(state.clockQueries, 1);
   });
 
   test('com dias escolhidos, o dia usa o horário e o fuso da pessoa (o corte do check-in)', async () => {

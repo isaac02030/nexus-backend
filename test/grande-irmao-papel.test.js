@@ -322,18 +322,23 @@ describe('Grande Irmão: papel, contexto, dia livre e tempo', { concurrency: 1 }
   // ---------- Dia livre ----------
 
   test('dia livre do print (ter/qui/sáb, Dia 1): o assistente usa o MESMO cálculo da sequência', async () => {
-    // Começou segunda 30/11 às 22:00 (UTC); agora terça 01/12 às 03:36.
-    const now = new Date('2026-12-01T03:36:00Z');
+    // Começou segunda 30/11 às 22:00 (UTC). Agora 01/12 às 02:30 UTC:
+    // em Lisboa já é terça; em São Paulo ainda é segunda (23:30).
+    const now = new Date('2026-12-01T02:30:00Z');
     const m = { ...st.mission, started_at: new Date('2026-11-30T22:00:00Z'), mission_weekdays: [2, 4, 6] };
     const fakeDb = (clock) => ({ query: async () => ({ rows: [clock] }) });
-    // Sem horário escolhido: períodos de 24 h -> Dia 1 = segunda -> livre.
-    const legacy = await missionDayContext(m, 1, fakeDb({ reminder_time: null, timezone: null }), now);
-    assert.equal(legacy.dayNumber, 1);
-    assert.equal(isFreeDay(legacy), true);
-    // Com horário e fuso: dia do calendário -> Dia 2 = terça -> dia da missão.
+    const semHorario = await missionDayContext(m, 1, fakeDb({ reminder_time: null, timezone: null }), now);
+    assert.equal(semHorario.dayNumber, 2);
+    assert.equal(isFreeDay(semHorario), false);
     const zone = await missionDayContext(m, 1, fakeDb({ reminder_time: '20:00', timezone: 'Europe/Lisbon' }), now);
     assert.equal(zone.dayNumber, 2);
     assert.equal(isFreeDay(zone), false);
+    // O aparelho vence o fuso gravado: em São Paulo ainda é segunda, Dia 1, livre.
+    const aparelho = await missionDayContext(
+      m, 1, fakeDb({ reminder_time: '20:00', timezone: 'Europe/Lisbon' }), now, 'America/Sao_Paulo'
+    );
+    assert.equal(aparelho.dayNumber, 1);
+    assert.equal(isFreeDay(aparelho), true);
   });
 
   test('o assistente e a sequência importam a mesma função (sem cópia do cálculo)', () => {

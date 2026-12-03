@@ -5,6 +5,7 @@ const auth = require('../middleware/auth');
 const { classifyNote } = require('../lib/crisis-filter');
 const { checkCheckinNote } = require('../lib/eating-filter');
 const { missionDayContext, isFreeDay } = require('../lib/mission-today');
+const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { dayKey, consumeContextSaved } = require('../lib/context-gate');
 
 const router = express.Router();
@@ -476,7 +477,9 @@ router.post('/mission', auth, async (req, res) => {
     // (lib/mission-today): a tela e o assistente não divergem.
     let freeDay = false;
     try {
-      freeDay = isFreeDay(await missionDayContext(mission, userId));
+      freeDay = isFreeDay(await missionDayContext(
+        mission, userId, db, new Date(), deviceTimezoneFromRequest(req)
+      ));
     } catch (err) {
       freeDay = false;
     }

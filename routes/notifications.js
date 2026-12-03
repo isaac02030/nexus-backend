@@ -4,8 +4,9 @@
 // Quem escolheu horario: o principal sai nesse horario (fuso da pessoa),
 // sempre com missao ativa. Os dois extras (alvo 13:00 e 20:30, entre
 // 09:00 e 21:30) so saem sem check-in de hoje.
-// O numero do dia e o corte do fim da missao usam o mesmo fuso da hora do aviso.
-// Quem nao escolheu mantem as janelas antigas do relogio do servidor.
+// O numero do dia e o do calendario: fuso gravado do lembrete, senao Lisboa.
+// O varredor nao tem aparelho, entao nao le X-Timezone.
+// Quem nao escolheu horario mantem as janelas antigas do relogio do servidor.
 // O envio e so push: nao grava mensagem e nao conta no limite de chat.
 // Dia livre (fora dos dias da missao escolhidos no contrato): nenhum
 // lembrete, nem o principal nem os extras, na data local da pessoa.
@@ -21,13 +22,11 @@ const auth = require('../middleware/auth');
 const {
   CHECKED_IN_ON_LOCAL_DATE_SQL,
   getDueReminders,
-  getLegacyMissionDayNumber,
   getLocalDateKey,
-  getMissionDayNumber,
   isMissionDayOpen,
   resolveReminderSettings
 } = require('../lib/reminder-schedule');
-const { missionDayChecker, startWeekdayFor } = require('../lib/mission-days');
+const { missionDayContextFor, splitDoneDays } = require('../lib/mission-days');
 const { allowedSqlFor, remindersAllowedSql } = require('../lib/notification-preferences');
 const { sweepMissionContexts } = require('../lib/mission-context-cleanup');
 
@@ -317,18 +316,12 @@ function missionDayFor(participant, mission, now) {
   const settings = resolveReminderSettings(participant.reminderTime, participant.timezone);
   if (settings.mode === 'invalid') return null;
 
-  // O fuso da hora do aviso. Sem horario escolhido, fica o calculo antigo.
-  const zone = settings.mode === 'chosen' ? settings.zone : null;
-  const dayNumber = zone
-    ? getMissionDayNumber(mission.started_at, now, zone)
-    : getLegacyMissionDayNumber(mission.started_at, now);
-
+  // Sem cabeçalho nesta rotina. Fuso gravado, senão Lisboa.
+  const ctx = missionDayContextFor(mission, participant.reminderTime, participant.timezone, now, null);
+  const { dayNumber, isMissionDay } = ctx;
   if (!isMissionDayOpen(dayNumber, mission.duration_days)) return null;
-
-  // Mesmo corte do check-in: o dia da semana vem do Dia 1 nesse fuso.
-  const isMissionDay = missionDayChecker(mission.mission_weekdays, startWeekdayFor(mission.started_at, zone));
   if (!isMissionDay(dayNumber)) return null;
-  return { dayNumber, isMissionDay };
+  return { dayNumber, isMissionDay, zone: ctx.zone };
 }
 
 async function runReminderSweep(now = new Date()) {
@@ -386,11 +379,12 @@ async function runReminderSweep(now = new Date()) {
 
       const dayNumbers = [...new Set(active.flatMap((item) => [
         item.dayNumber,
-        Math.max(item.dayNumber - 1, 1)
+        Math.max(item.dayNumber - 1, 1),
+        Math.max(item.dayNumber - 2, 1)
       ]))];
       const placeholders = dayNumbers.map((_, index) => `$${index + 2}`).join(', ');
       const checkinsRes = await db.query(
-        `SELECT user_id, day_number
+        `SELECT user_id, day_number, created_at
          FROM checkins
          WHERE mission_id = $1 AND completed = true AND day_number IN (${placeholders})`,
         [mission.id, ...dayNumbers]
@@ -402,11 +396,13 @@ async function runReminderSweep(now = new Date()) {
             .filter(row => Number(row.day_number) === item.dayNumber)
             .map(row => Number(row.user_id))
         );
-        const yesterdayDone = new Set(
-          checkinsRes.rows
-            .filter(row => Number(row.day_number) === item.dayNumber - 1)
-            .map(row => Number(row.user_id))
-        );
+        const yesterdayDone = new Set();
+        const userIds = new Set(checkinsRes.rows.map(row => Number(row.user_id)));
+        for (const userId of userIds) {
+          const rows = checkinsRes.rows.filter(row => Number(row.user_id) === userId);
+          const { forMisses } = splitDoneDays(rows, mission.started_at, item.zone, item.dayNumber);
+          if (item.dayNumber > 1 && forMisses.has(item.dayNumber - 1)) yesterdayDone.add(userId);
+        }
 
         try {
           await deliverDueReminders(

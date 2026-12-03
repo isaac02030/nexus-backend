@@ -14,12 +14,11 @@ const {
   FREE_DAY_CHECKIN_MESSAGE,
   currentStreak,
   missionDayContextFor,
-  normalizeStoredWeekdays,
-  previousMissionDay
+  previousMissionDay,
+  splitDoneDays
 } = require('../lib/mission-days');
+const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const router   = express.Router();
-
-const DAY_MS = 1000 * 60 * 60 * 24;
 
 // Compara a chave recebida com a esperada em tempo constante (o resumo
 // sha256 deixa os dois do mesmo tamanho). Sem cabeçalho: não confere.
@@ -30,22 +29,9 @@ function sameSecret(received, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
-// Dia de hoje e dias da missão.
-// Sem dias escolhidos (NULL, ou a migração 004 ainda não aplicada): o cálculo
-// de sempre desta rota, todo dia é da missão e nada muda.
-// Com dias escolhidos: o mesmo corte do check-in (routes/checkins.js), com o
-// horário e o fuso da pessoa, para o Grande Irmão nunca cobrar um dia que o
-// check-in recusaria como dia livre.
-// startedOrNow: o envio para todos usava "agora" quando a missão ainda não
-// começou; a mensagem do painel não. Mantido como era.
-async function missionToday(mission, userId, { startedOrNow = false, now = new Date() } = {}) {
-  if (!normalizeStoredWeekdays(mission.mission_weekdays)) {
-    const started = new Date(startedOrNow ? (mission.started_at || now) : mission.started_at);
-    return {
-      dayNumber: Math.floor((now - started) / DAY_MS) + 1,
-      isMissionDay: () => true
-    };
-  }
+// Dia de hoje: o mesmo calendário do check-in, para o Grande Irmão não cobrar
+// um dia que o check-in recusaria como dia livre.
+async function missionToday(mission, userId, { now = new Date(), deviceTimezone = null } = {}) {
   const clockRes = await db.query(
     `SELECT to_char(reminder_time, 'HH24:MI') AS reminder_time, timezone
      FROM users
@@ -53,7 +39,7 @@ async function missionToday(mission, userId, { startedOrNow = false, now = new D
     [userId]
   );
   const clock = clockRes.rows[0] || {};
-  return missionDayContextFor(mission, clock.reminder_time, clock.timezone, now);
+  return missionDayContextFor(mission, clock.reminder_time, clock.timezone, now, deviceTimezone);
 }
 
 // Dia livre: dentro da missão, mas fora dos dias escolhidos no contrato.
@@ -116,13 +102,15 @@ router.get('/message', auth, async (req, res) => {
     }
 
     // Calcular dia atual
-    const { dayNumber, isMissionDay } = await missionToday(mission, userId);
+    const dayCtx = await missionToday(mission, userId, { deviceTimezone: deviceTimezoneFromRequest(req) });
+    const { dayNumber, isMissionDay, localDate } = dayCtx;
 
     // Dia livre: o Grande Irmão não cobra check-in nem fala em falta.
     if (isFreeDay(dayNumber, mission.duration_days, isMissionDay)) {
       return res.json({
         message: FREE_DAY_CHECKIN_MESSAGE,
         day: dayNumber,
+        local_date: localDate || null,
         mode: mission.mode,
         user_done: false,
         free_day: true
@@ -151,17 +139,18 @@ router.get('/message', auth, async (req, res) => {
     }
 
     const streakDaysRes = await db.query(
-      `SELECT day_number FROM checkins
+      `SELECT day_number, completed, created_at FROM checkins
        WHERE mission_id = $1 AND user_id = $2 AND completed = true
        ORDER BY day_number DESC`,
       [mission.id, userId]
     );
-    const doneDays = new Set(streakDaysRes.rows.map(r => r.day_number));
+    const { forMisses } = splitDoneDays(streakDaysRes.rows, mission.started_at, dayCtx.zone, dayNumber);
     // Dias livres não contam nem quebram a sequência, como no check-in.
-    const streak = currentStreak(doneDays, dayNumber, isMissionDay);
+    const streak = currentStreak(forMisses, dayNumber, isMissionDay);
     // A recuperação olha o dia da missão anterior (pode ser antes de um dia livre).
+    // created_at cobre o dia que a troca fez aparecer; hoje não entra nisso.
     const previousDay = previousMissionDay(dayNumber, isMissionDay);
-    const recoveryNeeded = previousDay >= 1 && !doneDays.has(previousDay) && !userDoneToday;
+    const recoveryNeeded = previousDay >= 1 && !forMisses.has(previousDay) && !userDoneToday;
 
     // Scores — ler direto da tabela checkins (fonte da verdade)
     const scoresRes = await db.query(
@@ -204,6 +193,7 @@ router.get('/message', auth, async (req, res) => {
     res.json({
       message: body,
       day: dayNumber,
+      local_date: localDate || null,
       mode: mission.mode,
       user_done: userDoneToday
     });

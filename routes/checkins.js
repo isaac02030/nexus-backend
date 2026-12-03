@@ -17,7 +17,8 @@ const {
   countMissionDays,
   currentStreak,
   lastMissionDay,
-  normalizeStoredWeekdays
+  normalizeStoredWeekdays,
+  splitDoneDays
 } = require('../lib/mission-days');
 // Nota do check-in: o filtro de crise de sempre + a lista de transtorno
 // alimentar (sem o AVISO CALMO, que é só da comunidade).
@@ -58,6 +59,7 @@ function getProofValidation(proofMode, note) {
 // Pontos do Rival (decisão de 26/11): 10 por dia cumprido, sem bônus.
 const { POINTS_PER_DAY, rivalPoints } = require('../lib/rival-points');
 const { missionDayContext } = require('../lib/mission-today');
+const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { clearEndedMissionContext } = require('../lib/mission-context-cleanup');
 
 function isDifficultDay(row) {
@@ -153,8 +155,10 @@ router.post('/', auth, async (req, res) => {
     if (mission.status !== 'active') return reply(400, { error: 'Missão não está ativa.' });
     // Dia livre: sem check-in, antes de olhar nota e prova. Só consulta o
     // relógio quando a missão tem dias escolhidos. A trava confere de novo.
+    const now = new Date();
+    const deviceTimezone = deviceTimezoneFromRequest(req);
     if (normalizeStoredWeekdays(mission.mission_weekdays)) {
-      const today = await missionDayContext(mission, userId);
+      const today = await missionDayContext(mission, userId, db, now, deviceTimezone);
       if (isOpenDay(today.dayNumber, mission.duration_days) && !today.isMissionDay(today.dayNumber)) {
         return reply(400, { error: FREE_DAY_CHECKIN_MESSAGE, free_day: true });
       }
@@ -182,7 +186,7 @@ router.post('/', auth, async (req, res) => {
     // A nota (já validada acima: tamanho, prova) só é GRAVADA com o
     // consentimento da pessoa, lido no servidor dentro da transação.
     const recorded = await recordCheckin({
-      mission, userId, note, wantsDifficult, clearNote: Boolean(crisisLevel)
+      mission, userId, note, wantsDifficult, clearNote: Boolean(crisisLevel), now, deviceTimezone
     });
     return reply(recorded.status, recorded.body);
 
@@ -239,7 +243,15 @@ router.get('/:missionId', auth, async (req, res) => {
       return acc;
     }, {});
 
-    res.json({ progress: byUser });
+    const mission = missionRes.rows[0];
+    const ctx = mission.started_at
+      ? await missionDayContext(mission, req.user.userId, db, new Date(), deviceTimezoneFromRequest(req))
+      : null;
+    res.json({
+      progress: byUser,
+      day: ctx && Number.isInteger(ctx.dayNumber) ? ctx.dayNumber : null,
+      local_date: ctx && ctx.localDate ? ctx.localDate : null
+    });
   } catch (err) {
     res.status(500).json({ error: 'Erro ao obter progresso.' });
   }
@@ -296,17 +308,24 @@ router.get('/:missionId/score', auth, async (req, res) => {
 
     // Calcular sequência atual (dias consecutivos a partir do dia de hoje)
     let myStreak = 0;
+    let scoreDay = null;
+    let scoreLocalDate = null;
     if (mission.started_at) {
-      const { dayNumber: currentDay, isMissionDay } = await missionDayContext(mission, req.user.userId);
+      const ctx = await missionDayContext(
+        mission, req.user.userId, db, new Date(), deviceTimezoneFromRequest(req)
+      );
+      const { dayNumber: currentDay, isMissionDay } = ctx;
+      scoreDay = Number.isInteger(currentDay) ? currentDay : null;
+      scoreLocalDate = ctx.localDate || null;
 
       const streakRes = await db.query(
-        `SELECT day_number FROM checkins
+        `SELECT day_number, completed, created_at FROM checkins
          WHERE mission_id = $1 AND user_id = $2 AND completed = true
          ORDER BY day_number DESC`,
         [req.params.missionId, req.user.userId]
       );
-      const doneSet = new Set(streakRes.rows.map(r => r.day_number));
-      myStreak = currentStreak(doneSet, currentDay, isMissionDay);
+      const { forMisses } = splitDoneDays(streakRes.rows, mission.started_at, ctx.zone, currentDay);
+      myStreak = currentStreak(forMisses, currentDay, isMissionDay);
     }
 
     const points = await pairPoints(mission, pair, partnerMissionId, partnerUserId);
@@ -325,7 +344,9 @@ router.get('/:missionId/score', auth, async (req, res) => {
       },
       points_per_day: POINTS_PER_DAY,
       leader: getLeader(mission, scores),
-      my_streak: myStreak
+      my_streak: myStreak,
+      day: scoreDay,
+      local_date: scoreLocalDate
     });
   } catch (err) {
     res.status(500).json({ error: 'Erro ao obter placar.' });
@@ -389,7 +410,7 @@ function checkinMessage(dayNumber, alreadyDone) {
 // gravado e nenhuma nota antiga volta a aparecer ao lado de um pedido de ajuda.
 // Consentimento da nota (migração 007, lib/note-consent.js): sem o "sim"
 // da pessoa, a nota não é gravada (NULL) e o check-in segue igual.
-async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote }) {
+async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote, now = new Date(), deviceTimezone = null }) {
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -429,7 +450,8 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote 
       return { status: 400, body: { error: 'Missão não está ativa.' } };
     }
 
-    const { dayNumber, isMissionDay } = await missionDayContext(locked, userId, client);
+    const dayCtx = await missionDayContext(locked, userId, client, now, deviceTimezone);
+    const { dayNumber, isMissionDay } = dayCtx;
     if (!Number.isInteger(dayNumber) || dayNumber < 1) {
       await client.query('ROLLBACK');
       return { status: 400, body: { error: 'A missão ainda não começou.' } };
@@ -499,6 +521,7 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote 
       body: {
         checkin: withDifficultFlag(checkinRes.rows[0]),
         day: dayNumber,
+        local_date: dayCtx.localDate || null,
         already_done: alreadyDone,
         // Para o site: a nota DESTE pedido foi guardada? (só com o "sim")
         note_saved: storedNote !== null,
@@ -517,37 +540,46 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote 
   }
 }
 
-async function streakSummary(mission, userId) {
-  const { dayNumber: todayDay, isMissionDay } = await missionDayContext(mission, userId);
+async function streakSummary(mission, userId, deviceTimezone = null, now = new Date()) {
+  const dayCtx = await missionDayContext(mission, userId, db, now, deviceTimezone);
+  const { dayNumber: todayDay, isMissionDay } = dayCtx;
   const safeToday = Number.isInteger(todayDay) ? todayDay : 0;
 
   const result = await db.query(
-    `SELECT day_number, completed, is_difficult
+    `SELECT day_number, completed, is_difficult, created_at
      FROM checkins
      WHERE mission_id = $1 AND user_id = $2
      ORDER BY day_number ASC`,
     [mission.id, userId]
   );
 
-  const doneDays = new Set(
-    result.rows.filter(row => row.completed === true).map(row => row.day_number)
+  const { stored, forMisses } = splitDoneDays(
+    result.rows.filter(row => row.completed === true),
+    mission.started_at,
+    dayCtx.zone,
+    safeToday
   );
+  const doneDays = stored;
   const difficultDays = result.rows
     .filter(row => isDifficultDay(row))
     .map(row => row.day_number)
     .sort((left, right) => left - right);
 
-  const streak = currentStreak(doneDays, safeToday, isMissionDay);
+  const streak = currentStreak(forMisses, safeToday, isMissionDay);
 
+  // total fica no número de day_number (um registro, um dia na conta).
+  // Brio segue a sequência: o dia coberto por created_at não é buraco.
   const { brio, consistency, recovered } = calculateBrio(
-    doneDays, Math.max(safeToday, 1), streak, isMissionDay
+    forMisses, Math.max(safeToday, 1), streak, isMissionDay
   );
-  const recovery = calculateRecoveryState(doneDays, safeToday, isMissionDay);
+  const recovery = calculateRecoveryState(forMisses, safeToday, isMissionDay);
 
   return {
     streak,
     total: doneDays.size,
     today_done: doneDays.has(safeToday),
+    day: Number.isInteger(todayDay) ? todayDay : null,
+    local_date: dayCtx.localDate || null,
     // Para a tela: hoje é dia da missão ou dia livre (sem check-in).
     today_is_mission_day: safeToday >= 1 ? isMissionDay(safeToday) : true,
     mission_weekdays: normalizeStoredWeekdays(mission.mission_weekdays),
@@ -577,7 +609,7 @@ router.get('/:missionId/streak', auth, async (req, res) => {
     const mission = missionRes.rows[0];
     if (!mission) return res.status(404).json({ error: 'Missão não encontrada.' });
 
-    res.json(await streakSummary(mission, userId));
+    res.json(await streakSummary(mission, userId, deviceTimezoneFromRequest(req)));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao calcular sequência.' });
   }

@@ -20,6 +20,7 @@ const {
   startWeekdayFor,
   weekdayForDay
 } = require('../lib/mission-days');
+const { getMissionDayNumber } = require('../lib/reminder-schedule');
 
 const checkinsRouter = require('../routes/checkins');
 const missionsRouter = require('../routes/missions');
@@ -197,12 +198,13 @@ function tokenFor(userId) {
   return jwt.sign({ userId }, process.env.JWT_SECRET);
 }
 
-async function request(method, path, { token, body } = {}) {
+async function request(method, path, { token, body, headers = {} } = {}) {
   const response = await fetch(`${baseUrl}${path}`, {
     method,
     headers: {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(body == null ? {} : { 'Content-Type': 'application/json' })
+      ...(body == null ? {} : { 'Content-Type': 'application/json' }),
+      ...headers
     },
     body: body == null ? undefined : JSON.stringify(body)
   });
@@ -519,5 +521,62 @@ describe('dias da missão nas rotas', { concurrency: 1 }, () => {
     assert.equal(res.status, 503);
     assert.match(res.body.error, /ainda não está disponível/);
     assert.equal(state.missions.size, 0);
+  });
+
+  test('missão encerrada recusa o check-in com a frase de sempre', async () => {
+    reset();
+    state.users.set(1, user(1));
+    state.missions.set(10, mission({ status: 'completed' }));
+    const res = await request('POST', '/api/checkins', { token: tokenFor(1), body: { mission_id: 10 } });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.error, 'Missão não está ativa.');
+    assert.equal(state.checkins.length, 0);
+  });
+
+  test('dia acima de 30: a missão já terminou', async () => {
+    reset();
+    state.users.set(1, user(1));
+    state.missions.set(10, mission({
+      started_at: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString(),
+      duration_days: 30
+    }));
+    const res = await request('POST', '/api/checkins', { token: tokenFor(1), body: { mission_id: 10 } });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.error, 'A missão já terminou.');
+  });
+
+  test('X-Timezone vale nesta chamada e não é gravado; inválido cai no fuso da conta', async () => {
+    reset();
+    state.users.set(1, { id: 1, reminder_time: '08:00', timezone: 'Europe/Lisbon' });
+    const started = '2026-12-01T02:00:00.000Z';
+    state.missions.set(10, mission({ started_at: started, duration_days: 40 }));
+    const agora = new Date();
+    const comAparelho = await request('POST', '/api/checkins', {
+      token: tokenFor(1),
+      body: { mission_id: 10 },
+      headers: { 'X-Timezone': 'America/Sao_Paulo' }
+    });
+    assert.equal(comAparelho.status, 201);
+    assert.equal(comAparelho.body.day, getMissionDayNumber(started, agora, 'America/Sao_Paulo'));
+    assert.match(comAparelho.body.local_date, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(state.users.get(1).timezone, 'Europe/Lisbon');
+
+    state.missions.set(11, mission({ id: 11, started_at: started, duration_days: 40 }));
+    const ruim = await request('POST', '/api/checkins', {
+      token: tokenFor(1),
+      body: { mission_id: 11 },
+      headers: { 'X-Timezone': 'Foo/Bar' }
+    });
+    assert.equal(ruim.status, 201);
+    assert.equal(ruim.body.day, getMissionDayNumber(started, new Date(), 'Europe/Lisbon'));
+
+    const seq = await request('GET', '/api/checkins/10/streak', {
+      token: tokenFor(1),
+      headers: { 'X-Timezone': 'America/Sao_Paulo' }
+    });
+    assert.equal(seq.status, 200);
+    assert.equal(seq.body.day, getMissionDayNumber(started, new Date(), 'America/Sao_Paulo'));
+    assert.match(seq.body.local_date, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(seq.body.today_done, true);
   });
 });

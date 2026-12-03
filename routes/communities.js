@@ -22,6 +22,7 @@ const { ownOrDuoMissionSql } = require('../lib/mission-participation');
 // A regra da denúncia é lida no módulo a cada pedido (os testes trocam).
 const participationRules = require('../lib/community-participation');
 const { participationOf, participationFor, participationLockedBody } = participationRules;
+const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const {
   URGENT_REASON,
   FAST_TRACK_PER_DAY,
@@ -231,13 +232,13 @@ function getCommunityAccess(community, post) {
 // Antes da 013 (sem a coluna area): não, com um aviso calmo (unavailable),
 // nunca um 500. Quem já era membro sem os 7 dias continua membro e lê; a
 // trava vale para participar.
-async function checkPostAccess(userId, community) {
+async function checkPostAccess(userId, community, deviceTimezone = null) {
   const unavailable = { ok: false, code: 'unavailable', unavailable: true, message: POST_AREAS_UNAVAILABLE_MESSAGE };
   if (!community || !Object.prototype.hasOwnProperty.call(community, 'area')) return unavailable;
   let participation;
   try {
     participation = isValidArea(community.area)
-      ? await participationOf(userId, community.area)
+      ? await participationOf(userId, community.area, db, new Date(), deviceTimezone)
       : participationFor(0, null);
   } catch (err) {
     if (isMissingSchema(err)) return unavailable;
@@ -257,8 +258,8 @@ async function checkPostAccess(userId, community) {
 
 // Trava de participar fora do post (entrar, apoiar): null se pode, ou o
 // status e o corpo da resposta.
-async function participationRefusal(userId, community) {
-  const access = await checkPostAccess(userId, community);
+async function participationRefusal(userId, community, deviceTimezone = null) {
+  const access = await checkPostAccess(userId, community, deviceTimezone);
   if (access.ok) return null;
   if (access.unavailable) return { status: 503, body: { error: POST_AREAS_UNAVAILABLE_MESSAGE, code: 'unavailable' } };
   return { status: 403, body: access.body };
@@ -757,7 +758,7 @@ router.get('/:slug', auth, async (req, res) => {
 
     const community = commRes.rows[0];
     if (!community) return res.status(404).json({ error: 'Comunidade não encontrada.' });
-    const access = getCommunityAccess(community, await checkPostAccess(userId, community));
+    const access = getCommunityAccess(community, await checkPostAccess(userId, community, deviceTimezoneFromRequest(req)));
 
     // Ranking: os 3 primeiros + quem pede (antes eram os 10 primeiros, com
     // a patente antiga e os dias, gravados na entrada e já velhos).
@@ -823,7 +824,7 @@ router.get('/:slug', auth, async (req, res) => {
 
 // O dia de hoje está cumprido? (lib/community-feed.js). Qualquer falha:
 // não cumprido, e a lista fica com o botão «Ver anteriores».
-async function loadDayDone(userId) {
+async function loadDayDone(userId, deviceTimezone = null) {
   try {
     const clockRes = await db.query(
       `SELECT to_char(reminder_time, 'HH24:MI') AS reminder_time, timezone
@@ -850,7 +851,7 @@ async function loadDayDone(userId) {
       if (!doneDays.has(key)) doneDays.set(key, new Set());
       doneDays.get(key).add(Number(row.day_number));
     }
-    return dayDone(missions, clockRes.rows[0] || {}, doneDays);
+    return dayDone(missions, clockRes.rows[0] || {}, doneDays, new Date(), deviceTimezone);
   } catch (err) {
     return false;
   }
@@ -887,7 +888,7 @@ router.get('/:slug/posts', auth, async (req, res) => {
     const community = commRes.rows[0];
     if (!community) return res.status(404).json({ error: 'Comunidade não encontrada.' });
 
-    const continuous = await loadDayDone(userId);
+    const continuous = await loadDayDone(userId, deviceTimezoneFromRequest(req));
     const pageSize = continuous ? CONTINUOUS_PAGE_SIZE : PAGE_SIZE;
     const postsRes = await db.query(
       `SELECT cp.id, cp.community_id, cp.user_id, cp.content, cp.created_at,
@@ -1008,7 +1009,7 @@ router.post('/:slug/posts/:postId/support', auth, async (req, res) => {
     }
     // Apoiar é participar: 7 dias na área (decisão de 30/11). Tirar o
     // próprio apoio (DELETE) continua livre.
-    const refusal = await participationRefusal(userId, post.community);
+    const refusal = await participationRefusal(userId, post.community, deviceTimezoneFromRequest(req));
     if (refusal) return res.status(refusal.status).json(refusal.body);
     // UNIQUE (post_id, user_id): dois pedidos ao mesmo tempo gravam um só.
     const inserted = await db.query(
@@ -1064,7 +1065,7 @@ router.post('/:slug/join', auth, async (req, res) => {
     // Entrar como membro é participar: 7 dias cumpridos numa missão da área
     // (decisão de 30/11). Quem já era membro continua (nada é apagado) e
     // recebe already_member, como antes.
-    const refusal = await participationRefusal(userId, community);
+    const refusal = await participationRefusal(userId, community, deviceTimezoneFromRequest(req));
     if (refusal) {
       const memberRes = await db.query(
         'SELECT * FROM community_members WHERE community_id = $1 AND user_id = $2',
@@ -1245,7 +1246,7 @@ router.post('/:slug/posts', auth, async (req, res) => {
     // 7 dias cumpridos numa missão da área (decisão de 30/11). Vem antes de
     // «ser membro»: quem não tem os 7 dias nem consegue entrar, então a
     // resposta útil é quanto falta. Antes da 013: 503 calmo, nada gravado.
-    const post = await checkPostAccess(userId, community);
+    const post = await checkPostAccess(userId, community, deviceTimezoneFromRequest(req));
     if (post.unavailable) {
       return res.status(503).json({ error: POST_AREAS_UNAVAILABLE_MESSAGE, code: 'unavailable' });
     }
@@ -1371,7 +1372,7 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
     // para a fila do admin (countingReportRows). Com a constante em true,
     // pediria os 7 dias da área (lib/community-participation.js).
     if (participationRules.REPORT_NEEDS_PARTICIPATION) {
-      const refusal = await participationRefusal(userId, community);
+      const refusal = await participationRefusal(userId, community, deviceTimezoneFromRequest(req));
       if (refusal) return refuse(refusal.status, refusal.body);
     }
 
@@ -1620,7 +1621,7 @@ router.post('/:slug/posts/:postId/comments', auth, async (req, res) => {
       return res.status(403).json({ error: COMMENT_READ_ONLY_MESSAGE, code: 'read_only' });
     }
     // 7 dias na área primeiro (como no post), depois ser membro.
-    const post = await checkPostAccess(userId, target.community);
+    const post = await checkPostAccess(userId, target.community, deviceTimezoneFromRequest(req));
     if (post.unavailable) {
       return res.status(503).json({ error: POST_AREAS_UNAVAILABLE_MESSAGE, code: 'unavailable' });
     }
@@ -1731,7 +1732,7 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
     // para a fila do admin (countingReportRows). Com a constante em true,
     // pediria os 7 dias da área (lib/community-participation.js).
     if (participationRules.REPORT_NEEDS_PARTICIPATION) {
-      const refusal = await participationRefusal(userId, community);
+      const refusal = await participationRefusal(userId, community, deviceTimezoneFromRequest(req));
       if (refusal) return refuse(refusal.status, refusal.body);
     }
 
@@ -1886,7 +1887,7 @@ router.post('/:slug/posts/:postId/comments/:commentId/support', auth, async (req
       return res.status(403).json({ error: COMMENT_SUPPORT_OWN_MESSAGE, code: 'own_comment' });
     }
     // Apoiar é participar: 7 dias na área (decisão de 30/11).
-    const refusal = await participationRefusal(userId, comment.community);
+    const refusal = await participationRefusal(userId, comment.community, deviceTimezoneFromRequest(req));
     if (refusal) return res.status(refusal.status).json(refusal.body);
     const insertRes = await db.query(
       `INSERT INTO community_comment_supports (comment_id, user_id)

@@ -27,6 +27,7 @@ const { classifyNote } = require('../lib/crisis-filter');
 const { tooLongToFilter } = require('../lib/note-limit');
 const { isReadOnlyCommunity, READ_ONLY_MESSAGE } = require('../lib/community-access');
 const { participationOf, participationLockedBody } = require('../lib/community-participation');
+const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const router   = express.Router();
 
 // Portão 18+ (lib/adult-gate.js): todas as rotas deste arquivo exigem login
@@ -126,8 +127,8 @@ async function findCommunity(slug, userId) {
 // de 30/11): 7 dias cumpridos numa missão pessoal da área da comunidade
 // (lib/community-participation). Registrar o dia numa Maratona em que a
 // pessoa já está não passa por aqui: ela já tinha os 7 dias ao entrar.
-async function participationAccess(userId, community) {
-  const participation = await participationOf(userId, community.area);
+async function participationAccess(userId, community, deviceTimezone = null) {
+  const participation = await participationOf(userId, community.area, db, new Date(), deviceTimezone);
   if (isReadOnlyCommunity(community.slug)) {
     return { ok: false, participation, body: { error: READ_ONLY_MESSAGE, code: 'read_only', locked: true } };
   }
@@ -188,7 +189,7 @@ router.get('/:slug', auth, async (req, res) => {
       [community.id, userId]
     );
     // Olhar é livre; criar e entrar pedem ser membro + 7 dias na área.
-    const access = await participationAccess(userId, community);
+    const access = await participationAccess(userId, community, deviceTimezoneFromRequest(req));
     const canParticipate = community.is_member && access.ok;
     res.json({
       marathons: result.rows.map((m) => ({ ...m, phase: phase(m) })),
@@ -244,7 +245,7 @@ router.post('/:slug', auth, async (req, res) => {
     const community = await findCommunity(req.params.slug, userId);
     if (!community) return res.status(404).json({ error: T.communityNotFound });
     if (!community.is_member) return res.status(403).json({ error: T.notMemberCreate, code: 'not_member' });
-    const access = await participationAccess(userId, community);
+    const access = await participationAccess(userId, community, deviceTimezoneFromRequest(req));
     if (!access.ok) return res.status(403).json(access.body);
 
     // Decisão do dono do projeto (27/11): no máximo 1 maratona criada pela
@@ -393,7 +394,7 @@ router.post('/:slug/:missionId/join', auth, async (req, res) => {
     if (!community.is_member) return res.status(403).json({ error: T.notMemberJoin, code: 'not_member' });
     // Só leitura e 7 dias na área (decisão de 30/11): quem já era membro
     // sem os 7 dias lê a Maratona, mas não entra.
-    const access = await participationAccess(userId, community);
+    const access = await participationAccess(userId, community, deviceTimezoneFromRequest(req));
     if (!access.ok) return res.status(403).json(access.body);
 
     // A maratona travada: dois pedidos ao mesmo tempo não passam do limite.

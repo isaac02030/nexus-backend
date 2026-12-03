@@ -32,6 +32,13 @@ const ALLOWED_ORIGINS = buildAllowedOrigins(process.env.NODE_ENV);
 // São funções que correm em cada pedido
 // antes de chegar à rota final
 // ============================================
+// Área sensível: a lista é fechada. O pacote cors, com a lista escrita,
+// deixa de espelhar o que o navegador pedir. Falta Authorization ou
+// Content-Type e o site atual para de entrar. Falta X-Timezone e o
+// navegador bloqueia o fuso do dia antes de o pedido sair.
+// X-Timezone não é gravado. Só diz o fuso desta chamada.
+const ALLOWED_CORS_HEADERS = ['Authorization', 'Content-Type', 'X-Timezone'];
+
 app.use(cors({
   origin(origin, callback) {
     if (!origin || ALLOWED_ORIGINS.has(origin)) {
@@ -39,7 +46,8 @@ app.use(cors({
     }
     return callback(new Error('Origem nao autorizada pelo CORS.'));
   },
-  credentials: false
+  credentials: false,
+  allowedHeaders: ALLOWED_CORS_HEADERS
 }));
 app.use(express.json({ limit: '1mb' }));       // Traduz JSON dos pedidos automaticamente
 

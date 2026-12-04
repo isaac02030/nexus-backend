@@ -319,8 +319,19 @@ describe('convite por link (Duo e Rival)', { concurrency: 1 }, () => {
     assert.equal(mine.daily_minimum, 'Uma página');
     assert.equal(mine.why_it_matters, null);
     assert.equal(mine.fallback_plan, null);
+    assert.equal(mine.proof_mode, 'self_report');
     assert.equal(mine.mode, 'rival');
     assert.equal(mine.partner_id, 1);
+  });
+
+  test('Rival sem missão e sem prova no dono: a missão nova nasce text_note', async () => {
+    const owner = db.missions.find((m) => m.id === 100);
+    owner.proof_mode = null;
+    const { body } = await create(1, 100, 'rival');
+    const res = await accept(7, body.token);
+    assert.equal(res.status, 200);
+    assert.equal(mission(res.body.mission_id).proof_mode, 'text_note');
+    assert.equal(owner.proof_mode, null);
   });
 
   // Decisão de 01/12: no máximo 3 missões ativas (só as da própria pessoa).

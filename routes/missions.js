@@ -31,6 +31,7 @@ function withMissionDay(row, clock, deviceTimezone, now) {
 const { canOpenMission, missionLimitBody } = require('../lib/mission-limit');
 const { reserveContextSave, releaseContextSave, markContextSaved } = require('../lib/context-gate');
 const { clearEndedMissionContext, clearLeftDuoMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
+const { DEFAULT_PROOF_MODE } = require('../lib/mission-proof');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
 // de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).
@@ -69,7 +70,8 @@ function parseContext(value) {
 
 // Nível e modo de prova: listas fechadas (os valores do site novo e do app
 // antigo; o servidor já entende estes, em missionLevelRank e na prova do
-// check-in). Fora da lista: 400. Sem o campo: o padrão de sempre.
+// check-in). Fora da lista: 400. Sem o campo, a missão nova fica text_note.
+// O DEFAULT da coluna no banco continua self_report e não é alterado.
 const MISSION_LEVELS = Object.freeze(['iniciante', 'intermedio', 'intermediario', 'avancado']);
 const PROOF_MODES = Object.freeze(['self_report', 'text_note', 'workout_proof', 'study_note', 'artifact_note']);
 const LEVEL_INVALID_MESSAGE = 'Escolha um nível da lista.';
@@ -373,7 +375,7 @@ router.post('/', auth, async (req, res) => {
         commitment_window || null,
         why_it_matters || null,
         fallback_plan || null,
-        proof_mode || 'self_report',
+        proof_mode || DEFAULT_PROOF_MODE,
         study_focus || null,
         study_current_stage || null,
         study_target_outcome || null,

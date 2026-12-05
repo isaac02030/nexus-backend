@@ -5,27 +5,40 @@
 
 const express = require('express');
 const cors    = require('cors');
+const { buildAllowedOrigins } = require('./lib/allowed-origins');
+const { errorHandler } = require('./lib/error-handler');
+const { checkStartupConfig } = require('./lib/startup-config');
 require('dotenv').config();
+
+// Antes de carregar as rotas (que abrem o Pool do banco): em produção, sem
+// segredos fortes e distintos ou sem TLS no banco, o servidor não sobe.
+if (require.main === module) {
+  const { errors, warnings } = checkStartupConfig(process.env);
+  for (const warning of warnings) console.warn(`Aviso: ${warning}`);
+  if (errors.length) {
+    console.error('O servidor não vai subir. Corrija nas variáveis de ambiente:');
+    for (const error of errors) console.error(`- ${error}`);
+    process.exit(1);
+  }
+}
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
-const ALLOWED_ORIGINS = new Set([
-  'https://isaac02030.github.io',
-  'http://localhost:3000',
-  'http://localhost:4173',
-  'http://localhost:5173',
-  'http://127.0.0.1:3000',
-  'http://127.0.0.1:4173',
-  'http://127.0.0.1:5173',
-  'http://localhost:5500',
-  'http://127.0.0.1:5500'
-]);
+// Em producao, so o site publicado. Fora dela, entram as origens locais.
+const ALLOWED_ORIGINS = buildAllowedOrigins(process.env.NODE_ENV);
 
 // ============================================
 // MIDDLEWARES
 // São funções que correm em cada pedido
 // antes de chegar à rota final
 // ============================================
+// Área sensível: a lista é fechada. O pacote cors, com a lista escrita,
+// deixa de espelhar o que o navegador pedir. Falta Authorization ou
+// Content-Type e o site atual para de entrar. Falta X-Timezone e o
+// navegador bloqueia o fuso do dia antes de o pedido sair.
+// X-Timezone não é gravado. Só diz o fuso desta chamada.
+const ALLOWED_CORS_HEADERS = ['Authorization', 'Content-Type', 'X-Timezone'];
+
 app.use(cors({
   origin(origin, callback) {
     if (!origin || ALLOWED_ORIGINS.has(origin)) {
@@ -33,7 +46,8 @@ app.use(cors({
     }
     return callback(new Error('Origem nao autorizada pelo CORS.'));
   },
-  credentials: false
+  credentials: false,
+  allowedHeaders: ALLOWED_CORS_HEADERS
 }));
 app.use(express.json({ limit: '1mb' }));       // Traduz JSON dos pedidos automaticamente
 
@@ -53,6 +67,14 @@ const userRoutes    = require('./routes/users');
 app.use('/api/users', userRoutes);
 // POST /api/users/register  → criar conta
 // POST /api/users/login     → entrar
+
+// --- RECUPERAÇÃO DE SENHA (preparada, sem publicar) ---
+// A chave é baixada em Ajustes e usada na tela de entrar.
+// Sem e-mail, sem pacote novo e sem migração nova.
+const recoveryRoutes = require('./routes/recovery');
+app.use('/api/users', recoveryRoutes);
+// POST /api/users/recovery-key → baixar a chave (com sessão)
+// POST /api/users/recover      → trocar a senha com a chave
 
 // --- MISSÕES ---
 const missionRoutes = require('./routes/missions');
@@ -97,6 +119,13 @@ const insightsRoutes = require('./routes/insights');
 app.use('/api/insights', insightsRoutes);
 
 // --- MISSÕES DAS COMUNIDADES ---
+const inviteRoutes = require('./routes/invites');
+app.use('/api/invites', inviteRoutes);
+// POST   /api/invites           → criar convite (Duo ou Rival) por link
+// DELETE /api/invites/:id       → cancelar convite
+// POST   /api/invites/preview   → ver o convite (token no corpo)
+// POST   /api/invites/accept    → aceitar o convite (token no corpo)
+
 const communityMissionRoutes = require('./routes/community-missions');
 app.use('/api/community-missions', communityMissionRoutes);
 // POST /api/messages            → enviar mensagem
@@ -106,16 +135,28 @@ app.use('/api/community-missions', communityMissionRoutes);
 // TRATAMENTO DE ERROS
 // Se algo correr mal, devolve uma mensagem clara
 // ============================================
-app.use((err, req, res, next) => {
-  console.error('Erro:', err.message);
-  res.status(500).json({ error: 'Algo correu mal no servidor.' });
-});
+app.use(errorHandler);
 
 // ============================================
 // INICIAR O SERVIDOR
 // ============================================
-app.listen(PORT, () => {
-  console.log(`🔥 Nexus API a correr em http://localhost:${PORT}`);
-});
+if (require.main === module) {
+  const { closeDb } = require('./lib/db');
+  const { stopReminderScheduler } = require('./routes/notifications');
+  const { createShutdown } = require('./lib/shutdown');
+  const { installUnhandledRejectionHandler } = require('./lib/unhandled-rejection');
+
+  const server = app.listen(PORT, () => {
+    console.log(`🔥 Nexus API a correr em http://localhost:${PORT}`);
+  });
+
+  const shutdown = createShutdown({ server, closeDb, stopTimers: stopReminderScheduler });
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  // Promessa rejeitada sem catch: registra só o código ou o nome do erro
+  // (nunca texto de pessoa) e encerra de forma ordenada, com saída 1, para o
+  // provedor reiniciar. Sem processo vivo em estado incerto.
+  installUnhandledRejectionHandler({ shutdown });
+}
 
 module.exports = app;

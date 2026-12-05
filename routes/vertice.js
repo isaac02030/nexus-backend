@@ -3,14 +3,52 @@
 // Rota para disparar notificações contextuais
 // ============================================
 
+const crypto   = require('crypto');
 const express  = require('express');
-const { Pool } = require('pg');
+const { db } = require('../lib/db');
 const auth     = require('../middleware/auth');
 const { generateNotification } = require('../vertice');
 const { sendNotification }     = require('./notifications');
+const { newsAllowedSql }       = require('../lib/notification-preferences');
+const {
+  FREE_DAY_CHECKIN_MESSAGE,
+  currentStreak,
+  missionDayContextFor,
+  previousMissionDay,
+  splitDoneDays
+} = require('../lib/mission-days');
+const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const router   = express.Router();
 
-const db = new Pool({ connectionString: process.env.DATABASE_URL });
+// Compara a chave recebida com a esperada em tempo constante (o resumo
+// sha256 deixa os dois do mesmo tamanho). Sem cabeçalho: não confere.
+function sameSecret(received, expected) {
+  if (typeof received !== 'string' || received === '') return false;
+  const a = crypto.createHash('sha256').update(received).digest();
+  const b = crypto.createHash('sha256').update(String(expected)).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+// Dia de hoje: o mesmo calendário do check-in, para o Grande Irmão não cobrar
+// um dia que o check-in recusaria como dia livre.
+async function missionToday(mission, userId, { now = new Date(), deviceTimezone = null } = {}) {
+  const clockRes = await db.query(
+    `SELECT to_char(reminder_time, 'HH24:MI') AS reminder_time, timezone
+     FROM users
+     WHERE id = $1`,
+    [userId]
+  );
+  const clock = clockRes.rows[0] || {};
+  return missionDayContextFor(mission, clock.reminder_time, clock.timezone, now, deviceTimezone);
+}
+
+// Dia livre: dentro da missão, mas fora dos dias escolhidos no contrato.
+function isFreeDay(dayNumber, durationDays, isMissionDay) {
+  return Number.isInteger(dayNumber)
+    && dayNumber >= 1
+    && dayNumber <= Number(durationDays)
+    && !isMissionDay(dayNumber);
+}
 
 // ============================================
 // OBTER MENSAGEM DO GRANDE IRMAO PARA O UTILIZADOR
@@ -64,12 +102,20 @@ router.get('/message', auth, async (req, res) => {
     }
 
     // Calcular dia atual
-    const started   = new Date(mission.started_at);
-    const today     = new Date();
-    const dayNumber = Math.floor((today - started) / (1000 * 60 * 60 * 24)) + 1;
+    const dayCtx = await missionToday(mission, userId, { deviceTimezone: deviceTimezoneFromRequest(req) });
+    const { dayNumber, isMissionDay, localDate } = dayCtx;
 
-    // Check-ins de hoje
-    const todayStr = today.toISOString().split('T')[0];
+    // Dia livre: o Grande Irmão não cobra check-in nem fala em falta.
+    if (isFreeDay(dayNumber, mission.duration_days, isMissionDay)) {
+      return res.json({
+        message: FREE_DAY_CHECKIN_MESSAGE,
+        day: dayNumber,
+        local_date: localDate || null,
+        mode: mission.mode,
+        user_done: false,
+        free_day: true
+      });
+    }
 
     const userCheckinRes = await db.query(
       `SELECT * FROM checkins WHERE mission_id = $1 AND user_id = $2 AND day_number = $3`,
@@ -93,18 +139,18 @@ router.get('/message', auth, async (req, res) => {
     }
 
     const streakDaysRes = await db.query(
-      `SELECT day_number FROM checkins
+      `SELECT day_number, completed, created_at FROM checkins
        WHERE mission_id = $1 AND user_id = $2 AND completed = true
        ORDER BY day_number DESC`,
       [mission.id, userId]
     );
-    const doneDays = new Set(streakDaysRes.rows.map(r => r.day_number));
-    let streak = 0;
-    for (let d = dayNumber; d >= 1; d--) {
-      if (doneDays.has(d)) streak++;
-      else break;
-    }
-    const recoveryNeeded = dayNumber > 1 && !doneDays.has(dayNumber - 1) && !userDoneToday;
+    const { forMisses } = splitDoneDays(streakDaysRes.rows, mission.started_at, dayCtx.zone, dayNumber);
+    // Dias livres não contam nem quebram a sequência, como no check-in.
+    const streak = currentStreak(forMisses, dayNumber, isMissionDay);
+    // A recuperação olha o dia da missão anterior (pode ser antes de um dia livre).
+    // created_at cobre o dia que a troca fez aparecer; hoje não entra nisso.
+    const previousDay = previousMissionDay(dayNumber, isMissionDay);
+    const recoveryNeeded = previousDay >= 1 && !forMisses.has(previousDay) && !userDoneToday;
 
     // Scores — ler direto da tabela checkins (fonte da verdade)
     const scoresRes = await db.query(
@@ -147,6 +193,7 @@ router.get('/message', auth, async (req, res) => {
     res.json({
       message: body,
       day: dayNumber,
+      local_date: localDate || null,
       mode: mission.mode,
       user_done: userDoneToday
     });
@@ -158,66 +205,66 @@ router.get('/message', auth, async (req, res) => {
 });
 
 // ============================================
-// DISPARAR NOTIFICAÇÕES PARA TODOS
+// NOVIDADES PARA QUEM ESCOLHEU RECEBER
 // POST /api/vertice/notify-all
-// (Chamado por um cron job ou manualmente)
+// Cabeçalho: x-vertice-secret (chave própria, VERTICE_SECRET)
+// Body: { title, body } (o texto da novidade, igual para todos)
+//
+// Decisão de 22/11 (lembretes separados das novidades): só sai para quem
+// tem novidades = sim (migração 009) e só com o conteúdo da novidade.
+// Antes, esta rota mandava a frase do Grande Irmão sobre a missão a TODAS
+// as missões ativas ou em espera, sem escolha da pessoa; isso saiu daqui
+// (os lembretes da missão ficam no motor de lembretes, para quem tem
+// lembretes = sim). Antes da 009: ninguém tem novidades = sim, nada sai.
+// O texto da novidade não vai para log.
 // ============================================
+const NEWS_TITLE_MAX = 80;
+const NEWS_BODY_MAX = 280;
+const NEWS_CONTENT_MESSAGE = `Falta o texto da novidade: título (até ${NEWS_TITLE_MAX} caracteres) e texto (até ${NEWS_BODY_MAX}).`;
+
+function newsText(value, max) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!text || [...text].length > max) return null;
+  return text;
+}
+
 router.post('/notify-all', async (req, res) => {
-  // Chave secreta para proteger este endpoint (VERTICE_SECRET, separado do JWT)
-  const secret = req.headers['x-vertice-secret'];
-  const expected = process.env.VERTICE_SECRET || process.env.JWT_SECRET;
-  if (secret !== expected) {
+  // Chave própria deste endpoint (VERTICE_SECRET). Não usa o JWT_SECRET
+  // como reserva: se a chave falta ou é igual à do login, fica desligado.
+  const expected = process.env.VERTICE_SECRET;
+  if (!expected || expected === process.env.JWT_SECRET) {
+    return res.status(503).json({ error: 'O envio de avisos está desligado: falta configurar a chave própria dele (VERTICE_SECRET).' });
+  }
+  if (!sameSecret(req.headers['x-vertice-secret'], expected)) {
     return res.status(401).json({ error: 'Não autorizado.' });
   }
 
+  const title = newsText(req.body && req.body.title, NEWS_TITLE_MAX);
+  const body = newsText(req.body && req.body.body, NEWS_BODY_MAX);
+  if (!title || !body) {
+    return res.status(400).json({ error: NEWS_CONTENT_MESSAGE, code: 'news_content_required' });
+  }
+
   try {
-    // Buscar todas as missões ativas
-    const missionsRes = await db.query(
-      `SELECT m.*, u1.id AS uid1, u2.id AS uid2
-       FROM missions m
-       JOIN users u1 ON m.user_id = u1.id
-       LEFT JOIN users u2 ON m.partner_id = u2.id
-       WHERE m.status IN ('active', 'waiting')`
+    // Só quem disse sim às novidades e tem o push ligado em algum aparelho.
+    const recipientsRes = await db.query(
+      `SELECT u.id
+       FROM users u
+       WHERE ${newsAllowedSql('u')}
+         AND EXISTS (SELECT 1 FROM push_subscriptions ps WHERE ps.user_id = u.id)
+       ORDER BY u.id`
     );
 
     let sent = 0;
-
-    for (const mission of missionsRes.rows) {
-      const usersToNotify = [mission.user_id];
-      if (mission.partner_id) usersToNotify.push(mission.partner_id);
-
-      for (const userId of usersToNotify) {
-        const started   = new Date(mission.started_at || Date.now());
-        const dayNumber = Math.floor((Date.now() - started) / (1000 * 60 * 60 * 24)) + 1;
-
-        const checkinRes = await db.query(
-          `SELECT * FROM checkins WHERE mission_id = $1 AND user_id = $2 AND day_number = $3`,
-          [mission.id, userId, dayNumber]
-        );
-        const userDoneToday = checkinRes.rows.length > 0;
-
-        const context = {
-          mode: mission.status === 'waiting' ? 'solo' : mission.mode,
-          dayNumber,
-          streak: 0,
-          userScore: 0,
-          partnerScore: 0,
-          rivalDoneToday: false,
-          partnerDoneToday: false,
-          userDoneToday,
-          isWaiting: mission.status === 'waiting'
-        };
-
-        const { title, body } = generateNotification(context);
-        await sendNotification(userId, title, body);
-        sent++;
-      }
+    for (const row of recipientsRes.rows) {
+      const attempted = await sendNotification(row.id, title, body, undefined, { kind: 'news' });
+      if (attempted > 0) sent++;
     }
 
     res.json({ success: true, notifications_sent: sent });
-
   } catch (err) {
-    console.error(err);
+    console.error('Erro no envio de novidades:', (err && (err.code || err.name)) || 'unknown');
     res.status(500).json({ error: 'Erro ao enviar notificações.' });
   }
 });

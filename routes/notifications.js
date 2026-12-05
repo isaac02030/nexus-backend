@@ -1,56 +1,159 @@
 // ============================================
 // NEXUS - Push Notifications
-// Web Push API com VAPID + lembretes diarios
+// Web Push API com VAPID + lembretes diarios.
+// Quem escolheu horario: o principal sai nesse horario (fuso da pessoa),
+// sempre com missao ativa. Os dois extras (alvo 13:00 e 20:30, entre
+// 09:00 e 21:30) so saem sem check-in de hoje.
+// O numero do dia e o do calendario: fuso gravado do lembrete, senao Lisboa.
+// O varredor nao tem aparelho, entao nao le X-Timezone.
+// Quem nao escolheu horario mantem as janelas antigas do relogio do servidor.
+// O envio e so push: nao grava mensagem e nao conta no limite de chat.
+// Dia livre (fora dos dias da missao escolhidos no contrato): nenhum
+// lembrete, nem o principal nem os extras, na data local da pessoa.
+// Escolhas de avisos (lib/notification-preferences.js, migração 009): todo
+// push daqui é "lembrete da missão" e só sai para quem tem lembretes = sim.
+// Novidades só saem pelo notify-all, para quem tem novidades = sim.
 // ============================================
 
 const express = require('express');
 const webpush = require('web-push');
-const { Pool } = require('pg');
+const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
+const {
+  CHECKED_IN_ON_LOCAL_DATE_SQL,
+  getDueReminders,
+  getLocalDateKey,
+  isMissionDayOpen,
+  resolveReminderSettings
+} = require('../lib/reminder-schedule');
+const { missionDayContextFor, splitDoneDays } = require('../lib/mission-days');
+const { allowedSqlFor, remindersAllowedSql } = require('../lib/notification-preferences');
+const { sweepMissionContexts } = require('../lib/mission-context-cleanup');
 
 const router = express.Router();
-const db = new Pool({ connectionString: process.env.DATABASE_URL });
 
-webpush.setVapidDetails(
-  process.env.VAPID_EMAIL,
-  process.env.VAPID_PUBLIC_KEY,
-  process.env.VAPID_PRIVATE_KEY
+// Sem as três chaves, a biblioteca lançaria ao carregar a rota e o servidor
+// cairia. O aviso na subida já diz o que falta; aqui só não configuramos.
+// Os envios sem configuração são registrados e descartados sem derrubar nada.
+const vapidConfigured = Boolean(
+  process.env.VAPID_EMAIL && process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY
 );
+if (process.env.NODE_ENV !== 'test' && vapidConfigured) {
+  webpush.setVapidDetails(
+    process.env.VAPID_EMAIL,
+    process.env.VAPID_PUBLIC_KEY,
+    process.env.VAPID_PRIVATE_KEY
+  );
+}
 
 let reminderSchedulerStarted = false;
+const reminderTimers = [];
 let reminderSweepRunning = false;
 
 router.get('/vapid-key', (req, res) => {
   res.json({ publicKey: process.env.VAPID_PUBLIC_KEY });
 });
 
+// Auditoria do Argos (30/11), itens 2 e 9:
+// - o endpoint precisa ser https:// de um serviço de push conhecido (nada de
+//   o servidor mandar POST para uma URL qualquer);
+// - um endpoint é de UMA conta só: ao inscrever, sai o mesmo endpoint de
+//   outra conta (aparelho compartilhado: o aviso de A não chega para B);
+// - keys faltando: 400, não 500;
+// - DELETE /subscribe apaga só o endpoint da própria pessoa (ao sair).
+const PUSH_HOSTS = ['fcm.googleapis.com', 'updates.push.services.mozilla.com'];
+const PUSH_HOST_SUFFIXES = ['.push.apple.com', '.notify.windows.com'];
+const PUSH_ENDPOINT_MAX = 1000;
+const PUSH_KEY_MAX = 200;
+const SUBSCRIPTION_INVALID_MESSAGE = 'Não foi possível ativar os avisos neste aparelho. Tente de novo.';
+
+function pushEndpointOk(value) {
+  if (typeof value !== 'string' || !value || value.length > PUSH_ENDPOINT_MAX) return false;
+  let url;
+  try {
+    url = new URL(value);
+  } catch (err) {
+    return false;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return false;
+  const host = url.hostname.toLowerCase();
+  return PUSH_HOSTS.includes(host) || PUSH_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
+function pushKeyOk(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= PUSH_KEY_MAX && /^[A-Za-z0-9_=-]+$/.test(value);
+}
+
 router.post('/subscribe', auth, async (req, res) => {
-  const { subscription } = req.body;
+  const subscription = req.body && req.body.subscription;
   const userId = req.user.userId;
 
-  if (!subscription?.endpoint) {
-    return res.status(400).json({ error: 'Subscricao invalida.' });
+  if (!subscription || typeof subscription !== 'object' || !pushEndpointOk(subscription.endpoint)
+    || !subscription.keys || typeof subscription.keys !== 'object'
+    || !pushKeyOk(subscription.keys.p256dh) || !pushKeyOk(subscription.keys.auth)) {
+    return res.status(400).json({ error: SUBSCRIPTION_INVALID_MESSAGE, code: 'invalid_subscription' });
   }
 
+  let client;
   try {
-    await db.query(
+    client = await db.connect();
+    await client.query('BEGIN');
+    // Trava por endpoint: duas contas no mesmo aparelho ao mesmo tempo não
+    // ficam as duas com ele.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [subscription.endpoint]);
+    await client.query(
+      'DELETE FROM push_subscriptions WHERE endpoint = $1 AND user_id <> $2',
+      [subscription.endpoint, userId]
+    );
+    await client.query(
       `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (user_id, endpoint)
        DO UPDATE SET p256dh = $3, auth = $4`,
       [userId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth]
     );
-
+    await client.query('COMMIT');
     res.json({ success: true, message: 'Notificacoes ativadas.' });
   } catch (err) {
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
+    }
     res.status(500).json({ error: 'Erro ao registar subscricao.' });
+  } finally {
+    if (client) client.release();
   }
 });
 
-async function sendNotification(userId, title, body, url = '/nexus/nexus-dashboard.html') {
+// Sair da conta: apaga só a inscrição desta pessoa neste aparelho.
+router.delete('/subscribe', auth, async (req, res) => {
+  const endpoint = req.body && req.body.endpoint;
+  if (typeof endpoint !== 'string' || !endpoint || endpoint.length > PUSH_ENDPOINT_MAX) {
+    return res.status(400).json({ error: SUBSCRIPTION_INVALID_MESSAGE, code: 'invalid_subscription' });
+  }
   try {
     const result = await db.query(
-      'SELECT * FROM push_subscriptions WHERE user_id = $1',
+      'DELETE FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2',
+      [req.user.userId, endpoint]
+    );
+    res.json({ removed: result.rowCount > 0 });
+  } catch (err) {
+    res.status(500).json({ error: 'Erro ao remover subscricao.' });
+  }
+});
+
+// kind: 'mission' (lembretes da missão, o padrão) ou 'news' (novidades).
+// O banco só devolve as inscrições se a pessoa escolheu receber esse tipo:
+// sem o sim, nada sai. Devolve quantos envios foram tentados.
+async function sendNotification(userId, title, body, url = '/nexus/nexus-dashboard.html', { kind = 'mission' } = {}) {
+  const allowed = allowedSqlFor(kind, 'u');
+  let attempted = 0;
+  try {
+    const result = await db.query(
+      `SELECT ps.endpoint, ps.p256dh, ps.auth
+       FROM push_subscriptions ps
+       JOIN users u ON u.id = ps.user_id
+       WHERE ps.user_id = $1
+         AND ${allowed}`,
       [userId]
     );
 
@@ -63,6 +166,7 @@ async function sendNotification(userId, title, body, url = '/nexus/nexus-dashboa
       };
 
       try {
+        attempted += 1;
         await webpush.sendNotification(subscription, payload);
       } catch (err) {
         if (err.statusCode === 410) {
@@ -71,26 +175,35 @@ async function sendNotification(userId, title, body, url = '/nexus/nexus-dashboa
       }
     }
   } catch (err) {
-    console.error('Erro ao enviar notificacao:', err);
+    console.error('Erro ao enviar notificacao:', (err && (err.code || err.name)) || 'unknown');
   }
+  return attempted;
 }
 
-function buildCheckinNotification(mission, actorName) {
-  if (mission.mode === 'duo') {
+function buildReminderCopy(kind, mission, dayNumber, options = {}) {
+  const cleanTitle = (mission.title || 'A missao').trim();
+  const checkedInToday = options.checkedInToday === true;
+
+  if (kind === 'main') {
+    if (checkedInToday) {
+      return {
+        title: 'O lembrete do teu horario.',
+        body: `${cleanTitle}: dia ${dayNumber} ja tem registo.`
+      };
+    }
+
     return {
-      title: 'O teu parceiro ja cumpriu.',
-      body: `${actorName} ja fechou o dia. Falta o teu registo para manterem o pacto.`
+      title: 'Hora do teu lembrete.',
+      body: `${cleanTitle}: este e o horario que escolheste. Falta o registo do dia ${dayNumber}.`
     };
   }
 
-  return {
-    title: 'O teu rival mexeu-se primeiro.',
-    body: `${actorName} ja registou o dia. Se nao responderes hoje, ele ganha terreno.`
-  };
-}
-
-function buildReminderCopy(kind, mission, dayNumber) {
-  const cleanTitle = (mission.title || 'A missao').trim();
+  if (typeof kind === 'string' && kind.startsWith('extra_')) {
+    return {
+      title: 'Hoje ainda nao existe prova.',
+      body: `${cleanTitle}: falta o teu registo no dia ${dayNumber}.`
+    };
+  }
 
   switch (kind) {
     case 'midday_recovery':
@@ -117,33 +230,17 @@ function buildReminderCopy(kind, mission, dayNumber) {
   }
 }
 
-async function ensureReminderLogTable() {
-  await db.query(`
-    CREATE TABLE IF NOT EXISTS notification_log (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      mission_id INTEGER NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
-      kind VARCHAR(40) NOT NULL,
-      sent_on DATE NOT NULL DEFAULT CURRENT_DATE,
-      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-      UNIQUE (user_id, mission_id, kind, sent_on)
-    )
-  `);
-}
+async function markReminderSent(userId, missionId, kind, sentOn = null) {
+  if (sentOn) {
+    await db.query(
+      `INSERT INTO notification_log (user_id, mission_id, kind, sent_on)
+       VALUES ($1, $2, $3, $4::date)
+       ON CONFLICT (user_id, mission_id, kind, sent_on) DO NOTHING`,
+      [userId, missionId, kind, sentOn]
+    );
+    return;
+  }
 
-async function wasReminderSent(userId, missionId, kind) {
-  const result = await db.query(
-    `SELECT 1
-     FROM notification_log
-     WHERE user_id = $1 AND mission_id = $2 AND kind = $3 AND sent_on = CURRENT_DATE
-     LIMIT 1`,
-    [userId, missionId, kind]
-  );
-
-  return result.rows.length > 0;
-}
-
-async function markReminderSent(userId, missionId, kind) {
   await db.query(
     `INSERT INTO notification_log (user_id, mission_id, kind)
      VALUES ($1, $2, $3)
@@ -152,29 +249,88 @@ async function markReminderSent(userId, missionId, kind) {
   );
 }
 
-function getReminderKind(now, missedYesterday) {
-  const hour = now.getHours();
+async function sentReminderKinds(userId, missionId, sentOn) {
+  const result = sentOn
+    ? await db.query(
+      `SELECT kind
+       FROM notification_log
+       WHERE user_id = $1 AND mission_id = $2 AND sent_on = $3::date`,
+      [userId, missionId, sentOn]
+    )
+    : await db.query(
+      `SELECT kind
+       FROM notification_log
+       WHERE user_id = $1 AND mission_id = $2 AND sent_on = CURRENT_DATE`,
+      [userId, missionId]
+    );
 
-  if (hour >= 12 && hour < 15) {
-    return missedYesterday ? 'midday_recovery' : 'midday_nudge';
-  }
-
-  if (hour >= 19 && hour < 22) {
-    return missedYesterday ? 'evening_recovery' : 'evening_nudge';
-  }
-
-  return null;
+  return result.rows.map(row => row.kind);
 }
 
-async function runReminderSweep() {
+async function deliverDueReminders(participant, mission, now, dayNumber, todayDone, yesterdayDone, isMissionDay = () => true) {
+  const settings = resolveReminderSettings(participant.reminderTime, participant.timezone);
+  if (settings.mode === 'invalid') return;
+
+  // Ontem livre nao e falta: o aviso de recuperacao ("Ontem falhou") so sai
+  // quando ontem era dia da missao.
+  const missedYesterday = dayNumber > 1
+    && isMissionDay(dayNumber - 1)
+    && !yesterdayDone.has(Number(participant.id));
+  let checkedInToday = false;
+  let sentOn = null;
+
+  if (settings.mode === 'chosen') {
+    sentOn = getLocalDateKey(now, settings.zone);
+    if (!sentOn) return;
+
+    const checked = await db.query(CHECKED_IN_ON_LOCAL_DATE_SQL, [
+      mission.id,
+      participant.id,
+      settings.zone,
+      sentOn
+    ]);
+    checkedInToday = checked.rows.length > 0;
+  } else {
+    checkedInToday = todayDone.has(Number(participant.id));
+  }
+
+  const due = getDueReminders({
+    now,
+    reminderTime: settings.mode === 'chosen' ? settings.clock : null,
+    timezone: settings.mode === 'chosen' ? settings.zone : null,
+    hasActiveMission: true,
+    checkedInToday,
+    missedYesterday,
+    alreadySent: await sentReminderKinds(participant.id, mission.id, sentOn)
+  });
+
+  for (const item of due) {
+    const copy = buildReminderCopy(item.slot, mission, dayNumber, { checkedInToday });
+    // So push. Nao entra em messages nem no assistente, entao nao conta no limite de chat.
+    await sendNotification(participant.id, copy.title, copy.body);
+    await markReminderSent(participant.id, mission.id, item.slot, item.localDate);
+  }
+}
+
+function missionDayFor(participant, mission, now) {
+  const settings = resolveReminderSettings(participant.reminderTime, participant.timezone);
+  if (settings.mode === 'invalid') return null;
+
+  // Sem cabeçalho nesta rotina. Fuso gravado, senão Lisboa.
+  const ctx = missionDayContextFor(mission, participant.reminderTime, participant.timezone, now, null);
+  const { dayNumber, isMissionDay } = ctx;
+  if (!isMissionDayOpen(dayNumber, mission.duration_days)) return null;
+  if (!isMissionDay(dayNumber)) return null;
+  return { dayNumber, isMissionDay, zone: ctx.zone };
+}
+
+async function runReminderSweep(now = new Date()) {
   if (reminderSweepRunning) return;
   reminderSweepRunning = true;
 
   try {
-    await ensureReminderLogTable();
-
-    const now = new Date();
-
+    // mission_weekdays via to_jsonb: NULL (todos os dias) enquanto a
+    // migracao 004 nao estiver aplicada, sem quebrar a consulta.
     const missionsRes = await db.query(`
       SELECT
         m.id,
@@ -182,10 +338,15 @@ async function runReminderSweep() {
         m.mode,
         m.started_at,
         m.duration_days,
+        to_jsonb(m) -> 'mission_weekdays' AS mission_weekdays,
         m.user_id,
         m.partner_id,
-        u1.username AS user_name,
-        u2.username AS partner_name
+        to_char(u1.reminder_time, 'HH24:MI') AS user_reminder_time,
+        u1.timezone AS user_timezone,
+        ${remindersAllowedSql('u1')} AS user_reminders_on,
+        to_char(u2.reminder_time, 'HH24:MI') AS partner_reminder_time,
+        u2.timezone AS partner_timezone,
+        ${remindersAllowedSql('u2')} AS partner_reminders_on
       FROM missions m
       JOIN users u1 ON u1.id = m.user_id
       LEFT JOIN users u2 ON u2.id = m.partner_id
@@ -193,43 +354,69 @@ async function runReminderSweep() {
     `);
 
     for (const mission of missionsRes.rows) {
-      const startedAt = new Date(mission.started_at);
-      const dayNumber = Math.floor((now - startedAt) / (1000 * 60 * 60 * 24)) + 1;
-
-      if (dayNumber < 1 || dayNumber > mission.duration_days) continue;
-
-      const checkinsRes = await db.query(
-        `SELECT user_id, day_number
-         FROM checkins
-         WHERE mission_id = $1 AND completed = true AND day_number IN ($2, $3)`,
-        [mission.id, dayNumber, Math.max(dayNumber - 1, 1)]
-      );
-
-      const todayDone = new Set(
-        checkinsRes.rows.filter(row => row.day_number === dayNumber).map(row => row.user_id)
-      );
-      const yesterdayDone = new Set(
-        checkinsRes.rows.filter(row => row.day_number === dayNumber - 1).map(row => row.user_id)
-      );
-
+      // Só quem tem lembretes = sim (antes da 009: como antes). Quem não
+      // quer lembrete nem é avaliado: nada é enviado nem marcado como enviado.
       const participants = [
-        { id: mission.user_id, username: mission.user_name },
-        mission.partner_id ? { id: mission.partner_id, username: mission.partner_name } : null
+        mission.user_reminders_on === true ? {
+          id: mission.user_id,
+          reminderTime: mission.user_reminder_time,
+          timezone: mission.user_timezone
+        } : null,
+        mission.partner_id && mission.partner_reminders_on === true ? {
+          id: mission.partner_id,
+          reminderTime: mission.partner_reminder_time,
+          timezone: mission.partner_timezone
+        } : null
       ].filter(Boolean);
 
+      const active = [];
       for (const participant of participants) {
-        if (todayDone.has(participant.id)) continue;
+        const day = missionDayFor(participant, mission, now);
+        if (day == null) continue;
+        active.push({ participant, dayNumber: day.dayNumber, isMissionDay: day.isMissionDay });
+      }
+      if (active.length === 0) continue;
 
-        const missedYesterday = dayNumber > 1 && !yesterdayDone.has(participant.id);
-        const reminderKind = getReminderKind(now, missedYesterday);
-        if (!reminderKind) continue;
+      const dayNumbers = [...new Set(active.flatMap((item) => [
+        item.dayNumber,
+        Math.max(item.dayNumber - 1, 1),
+        Math.max(item.dayNumber - 2, 1)
+      ]))];
+      const placeholders = dayNumbers.map((_, index) => `$${index + 2}`).join(', ');
+      const checkinsRes = await db.query(
+        `SELECT user_id, day_number, created_at
+         FROM checkins
+         WHERE mission_id = $1 AND completed = true AND day_number IN (${placeholders})`,
+        [mission.id, ...dayNumbers]
+      );
 
-        const alreadySent = await wasReminderSent(participant.id, mission.id, reminderKind);
-        if (alreadySent) continue;
+      for (const item of active) {
+        const todayDone = new Set(
+          checkinsRes.rows
+            .filter(row => Number(row.day_number) === item.dayNumber)
+            .map(row => Number(row.user_id))
+        );
+        const yesterdayDone = new Set();
+        const userIds = new Set(checkinsRes.rows.map(row => Number(row.user_id)));
+        for (const userId of userIds) {
+          const rows = checkinsRes.rows.filter(row => Number(row.user_id) === userId);
+          const { forMisses } = splitDoneDays(rows, mission.started_at, item.zone, item.dayNumber);
+          if (item.dayNumber > 1 && forMisses.has(item.dayNumber - 1)) yesterdayDone.add(userId);
+        }
 
-        const copy = buildReminderCopy(reminderKind, mission, dayNumber);
-        await sendNotification(participant.id, copy.title, copy.body);
-        await markReminderSent(participant.id, mission.id, reminderKind);
+        try {
+          await deliverDueReminders(
+            item.participant,
+            mission,
+            now,
+            item.dayNumber,
+            todayDone,
+            yesterdayDone,
+            item.isMissionDay
+          );
+        } catch (err) {
+          console.error('Erro ao avaliar lembrete:', err.message);
+        }
       }
     }
   } catch (err) {
@@ -243,74 +430,49 @@ function startReminderScheduler() {
   if (reminderSchedulerStarted) return;
   reminderSchedulerStarted = true;
 
-  ensureReminderLogTable().catch(err => {
-    console.error('Erro ao preparar notification_log:', err);
-  });
-
-  setTimeout(runReminderSweep, 20000);
-  setInterval(runReminderSweep, 15 * 60 * 1000);
+  reminderTimers.push(setTimeout(runReminderSweep, 20000));
+  reminderTimers.push(setInterval(runReminderSweep, 15 * 60 * 1000));
+  // Mesma rotina, outro trabalho: apaga o contexto de missões terminadas
+  // (decisão de 01/12; lib/mission-context-cleanup). De hora em hora.
+  reminderTimers.push(setTimeout(runMissionContextSweep, 30000));
+  reminderTimers.push(setInterval(runMissionContextSweep, 60 * 60 * 1000));
 }
 
-router.post('/checkin', auth, async (req, res) => {
-  const { mission_id } = req.body;
-  const userId = req.user.userId;
-
+let contextSweepRunning = false;
+async function runMissionContextSweep() {
+  if (contextSweepRunning) return;
+  contextSweepRunning = true;
   try {
-    const missionRes = await db.query(
-      `SELECT m.*, u.username AS user_name
-       FROM missions m
-       JOIN users u ON u.id = $2
-       WHERE m.id = $1 AND (m.user_id = $2 OR m.partner_id = $2)`,
-      [mission_id, userId]
-    );
-
-    const mission = missionRes.rows[0];
-    if (!mission || !mission.partner_id) return res.json({ sent: false });
-
-    const rivalId = mission.user_id === userId ? mission.partner_id : mission.user_id;
-    const copy = buildCheckinNotification(mission, mission.user_name);
-
-    await sendNotification(
-      rivalId,
-      copy.title,
-      copy.body,
-      '/nexus/nexus-dashboard.html'
-    );
-
-    res.json({ sent: true });
+    await sweepMissionContexts(db);
   } catch (err) {
-    res.status(500).json({ error: 'Erro ao notificar.' });
+    console.error('Erro na limpeza do contexto das missões:', err && err.code ? err.code : 'erro');
+  } finally {
+    contextSweepRunning = false;
   }
+}
+
+// Para os lembretes no desligamento (antes de fechar o Pool).
+function stopReminderScheduler() {
+  for (const timer of reminderTimers) clearTimeout(timer);
+  reminderTimers.length = 0;
+  reminderSchedulerStarted = false;
+}
+
+// /checkin e /message: só o app antigo (nexus/) chamava. O nexus-v2 não usa
+// (conferido no main do site, 30/11). Mandavam push ao par com texto e nome
+// vindos do corpo, sem bloqueio, filtro de crise nem limite (auditoria do
+// Argos, item 5). Desligadas: 410, sem consultar nada nem enviar push.
+const OLD_ROUTE_GONE_MESSAGE = 'Esta rota foi desativada.';
+router.post('/checkin', auth, (req, res) => {
+  res.status(410).json({ error: OLD_ROUTE_GONE_MESSAGE, code: 'gone' });
 });
 
-router.post('/message', auth, async (req, res) => {
-  const { mission_id, sender_name } = req.body;
-  const userId = req.user.userId;
-
-  try {
-    const missionRes = await db.query(
-      'SELECT * FROM missions WHERE id = $1 AND (user_id = $2 OR partner_id = $2)',
-      [mission_id, userId]
-    );
-
-    const mission = missionRes.rows[0];
-    if (!mission || !mission.partner_id) return res.json({ sent: false });
-
-    const rivalId = mission.user_id === userId ? mission.partner_id : mission.user_id;
-
-    await sendNotification(
-      rivalId,
-      'Ha uma resposta a tua espera.',
-      `${sender_name} mexeu no chat da missao. Se deixares passar, perdes o ritmo da conversa.`,
-      '/nexus/nexus-dashboard.html'
-    );
-
-    res.json({ sent: true });
-  } catch (err) {
-    res.status(500).json({ error: 'Erro ao notificar.' });
-  }
+router.post('/message', auth, (req, res) => {
+  res.status(410).json({ error: OLD_ROUTE_GONE_MESSAGE, code: 'gone' });
 });
 
-startReminderScheduler();
+if (process.env.NODE_ENV !== 'test') {
+  startReminderScheduler();
+}
 
-module.exports = { router, sendNotification };
+module.exports = { router, sendNotification, runReminderSweep, runMissionContextSweep, stopReminderScheduler };

@@ -4,47 +4,118 @@
 // ============================================
 
 const express = require('express');
-const { Pool } = require('pg');
+const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
+const { validateMissionWeekdays, missionDayContextFor } = require('../lib/mission-days');
+const { reminderClock } = require('../lib/mission-today');
+const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
+const { parseArea, parseSubject, SUBJECT_TOO_LONG_MESSAGE } = require('../lib/community-access');
+const { tooLongToFilter } = require('../lib/note-limit');
+const { classifyNote } = require('../lib/crisis-filter');
+const { publicMission } = require('../lib/mission-public');
+
+// Dia do calendário para a tela. Não substitui started_at.
+// Sem início: day e local_date ficam null (a missão ainda não tem dia).
+function withMissionDay(row, clock, deviceTimezone, now) {
+  const pub = publicMission(row);
+  if (!pub || pub.started_at == null || pub.started_at === '') {
+    return { ...pub, day: null, local_date: null };
+  }
+  const ctx = missionDayContextFor(pub, clock.reminder_time, clock.timezone, now, deviceTimezone);
+  return {
+    ...pub,
+    day: Number.isInteger(ctx.dayNumber) ? ctx.dayNumber : null,
+    local_date: ctx.localDate || null
+  };
+}
+const { canOpenMission, missionLimitBody } = require('../lib/mission-limit');
+const { reserveContextSave, releaseContextSave, markContextSaved } = require('../lib/context-gate');
+const { clearEndedMissionContext, clearLeftDuoMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
+
+// Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
+// de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).
+// Com alerta em qualquer campo, a missão não é criada, nada é gravado e o
+// texto não vai para log; vale o nível mais alto entre os campos.
+const MISSION_CRISIS_MESSAGE = 'A missão não foi criada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
+const MISSION_TEXT_FIELDS = Object.freeze([
+  'title', 'category', 'description', 'daily_minimum', 'commitment_window', 'why_it_matters',
+  'fallback_plan', 'study_focus', 'study_current_stage', 'study_target_outcome', 'subject', 'context'
+]);
+
+// Contexto da missão (migração 021, decisão de 01/12): até 280 caracteres,
+// opcional, editável. Textos para o sim do dono do projeto.
+const CONTEXT_MAX = 280;
+const CONTEXT_TOO_LONG_MESSAGE = `A descrição passou do limite de ${CONTEXT_MAX} letras. Encurte um pouco e guarde de novo.`;
+const CONTEXT_NOT_TEXT_MESSAGE = 'A descrição precisa ser um texto. Escreva de novo e guarde.';
+const CONTEXT_UNAVAILABLE_MESSAGE = 'Ainda não dá para guardar a descrição. Tente de novo mais tarde.';
+// O que a pessoa lê diz «descrição» (decisão de 01/12, tabela da Clara);
+// o código, a rota e o campo continuam «context».
+const CONTEXT_SAVED_MESSAGE = 'Descrição guardada.';
+const CONTEXT_CLEARED_MESSAGE = 'Descrição apagada.';
+const CONTEXT_LIMIT_MESSAGE = 'Você já mudou a descrição 5 vezes hoje. Amanhã dá para mudar de novo.';
+const CONTEXT_ENDED_MESSAGE = 'Esta missão já terminou, então a descrição não é guardada. Para o Grande Irmão te acompanhar, comece uma missão nova.';
+const FINAL_STATUS_SQL = FINAL_MISSION_STATUSES.map((s) => `'${s}'`).join(', ');
+const CONTEXT_CRISIS_MESSAGE = 'A descrição não foi guardada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
+
+// Vazio vira null (apaga o contexto). Não texto ou longo demais: erro.
+function parseContext(value) {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false, error: CONTEXT_NOT_TEXT_MESSAGE, code: 'invalid_context' };
+  const text = value.replace(/\s+/g, ' ').trim();
+  if (!text) return { ok: true, value: null };
+  if (Array.from(text).length > CONTEXT_MAX) return { ok: false, error: CONTEXT_TOO_LONG_MESSAGE, code: 'context_too_long' };
+  return { ok: true, value: text };
+}
+
+// Nível e modo de prova: listas fechadas (os valores do site novo e do app
+// antigo; o servidor já entende estes, em missionLevelRank e na prova do
+// check-in). Fora da lista: 400. Sem o campo: o padrão de sempre.
+const MISSION_LEVELS = Object.freeze(['iniciante', 'intermedio', 'intermediario', 'avancado']);
+const PROOF_MODES = Object.freeze(['self_report', 'text_note', 'workout_proof', 'study_note', 'artifact_note']);
+const LEVEL_INVALID_MESSAGE = 'Escolha um nível da lista.';
+const PROOF_INVALID_MESSAGE = 'Escolha um modo de prova da lista.';
+
+// Teto de proteção (2.000, lib/note-limit.js) antes do filtro de crise.
+// Assunto e contexto usam a frase de «longo demais» que já existe. Os outros
+// campos do contrato não tinham limite nem frase: esta foi aprovada pelo
+// dono do projeto em 02/12.
+const MISSION_TEXT_TOO_LONG_MESSAGE = 'Um dos textos da missão ficou longo demais. Encurte um pouco e envie de novo.';
+function missionTooLong(body) {
+  if (!body || typeof body !== 'object') return null;
+  for (const field of MISSION_TEXT_FIELDS) {
+    if (!tooLongToFilter(body[field])) continue;
+    if (field === 'subject') return { error: SUBJECT_TOO_LONG_MESSAGE, code: 'invalid_subject' };
+    if (field === 'context') return { error: CONTEXT_TOO_LONG_MESSAGE, code: 'context_too_long' };
+    return { error: MISSION_TEXT_TOO_LONG_MESSAGE, code: 'text_too_long' };
+  }
+  return null;
+}
+
+function missionCrisisLevel(body) {
+  if (!body || typeof body !== 'object') return null;
+  let level = null;
+  for (const field of MISSION_TEXT_FIELDS) {
+    if (typeof body[field] !== 'string') continue;
+    const found = classifyNote(body[field]);
+    if (found === 'alto') return 'alto';
+    if (found) level = found;
+  }
+  return level;
+}
 const router = express.Router();
 
-const db = new Pool({ connectionString: process.env.DATABASE_URL });
-let missionContractReady = false;
 let missionParticipantHealingReady = false;
+
+// Auto-matching stays off unless the environment explicitly sets MATCHING_ENABLED=true.
+function isMatchingEnabled() {
+  return String(process.env.MATCHING_ENABLED || '').toLowerCase() === 'true';
+}
 
 function missionParticipantWhere(alias = 'm', userParam = '$1') {
   return `(
     ${alias}.user_id = ${userParam}
     OR ${alias}.partner_id = ${userParam}
-    OR EXISTS (
-      SELECT 1 FROM checkins c
-      WHERE c.mission_id = ${alias}.id
-        AND c.user_id = ${userParam}
-    )
-    OR EXISTS (
-      SELECT 1 FROM messages msg
-      WHERE msg.mission_id = ${alias}.id
-        AND msg.sender_id = ${userParam}
-    )
   )`;
-}
-
-async function ensureMissionContractColumns() {
-  if (missionContractReady) return;
-
-  await db.query(`
-    ALTER TABLE missions
-      ADD COLUMN IF NOT EXISTS daily_minimum VARCHAR(120),
-      ADD COLUMN IF NOT EXISTS commitment_window VARCHAR(120),
-      ADD COLUMN IF NOT EXISTS why_it_matters TEXT,
-      ADD COLUMN IF NOT EXISTS fallback_plan TEXT,
-      ADD COLUMN IF NOT EXISTS proof_mode VARCHAR(40),
-      ADD COLUMN IF NOT EXISTS study_focus VARCHAR(160),
-      ADD COLUMN IF NOT EXISTS study_current_stage VARCHAR(160),
-      ADD COLUMN IF NOT EXISTS study_target_outcome TEXT
-  `);
-
-  missionContractReady = true;
 }
 
 async function healPairedMissionParticipants() {
@@ -76,7 +147,10 @@ async function healPairedMissionParticipants() {
       GROUP BY m.id
     )
     UPDATE missions m
-    SET partner_id = r.recovered_user_id
+    SET partner_id = r.recovered_user_id,
+        -- Parceiro que entra sempre tem início de par (a conversa só mostra
+        -- o que veio depois dele; sem início, a conversa fica vazia).
+        pair_started_at = COALESCE(m.pair_started_at, NOW())
     FROM recoverable r
     WHERE m.id = r.mission_id
       AND r.recovered_count = 1
@@ -90,10 +164,75 @@ async function healWaitingSoloMissions() {
     UPDATE missions
     SET status = 'active',
         started_at = COALESCE(started_at, created_at, NOW()),
-        ends_at = COALESCE(ends_at, COALESCE(started_at, created_at, NOW()) + INTERVAL '30 days')
+        ends_at = COALESCE(ends_at, COALESCE(started_at, created_at, NOW()) + COALESCE(duration_days, 30) * INTERVAL '1 day')
     WHERE mode = 'solo'
       AND status = 'waiting'
   `);
+
+  await db.query(`
+    UPDATE missions
+    SET match_preference = COALESCE(match_preference, mode),
+        mode = 'solo',
+        status = 'active',
+        started_at = COALESCE(started_at, created_at, NOW()),
+        ends_at = COALESCE(ends_at, COALESCE(started_at, created_at, NOW()) + COALESCE(duration_days, 30) * INTERVAL '1 day')
+    WHERE status = 'waiting'
+      AND mode IN ('parceiro', 'rival')
+      AND partner_id IS NULL
+  `);
+}
+
+// Encerra o par por mission_matches dentro de uma transação JÁ ABERTA pelo
+// chamador (o bloqueio do chat usa esta parte para gravar o bloqueio e o fim
+// do par juntos). Devolve false se não há par ativo.
+async function endMatchInTransaction(client, missionId, userId, { abandon = false } = {}) {
+  const pairRes = await client.query(
+    `SELECT mm.*, ma.user_id AS user_a, mb.user_id AS user_b,
+            ma.id AS mission_a, mb.id AS mission_b
+     FROM mission_matches mm
+     JOIN missions ma ON ma.id = mm.mission_a_id
+     JOIN missions mb ON mb.id = mm.mission_b_id
+     WHERE mm.status = 'active'
+       AND (mm.mission_a_id = $1 OR mm.mission_b_id = $1)
+       AND (ma.user_id = $2 OR mb.user_id = $2)
+     LIMIT 1
+     FOR UPDATE OF mm`,
+    [missionId, userId]
+  );
+  const pair = pairRes.rows[0];
+  if (!pair) return false;
+
+  const isMissionAOwner = Number(pair.user_a) === Number(userId);
+  const ownedMissionId = isMissionAOwner ? pair.mission_a : pair.mission_b;
+  const counterpartMissionId = isMissionAOwner ? pair.mission_b : pair.mission_a;
+  await client.query(
+    `UPDATE missions
+     SET mode = 'solo', partner_id = NULL, match_preference = NULL, pair_started_at = NULL,
+         status = CASE WHEN id = $1 AND $3 THEN 'abandoned' ELSE status END,
+         ends_at = CASE WHEN id = $1 AND $3 THEN NOW() ELSE ends_at END
+     WHERE id IN ($1, $2)`,
+    [ownedMissionId, counterpartMissionId, abandon]
+  );
+  await client.query(
+    `UPDATE mission_matches SET status = 'ended', ended_at = NOW() WHERE id = $1`,
+    [pair.id]
+  );
+  return true;
+}
+
+async function endLinkedMissionMatch(missionId, userId, { abandon = false } = {}) {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const ended = await endMatchInTransaction(client, missionId, userId, { abandon });
+    await client.query('COMMIT');
+    return ended;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 router.post('/', auth, async (req, res) => {
@@ -110,33 +249,136 @@ router.post('/', auth, async (req, res) => {
     proof_mode,
     study_focus,
     study_current_stage,
-    study_target_outcome
+    study_target_outcome,
+    mission_weekdays,
+    area,
+    subject,
+    context,
+    duration_days
   } = req.body;
   const userId = req.user.userId;
+
+  // Texto enorme: 400 antes de qualquer filtro (nada gravado).
+  const tooLong = missionTooLong(req.body);
+  if (tooLong) return res.status(400).json(tooLong);
+  const crisisLevel = missionCrisisLevel(req.body);
+  if (crisisLevel) {
+    return res.status(200).json({
+      saved: false,
+      crisis: true,
+      crisis_level: crisisLevel,
+      message: MISSION_CRISIS_MESSAGE
+    });
+  }
 
   if (!title || !category) {
     return res.status(400).json({ error: 'Titulo e categoria sao obrigatorios.' });
   }
 
+  // Duracao da missao (decisao de 05/12): 7, 14 ou 30 dias. Sem o campo, 30,
+  // como antes. Merito e criacao de comunidade continuam pedindo 30
+  // (MERIT_MIN_DAYS em lib/merit.js e CREATE_MIN_DAYS em routes/communities.js).
+  const durationDays = duration_days === undefined || duration_days === null || duration_days === ''
+    ? 30
+    : (typeof duration_days === 'number' || typeof duration_days === 'string' ? Number(duration_days) : NaN);
+  if (![7, 14, 30].includes(durationDays)) {
+    return res.status(400).json({ error: 'A missao dura 7, 14 ou 30 dias.', code: 'invalid_duration' });
+  }
+
+  // Dias da missão (1 = segunda ... 7 = domingo), de 3 a 7 por semana.
+  // Sem o campo, valem todos os dias, como antes.
+  const weekdays = validateMissionWeekdays(mission_weekdays);
+  if (!weekdays.ok) {
+    return res.status(400).json({ error: weekdays.error });
+  }
+  if (level != null && !MISSION_LEVELS.includes(level)) {
+    return res.status(400).json({ error: LEVEL_INVALID_MESSAGE, code: 'invalid_level' });
+  }
+  if (proof_mode != null && !PROOF_MODES.includes(proof_mode)) {
+    return res.status(400).json({ error: PROOF_INVALID_MESSAGE, code: 'invalid_proof_mode' });
+  }
+
+  // Área (mente, corpo ou rotina) e assunto (migração 013). Opcionais por
+  // enquanto: sem eles, a missão é criada como antes (sem área, lê a
+  // comunidade mas não posta). Com eles, só valores válidos.
+  const areaChoice = parseArea(area);
+  if (!areaChoice.ok) {
+    return res.status(400).json({ error: areaChoice.error, code: 'invalid_area' });
+  }
+  const subjectChoice = parseSubject(subject);
+  if (!subjectChoice.ok) {
+    return res.status(400).json({ error: subjectChoice.error, code: 'invalid_subject' });
+  }
+  const contextChoice = parseContext(context);
+  if (!contextChoice.ok) {
+    return res.status(400).json({ error: contextChoice.error, code: contextChoice.code });
+  }
+
+  let client;
+  let committed = false;
   try {
-    await ensureMissionContractColumns();
     await healPairedMissionParticipants();
     await healWaitingSoloMissions();
 
-    const result = await db.query(
+    // No máximo 3 missões ativas (decisão de 01/12, lib/mission-limit.js).
+    // A linha da pessoa fica travada até o fim: dois pedidos ao mesmo tempo
+    // não passam do limite.
+    client = await db.connect();
+    await client.query('BEGIN');
+    await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    if (!(await canOpenMission(userId, client))) {
+      await client.query('ROLLBACK');
+      committed = true;
+      return res.status(409).json(missionLimitBody());
+    }
+
+    const requestedMode = ['parceiro', 'rival'].includes(mode) ? mode : 'solo';
+    // A coluna mission_weekdays vem da migração 004. Só entra no INSERT
+    // quando a pessoa escolheu os dias; sem escolha, o INSERT fica igual
+    // ao de antes e funciona mesmo sem a migração aplicada.
+    const withWeekdays = weekdays.value !== null;
+    // Mesma ideia para a área e o assunto (migração 013): só entram no INSERT
+    // quando vieram no pedido.
+    const extraColumns = [];
+    const extraValues = [];
+    const extraParams = [];
+    if (withWeekdays) {
+      extraColumns.push('mission_weekdays');
+      extraParams.push(weekdays.value);
+      extraValues.push(`$${14 + extraParams.length}::smallint[]`);
+    }
+    const withArea = areaChoice.value !== null || subjectChoice.value !== null;
+    if (areaChoice.value !== null) {
+      extraColumns.push('area');
+      extraParams.push(areaChoice.value);
+      extraValues.push(`$${14 + extraParams.length}`);
+    }
+    if (subjectChoice.value !== null) {
+      extraColumns.push('subject');
+      extraParams.push(subjectChoice.value);
+      extraValues.push(`$${14 + extraParams.length}`);
+    }
+    // Contexto (migração 021): só entra no INSERT quando veio.
+    const withContext = contextChoice.value !== null;
+    if (withContext) {
+      extraColumns.push('context');
+      extraParams.push(contextChoice.value);
+      extraValues.push(`$${14 + extraParams.length}`);
+    }
+    const result = await client.query(
       `INSERT INTO missions (
-         user_id, title, category, level, mode, description,
+         user_id, title, category, level, mode, match_preference, description,
          daily_minimum, commitment_window, why_it_matters, fallback_plan, proof_mode,
-         study_focus, study_current_stage, study_target_outcome
+         study_focus, study_current_stage, study_target_outcome${extraColumns.map((c) => `, ${c}`).join('')}
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+       VALUES ($1, $2, $3, $4, 'solo', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14${extraValues.map((v) => `, ${v}`).join('')})
        RETURNING *`,
       [
         userId,
         title,
         category,
         level || 'iniciante',
-        mode || 'solo',
+        requestedMode === 'solo' ? null : requestedMode,
         description || null,
         daily_minimum || null,
         commitment_window || null,
@@ -145,61 +387,83 @@ router.post('/', auth, async (req, res) => {
         proof_mode || 'self_report',
         study_focus || null,
         study_current_stage || null,
-        study_target_outcome || null
+        study_target_outcome || null,
+        ...extraParams
       ]
-    );
-
-    const mission = result.rows[0];
-
-    if (mission.mode === 'solo') {
-      const now = new Date();
-      const endsAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-
-      const activated = await db.query(
-        `UPDATE missions
-         SET status = 'active',
-             started_at = $1,
-             ends_at = $2
-         WHERE id = $3
-         RETURNING *`,
-        [now, endsAt, mission.id]
-      );
-
-      return res.status(201).json({
-        mission: activated.rows[0],
-        matched: false,
-        message: 'Missao solo criada.'
-      });
-    }
-
-    if (mode === 'parceiro' || mode === 'rival') {
-      const match = await findMatch(mission, userId, db);
-      if (match) {
-        await activateMission(mission.id, match, db);
-        return res.status(201).json({
-          mission,
-          matched: true,
-          matchedWith: match.user_id,
-          message: 'Match encontrado! A missao comeca agora.'
-        });
+    ).catch((err) => {
+      // 42703 = coluna não existe: a migração 004 (dias) ou a 013 (área)
+      // ainda não foi aplicada. O INSERT falhou inteiro, então nada foi criado.
+      // A mensagem do Postgres diz qual coluna faltou.
+      if (err && err.code === '42703') {
+        const message = String(err.message || '');
+        if (withContext && /"context"/.test(message)) err.missionContextMissing = true;
+        const areaColumn = /"(area|subject)"/.test(message);
+        if (withArea && (areaColumn || !withWeekdays)) err.missionAreaMissing = true;
+        else if (withWeekdays) err.missionWeekdaysMissing = true;
       }
-    }
+      throw err;
+    });
 
-    res.status(201).json({
-      mission,
-      matched: false,
-      message: mode === 'solo'
-        ? 'Missao solo criada.'
-        : 'Entraste na fila da tua categoria. Vais ser avisado quando aparecer alguem compativel.'
+    const now = new Date();
+    const endsAt = new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000);
+    const activated = await client.query(
+      `UPDATE missions
+       SET status = 'active', started_at = $1, ends_at = $2, duration_days = $4
+       WHERE id = $3
+       RETURNING *`,
+      [now, endsAt, result.rows[0].id, durationDays]
+    );
+    await client.query('COMMIT');
+    committed = true;
+    client.release();
+    client = null;
+
+    let mission = activated.rows[0];
+    const matchingEnabled = isMatchingEnabled();
+    const match = matchingEnabled && mission.match_preference
+      ? await tryMatchMission(mission, userId, db)
+      : null;
+    if (match) mission = match.currentMission;
+
+    return res.status(201).json({
+      mission: publicMission(mission),
+      matched: !!match,
+      matchedWith: match ? match.partnerMission.user_id : null,
+      matchingEnabled,
+      message: match
+        ? 'Par encontrado. A tua missão continua com o progresso atual.'
+        : matchingEnabled && mission.match_preference
+          ? 'A missão começou em solo. Vamos procurar alguém compatível enquanto segues.'
+          : 'Missao solo criada.'
     });
   } catch (err) {
+    if (err && err.missionContextMissing === true) {
+      return res.status(503).json({ error: CONTEXT_UNAVAILABLE_MESSAGE, code: 'context_unavailable' });
+    }
+    if (err && err.missionAreaMissing === true) {
+      return res.status(503).json({
+        error: 'A escolha da área da missão ainda não está disponível. Crie a missão sem escolher a área ou tente mais tarde.',
+        code: 'area_unavailable'
+      });
+    }
+    if (err && err.missionWeekdaysMissing === true) {
+      return res.status(503).json({
+        error: 'A escolha dos dias da missão ainda não está disponível. Crie a missão sem escolher os dias ou tente mais tarde.'
+      });
+    }
     res.status(500).json({ error: 'Erro ao criar missao.' });
+  } finally {
+    if (client) {
+      if (!committed) {
+        try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
+      }
+      client.release();
+    }
   }
 });
 
 router.get('/:id', auth, async (req, res) => {
   try {
-    await ensureMissionContractColumns();
     await healPairedMissionParticipants();
     await healWaitingSoloMissions();
 
@@ -219,7 +483,8 @@ router.get('/:id', auth, async (req, res) => {
       return res.status(404).json({ error: 'Missao nao encontrada.' });
     }
 
-    res.json(result.rows[0]);
+    const clock = await reminderClock(req.user.userId);
+    res.json(withMissionDay(result.rows[0], clock, deviceTimezoneFromRequest(req), new Date()));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao obter missao.' });
   }
@@ -227,41 +492,165 @@ router.get('/:id', auth, async (req, res) => {
 
 router.get('/', auth, async (req, res) => {
   try {
-    await ensureMissionContractColumns();
     await healPairedMissionParticipants();
     await healWaitingSoloMissions();
 
     const result = await db.query(
       `SELECT m.*,
-        CASE WHEN m.user_id = $1
-          THEN u2.username
-          ELSE u1.username
-        END AS partner_name,
-        CASE WHEN m.user_id = $1
-          THEN m.partner_id
-          ELSE m.user_id
-        END AS counterpart_user_id,
+        u2.username AS partner_name,
+        COALESCE(counterpart.user_id, m.partner_id) AS counterpart_user_id,
+        counterpart.id AS partner_mission_id,
+        pair.started_at AS match_started_at,
+        COALESCE(counterpart.started_at, m.partner_started_at, m.started_at) AS partner_started_at,
+        CASE WHEN pair.id IS NOT NULL THEN (
+          SELECT COUNT(*) FROM checkins own_checkin
+          WHERE own_checkin.mission_id = m.id
+            AND own_checkin.user_id = m.user_id
+            AND own_checkin.completed = true
+            AND own_checkin.created_at >= pair.started_at
+        ) ELSE m.user_score END AS user_score,
+        CASE WHEN pair.id IS NOT NULL THEN (
+          SELECT COUNT(*) FROM checkins partner_checkin
+          WHERE partner_checkin.mission_id = counterpart.id
+            AND partner_checkin.user_id = counterpart.user_id
+            AND partner_checkin.completed = true
+            AND partner_checkin.created_at >= pair.started_at
+        ) ELSE m.partner_score END AS partner_score,
         (
           SELECT MAX(c.day_number)
           FROM checkins c
-          WHERE c.mission_id = m.id
+          WHERE c.mission_id = COALESCE(counterpart.id, m.id)
             AND c.completed = true
-            AND c.user_id = CASE
-              WHEN m.user_id = $1 THEN m.partner_id
-              ELSE m.user_id
-            END
-       ) AS partner_last_checkin_day
+            AND c.user_id = COALESCE(counterpart.user_id, m.partner_id)
+       ) AS partner_last_checkin_day,
+       (SELECT MAX(c.created_at)
+        FROM checkins c
+        WHERE c.mission_id = COALESCE(counterpart.id, m.id)
+          AND c.user_id = COALESCE(counterpart.user_id, m.partner_id)
+          AND c.completed = true) AS partner_last_checkin_at
        FROM missions m
+       LEFT JOIN mission_matches pair
+         ON pair.status = 'active' AND (pair.mission_a_id = m.id OR pair.mission_b_id = m.id)
+       LEFT JOIN missions counterpart
+         ON counterpart.id = CASE
+           WHEN pair.mission_a_id = m.id THEN pair.mission_b_id
+           WHEN pair.mission_b_id = m.id THEN pair.mission_a_id
+           ELSE NULL
+         END
        LEFT JOIN users u1 ON m.user_id = u1.id
-       LEFT JOIN users u2 ON m.partner_id = u2.id
-       WHERE ${missionParticipantWhere('m', '$1')}
+       LEFT JOIN users u2 ON u2.id = COALESCE(counterpart.user_id, m.partner_id)
+       WHERE (
+         m.user_id = $1
+         OR (m.partner_id = $1 AND pair.id IS NULL)
+       ) AND m.status <> 'merged'
        ORDER BY m.created_at DESC`,
       [req.user.userId]
     );
 
-    res.json(result.rows);
+    const clock = await reminderClock(req.user.userId);
+    const now = new Date();
+    const deviceTimezone = deviceTimezoneFromRequest(req);
+    res.json(result.rows.map(mission => withMissionDay({
+      ...mission,
+      matching_enabled: isMatchingEnabled()
+    }, clock, deviceTimezone, now)));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao listar missoes.' });
+  }
+});
+
+// ============================================
+// CONTEXTO DA MISSÃO (decisão de 01/12)
+// PATCH /api/missions/:id/context   Body: { context }  (vazio apaga)
+// Só quem participa (dono ou parceiro do Duo). Filtro de crise antes de tudo:
+// com alerta, nada é gravado. Gravar o contexto não gasta as 4 respostas do
+// Grande Irmão (é outra rota). Antes da 021: 503 calmo.
+// ============================================
+router.patch('/:id/context', auth, async (req, res) => {
+  const userId = req.user.userId;
+  const raw = req.body ? req.body.context : undefined;
+  // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
+  if (tooLongToFilter(raw)) return res.status(400).json({ error: CONTEXT_TOO_LONG_MESSAGE, code: 'context_too_long' });
+  const crisis = typeof raw === 'string' ? classifyNote(raw) : null;
+  if (crisis) {
+    return res.status(200).json({ saved: false, crisis: true, crisis_level: crisis, message: CONTEXT_CRISIS_MESSAGE });
+  }
+  if (raw === undefined) return res.status(400).json({ error: CONTEXT_NOT_TEXT_MESSAGE, code: 'invalid_context' });
+  const choice = parseContext(raw);
+  if (!choice.ok) return res.status(400).json({ error: choice.error, code: choice.code });
+  const missionId = Number(req.params.id);
+  if (!Number.isInteger(missionId) || missionId < 1 || missionId > 2147483647) {
+    return res.status(404).json({ error: 'Missão não encontrada.' });
+  }
+  // Teto do dia (5 gravações): gravar não gasta as respostas do assistente,
+  // mas também não pode virar chat de graça.
+  if (!reserveContextSave(userId)) {
+    return res.status(429).json({ error: CONTEXT_LIMIT_MESSAGE, code: 'context_limit' });
+  }
+  let saved = false;
+  try {
+    // Missão terminada não guarda contexto novo (decisão de 01/12: o
+    // contexto sai no fim da missão). Esvaziar ($4) vale sempre.
+    const clearing = choice.value === null;
+    const result = await db.query(
+      `UPDATE missions m SET context = $3
+       WHERE m.id = $1 AND ${missionParticipantWhere('m', '$2')}
+         AND ($4::boolean OR m.status NOT IN (${FINAL_STATUS_SQL}))
+       RETURNING m.id, m.context`,
+      [missionId, userId, choice.value, clearing]
+    );
+    if (!result.rows[0]) {
+      if (!clearing) {
+        const ended = await db.query(
+          `SELECT 1 FROM missions m
+           WHERE m.id = $1 AND ${missionParticipantWhere('m', '$2')}
+             AND m.status IN (${FINAL_STATUS_SQL})
+           LIMIT 1`,
+          [missionId, userId]
+        );
+        if (ended.rows[0]) return res.status(409).json({ error: CONTEXT_ENDED_MESSAGE, code: 'mission_ended' });
+      }
+      return res.status(404).json({ error: 'Missão não encontrada.' });
+    }
+    saved = true;
+    // A próxima pergunta não pede o contexto de novo (sem loop).
+    markContextSaved(userId, missionId);
+    res.json({
+      saved: true,
+      context: result.rows[0].context,
+      message: result.rows[0].context === null ? CONTEXT_CLEARED_MESSAGE : CONTEXT_SAVED_MESSAGE
+    });
+  } catch (err) {
+    if (err && err.code === '42703') {
+      return res.status(503).json({ error: CONTEXT_UNAVAILABLE_MESSAGE, code: 'context_unavailable' });
+    }
+    res.status(500).json({ error: 'Não deu para guardar a descrição agora. Tente de novo daqui a pouco.' });
+  } finally {
+    // Só conta no teto o que foi gravado de verdade.
+    if (!saved) releaseContextSave(userId);
+  }
+});
+
+router.post('/:id/match', auth, async (req, res) => {
+  try {
+    const missionRes = await db.query(
+      `SELECT * FROM missions
+       WHERE id = $1 AND user_id = $2 AND status = 'active'
+       LIMIT 1`,
+      [req.params.id, req.user.userId]
+    );
+    const mission = missionRes.rows[0];
+    if (!mission) return res.status(404).json({ error: 'Missão ativa não encontrada.' });
+    if (!isMatchingEnabled()) {
+      return res.json({ matched: false, matchingEnabled: false, mission });
+    }
+    if (!mission.match_preference) return res.json({ matched: false, mission });
+
+    const match = await tryMatchMission(mission, req.user.userId, db);
+    if (!match) return res.json({ matched: false, mission });
+    res.json({ matched: true, matchingEnabled: true, mission: match.currentMission, matchedWith: match.partnerMission.user_id });
+  } catch (err) {
+    res.status(500).json({ error: 'Erro ao procurar um par compatível.' });
   }
 });
 
@@ -308,6 +697,12 @@ router.post('/:id/abandon', auth, async (req, res) => {
       return res.status(404).json({ error: 'Missao ativa nao encontrada.' });
     }
 
+    if (await endLinkedMissionMatch(missionId, userId, { abandon: true })) {
+      // A missão de quem saiu virou 'abandoned': o contexto sai (01/12).
+      await clearEndedMissionContext(db, { missionId, userId });
+      return res.json({ success: true, message: 'Saíste da missão. A outra pessoa continua em solo.' });
+    }
+
     if (!mission.partner_id || mission.mode === 'solo') {
       if (mission.user_id !== userId) {
         return res.status(403).json({ error: 'Nao autorizado para encerrar esta missao.' });
@@ -320,6 +715,8 @@ router.post('/:id/abandon', auth, async (req, res) => {
          WHERE id = $1`,
         [missionId]
       );
+      // Missão encerrada: o contexto e o resumo do assistente saem (01/12).
+      await clearEndedMissionContext(db, { missionId, userId });
 
       return res.json({
         success: true,
@@ -345,6 +742,10 @@ router.post('/:id/abandon', auth, async (req, res) => {
         [missionId]
       );
     }
+
+    // Duo antigo: quem fica continua a missão, sem a descrição (contexto)
+    // nem o resumo do assistente (decisão de 01/12, item 2).
+    await clearLeftDuoMissionContext(db, missionId);
 
     res.json({
       success: true,
@@ -376,6 +777,13 @@ router.post('/:id/continue-solo', auth, async (req, res) => {
       return res.status(404).json({ error: 'Missao ativa nao encontrada.' });
     }
 
+    if (await endLinkedMissionMatch(missionId, userId)) {
+      return res.json({
+        success: true,
+        message: 'A missão agora continua em solo, sem perder o teu progresso.'
+      });
+    }
+
     if (!mission.partner_id || mission.mode === 'solo') {
       return res.status(400).json({ error: 'Esta missao ja esta em solo.' });
     }
@@ -399,6 +807,10 @@ router.post('/:id/continue-solo', auth, async (req, res) => {
       );
     }
 
+    // Duo antigo: a outra pessoa sai da missão; a descrição (contexto) e o
+    // resumo do assistente saem com ela (decisão de 01/12, item 2).
+    await clearLeftDuoMissionContext(db, missionId);
+
     res.json({
       success: true,
       message: 'A missão agora continua em solo, sem perder o teu progresso.'
@@ -408,39 +820,130 @@ router.post('/:id/continue-solo', auth, async (req, res) => {
   }
 });
 
-async function findMatch(newMission, currentUserId, db) {
-  const exact = await db.query(
-    `SELECT * FROM missions
-     WHERE status = 'waiting'
-       AND mode = $1
-       AND category = $2
-       AND user_id != $3
-     ORDER BY created_at ASC
-     LIMIT 1`,
-    [newMission.mode, newMission.category, currentUserId]
-  );
-
-  return exact.rows[0] || null;
+function missionLevelRank(level) {
+  const normalized = String(level || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  if (normalized === 'iniciante') return 1;
+  if (normalized === 'intermedio' || normalized === 'intermediario') return 2;
+  if (normalized === 'avancado') return 3;
+  return null;
 }
 
-async function activateMission(newMissionId, matchedMission, db) {
-  const now = new Date();
-  const endsAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+async function tryMatchMission(currentMission, currentUserId, pool) {
+  const requestedMode = currentMission.match_preference;
+  const currentRank = missionLevelRank(currentMission.level);
+  if (!['parceiro', 'rival'].includes(requestedMode) || !currentRank) return null;
 
-  await db.query(
-    `UPDATE missions
-     SET status = 'active',
-         partner_id = $1,
-         started_at = $2,
-         ends_at = $3
-     WHERE id = $4`,
-    [matchedMission.user_id, now, endsAt, newMissionId]
-  );
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const lockedCurrentRes = await client.query(
+      `SELECT * FROM missions
+       WHERE id = $1 AND user_id = $2 AND status = 'active'
+         AND mode = 'solo' AND partner_id IS NULL
+       FOR UPDATE`,
+      [currentMission.id, currentUserId]
+    );
+    const lockedCurrent = lockedCurrentRes.rows[0];
+    if (!lockedCurrent || lockedCurrent.match_preference !== requestedMode) {
+      await client.query('COMMIT');
+      return null;
+    }
 
-  await db.query(
-    `DELETE FROM missions WHERE id = $1`,
-    [matchedMission.id]
-  );
+    // Bloqueio do chat (migração 011): quem bloqueou ou foi bloqueado nunca
+    // vira par de novo. Antes da 011 a tabela não existe e não há bloqueio.
+    const blocksRes = await client.query(
+      "SELECT to_regclass('public.user_blocks') IS NOT NULL AS ready"
+    );
+    const blockClause = blocksRes.rows[0] && blocksRes.rows[0].ready === true
+      ? `AND NOT EXISTS (
+           SELECT 1 FROM user_blocks b
+           WHERE (b.blocker_id = $3 AND b.blocked_id = m.user_id)
+              OR (b.blocker_id = m.user_id AND b.blocked_id = $3)
+         )`
+      : '';
+
+    const candidateRes = await client.query(
+      `SELECT m.*
+       FROM missions m
+       WHERE m.status = 'active'
+         AND m.mode = 'solo'
+         AND m.match_preference = $1
+         AND LOWER(BTRIM(m.category)) = LOWER(BTRIM($2))
+         AND m.user_id <> $3
+         AND m.partner_id IS NULL
+         ${blockClause}
+         AND NOT EXISTS (
+           SELECT 1 FROM mission_matches mm
+           WHERE mm.status = 'active'
+             AND (mm.mission_a_id = m.id OR mm.mission_b_id = m.id)
+         )
+         AND CASE
+           WHEN LOWER(TRANSLATE(BTRIM(m.level), 'íéâãá', 'ieaaa')) = 'iniciante' THEN 1
+           WHEN LOWER(TRANSLATE(BTRIM(m.level), 'íéâãá', 'ieaaa')) IN ('intermedio', 'intermediario') THEN 2
+           WHEN LOWER(TRANSLATE(BTRIM(m.level), 'íéâãá', 'ieaaa')) = 'avancado' THEN 3
+           ELSE NULL
+         END BETWEEN GREATEST(1, $4 - 1) AND LEAST(3, $4 + 1)
+       ORDER BY CASE
+           WHEN CASE
+             WHEN LOWER(TRANSLATE(BTRIM(m.level), 'íéâãá', 'ieaaa')) = 'iniciante' THEN 1
+             WHEN LOWER(TRANSLATE(BTRIM(m.level), 'íéâãá', 'ieaaa')) IN ('intermedio', 'intermediario') THEN 2
+             WHEN LOWER(TRANSLATE(BTRIM(m.level), 'íéâãá', 'ieaaa')) = 'avancado' THEN 3
+             ELSE NULL
+           END = $4 THEN 0 ELSE 1 END,
+         m.created_at ASC
+       LIMIT 1
+       FOR UPDATE OF m SKIP LOCKED`,
+      [requestedMode, lockedCurrent.category, currentUserId, currentRank]
+    );
+    const candidate = candidateRes.rows[0];
+    if (!candidate) {
+      await client.query('COMMIT');
+      return null;
+    }
+
+    // Início do par com o relógio do banco (NOW(), o mesmo de
+    // messages.created_at), nunca com o do Node: um TIMESTAMP sem fuso gravado
+    // a partir de um Date do Node pode ficar horas à frente e esconder as
+    // primeiras mensagens do par (revisão do Argos no PR 35). Na mesma
+    // transação, NOW() é o mesmo instante nas três linhas.
+    const matchRes = await client.query(
+      `INSERT INTO mission_matches (mission_a_id, mission_b_id, mode, started_at)
+       VALUES ($1, $2, $3, NOW())
+       RETURNING started_at`,
+      [lockedCurrent.id, candidate.id, requestedMode]
+    );
+    const now = matchRes.rows[0] ? matchRes.rows[0].started_at : null;
+    await client.query(
+      `UPDATE missions
+       SET mode = $1, partner_id = $2, pair_started_at = NOW()
+       WHERE id = $3`,
+      [requestedMode, candidate.user_id, lockedCurrent.id]
+    );
+    await client.query(
+      `UPDATE missions
+       SET mode = $1, partner_id = $2, pair_started_at = NOW()
+       WHERE id = $3`,
+      [requestedMode, currentUserId, candidate.id]
+    );
+    await client.query('COMMIT');
+
+    return {
+      currentMission: { ...lockedCurrent, mode: requestedMode, partner_id: candidate.user_id, pair_started_at: now },
+      partnerMission: candidate
+    };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 module.exports = router;
+module.exports.MISSION_TEXT_FIELDS = MISSION_TEXT_FIELDS;
+module.exports.MISSION_LEVELS = MISSION_LEVELS;
+module.exports.PROOF_MODES = PROOF_MODES;
+// Usadas pelo bloqueio do chat (routes/messages.js) e pelos testes.
+module.exports.endLinkedMissionMatch = endLinkedMissionMatch;
+module.exports.endMatchInTransaction = endMatchInTransaction;
+module.exports.tryMatchMission = tryMatchMission;

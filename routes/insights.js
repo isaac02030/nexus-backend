@@ -139,8 +139,10 @@ router.get('/overview', auth, async (req, res) => {
     `);
 
     // Entrou e não continuou: quem tem hora de login (users.last_login_at,
-    // migração 022, só vale a partir do deploy) e, depois dessa hora, nenhuma
-    // missão (como dona ou como par) e nenhuma linha de check-in (feito ou não).
+    // migração 022, só vale a partir do deploy) há mais de 24 horas
+    // (last_login_at < NOW() - INTERVAL '24 hours') e, depois dessa hora,
+    // nenhuma missão (como dona ou como par) e nenhuma linha de check-in
+    // (feito ou não). Login mais recente que 24 horas não entra nesta conta.
     // last_login_at via to_jsonb: NULL enquanto a migração 022 não existir
     // (o painel não quebra).
     const loginsPromise = db.query(`
@@ -149,6 +151,7 @@ router.get('/overview', auth, async (req, res) => {
         MIN(x.last_login_at) AS tracking_started_at,
         COUNT(*) FILTER (
           WHERE x.last_login_at IS NOT NULL
+            AND x.last_login_at < NOW() - INTERVAL '24 hours'
             AND NOT EXISTS (
               SELECT 1 FROM missions m
               WHERE (m.user_id = x.id OR m.partner_id = x.id)

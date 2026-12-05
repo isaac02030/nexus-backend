@@ -158,10 +158,43 @@ describe('painel do admin: só totais', { concurrency: 1 }, () => {
     assert.doesNotMatch(text, /\bu\.last_login_at\b/);
     // só quem tem hora de login
     assert.match(text, /FILTER \(WHERE x\.last_login_at IS NOT NULL\)/);
+    // só login com mais de 24 horas
+    assert.match(text, /x\.last_login_at < NOW\(\) - INTERVAL '24 hours'/);
     // nenhuma missão (dona ou par) criada depois da hora do login
     assert.match(text, /NOT EXISTS \( SELECT 1 FROM missions m WHERE \(m\.user_id = x\.id OR m\.partner_id = x\.id\) AND m\.created_at > x\.last_login_at \)/);
     // nenhuma linha de check-in depois da hora do login
     assert.match(text, /NOT EXISTS \( SELECT 1 FROM checkins c WHERE c\.user_id = x\.id AND c\.created_at > x\.last_login_at \)/);
+  });
+
+  describe('entrou e não continuou: só login com mais de 24 h', () => {
+    const hora = (horasAtras) => new Date(Date.parse(NOW) - horasAtras * 3600000).toISOString();
+
+    function contas(lista) {
+      state.now = Date.parse(NOW);
+      state.loginAccounts = lista;
+    }
+
+    test('login há menos de 24 h sem ação não conta', async () => {
+      contas([{ last_login_at: hora(23), missionAfter: false, checkinAfter: false }]);
+      const res = await get(admin);
+      assert.deepEqual(res.body.logins, { tracked: 1, not_continued: 0, tracking_started_at: hora(23) });
+    });
+
+    test('login há mais de 24 h sem ação conta', async () => {
+      contas([{ last_login_at: hora(25), missionAfter: false, checkinAfter: false }]);
+      const res = await get(admin);
+      assert.deepEqual(res.body.logins, { tracked: 1, not_continued: 1, tracking_started_at: hora(25) });
+    });
+
+    test('login há mais de 24 h com uma ação depois não conta', async () => {
+      contas([
+        { last_login_at: hora(25), missionAfter: true, checkinAfter: false },
+        { last_login_at: hora(30), missionAfter: false, checkinAfter: true }
+      ]);
+      const res = await get(admin);
+      assert.equal(res.body.logins.tracked, 2);
+      assert.equal(res.body.logins.not_continued, 0);
+    });
   });
 
   describe('dias 3, 7 e 30 (dia da missão)', () => {

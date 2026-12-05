@@ -2,7 +2,7 @@
 -- The complete, idempotent schema is maintained as numbered migrations.
 -- This file deliberately does not DROP tables or insert test users.
 -- ATENÇÃO: este bootstrap aplica só 001-006. Para um banco completo, rode
--- também 007-015, 017, 018, 019, 020 e 021 em ordem (não existe 016).
+-- também 007-015, 017, 018, 019, 020, 021 e 022 em ordem (não existe 016).
 -- Ver docs/banco-seguranca.md.
 \ir migrations/001_initial_schema.sql
 \ir migrations/002_user_reminder.sql

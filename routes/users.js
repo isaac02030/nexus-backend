@@ -11,6 +11,7 @@ const { validateReminderPayload } = require('../lib/reminder-schedule');
 const { checkAdult } = require('../lib/adult-age');
 const { deleteAccountData } = require('../lib/account-deletion');
 const { isAdmin } = require('../lib/admin');
+const { recordLogin } = require('../lib/last-login');
 const { lockedForSeconds, recordWrong, clearAttempts } = require('../lib/password-attempts');
 const { consumeBlockListRead, consumeBlockListDelete } = require('../lib/block-list-limit');
 const {
@@ -106,6 +107,9 @@ router.post('/register', async (req, res) => {
       ...user
     } = row;
     user.legal = legalStatus(row);
+
+    // Cadastro feito: a hora de entrada (só a hora; falha aqui não barra a conta).
+    await recordLogin(db, row.id);
 
     // Criar token JWT — é como um "cartão de identificação" digital.
     // Validade de 30 dias: acompanha o ciclo da missão, para o aviso e a
@@ -213,6 +217,9 @@ router.post('/login', async (req, res) => {
 
     // Senha certa: apaga a contagem desse e-mail.
     clearAttempts(attemptKey);
+
+    // Login certo: grava só a hora (falha aqui não barra a entrada).
+    await recordLogin(db, user.id);
 
     // Gerar novo token
     const token = jwt.sign(

@@ -109,7 +109,9 @@ router.post('/register', async (req, res) => {
     user.legal = legalStatus(row);
 
     // Cadastro feito: a hora de entrada (só a hora; falha aqui não barra a conta).
-    await recordLogin(db, row.id);
+    // Não espera a gravação: a resposta sai na hora. O .catch evita rejeição
+    // sem tratamento (recordLogin já registra o erro e não relança).
+    recordLogin(db, row.id).catch(() => {});
 
     // Criar token JWT — é como um "cartão de identificação" digital.
     // Validade de 30 dias: acompanha o ciclo da missão, para o aviso e a
@@ -219,7 +221,9 @@ router.post('/login', async (req, res) => {
     clearAttempts(attemptKey);
 
     // Login certo: grava só a hora (falha aqui não barra a entrada).
-    await recordLogin(db, user.id);
+    // Não espera a gravação: a resposta sai na hora. O .catch evita rejeição
+    // sem tratamento (recordLogin já registra o erro e não relança).
+    recordLogin(db, user.id).catch(() => {});
 
     // Gerar novo token
     const token = jwt.sign(

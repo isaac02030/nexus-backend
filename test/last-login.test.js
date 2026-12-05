@@ -1,6 +1,6 @@
 // users.last_login_at (migração 022): gravada só quando o login ou o cadastro
 // dão certo. Banco simulado, dados inventados, nenhuma senha real.
-const { describe, test, mock, before, after, beforeEach } = require('node:test');
+const { describe, test, mock, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -22,7 +22,7 @@ app.use('/api/users', usersRouter);
 
 const EMAIL = 'leo@exemplo.test';
 const SENHA = 'senha-de-teste';
-const db = { hash: null, queries: [], failUpdate: false };
+const db = { hash: null, queries: [], failUpdate: false, slowUpdateMs: 0, pending: [], updatesFinished: 0 };
 
 function normalize(sql) {
   return String(sql).replace(/\s+/g, ' ').trim();
@@ -39,11 +39,29 @@ function handle(sql, params = []) {
     };
   }
   if (/^UPDATE users SET last_login_at/.test(text)) {
+    const finish = (resolve, reject) => {
+      if (db.failUpdate) {
+        const err = new Error('coluna não existe');
+        err.code = '42703';
+        reject(err);
+        return;
+      }
+      db.updatesFinished += 1;
+      resolve({ rows: [], rowCount: 1 });
+    };
+    if (db.slowUpdateMs > 0) {
+      const pending = new Promise((resolve, reject) => {
+        setTimeout(() => finish(resolve, reject), db.slowUpdateMs);
+      });
+      db.pending.push(pending);
+      return pending;
+    }
     if (db.failUpdate) {
       const err = new Error('coluna não existe');
       err.code = '42703';
       throw err;
     }
+    db.updatesFinished += 1;
     return { rows: [], rowCount: 1 };
   }
   if (/^INSERT INTO users/i.test(text)) {
@@ -99,6 +117,13 @@ describe('last_login_at: hora do login e do cadastro', { concurrency: 1 }, () =>
     resetAllAttempts();
     db.queries = [];
     db.failUpdate = false;
+    db.slowUpdateMs = 0;
+    db.pending = [];
+    db.updatesFinished = 0;
+  });
+
+  afterEach(async () => {
+    await Promise.allSettled(db.pending);
   });
 
   test('login certo grava só a hora, para a conta do login', async () => {
@@ -153,6 +178,30 @@ describe('last_login_at: hora do login e do cadastro', { concurrency: 1 }, () =>
     assert.ok(res.body.token);
   });
 
+  test('login e cadastro respondem sem esperar a gravação da hora', async () => {
+    db.slowUpdateMs = 3000;
+
+    const tLogin = Date.now();
+    const loginRes = await login(SENHA);
+    const loginMs = Date.now() - tLogin;
+    assert.equal(loginRes.status, 200);
+    assert.ok(loginRes.body.token);
+    assert.equal(db.updatesFinished, 0);
+    assert.ok(loginMs < 1000, `login demorou ${loginMs}ms; a gravação leva 3s`);
+
+    const tCadastro = Date.now();
+    const cadastroRes = await cadastro();
+    const cadastroMs = Date.now() - tCadastro;
+    assert.equal(cadastroRes.status, 201);
+    assert.ok(cadastroRes.body.token);
+    assert.equal(db.updatesFinished, 0);
+    assert.ok(cadastroMs < 2000, `cadastro demorou ${cadastroMs}ms; a gravação leva 3s`);
+
+    await Promise.all(db.pending);
+    assert.equal(db.updatesFinished, 2);
+    assert.equal(updates().length, 2);
+  });
+
   test('cadastro recusado (sem aceite) não grava hora', async () => {
     const res = await post('register', { username: 'Duo Exemplo', email: 'duo@exemplo.test', password: SENHA, birth_date: '1990-01-01' });
     assert.notEqual(res.status, 201);
@@ -176,5 +225,9 @@ describe('migração 022: leitura do SQL', () => {
     const numeros = fs.readdirSync(path.join(__dirname, '..', 'migrations')).map(n => n.slice(0, 3)).sort();
     assert.ok(numeros.includes('021') && numeros.includes('022'));
     assert.match(sql, /DROP COLUMN IF EXISTS last_login_at/);
+  });
+
+  test('SET LOCAL lock_timeout de 3s no começo da transação', () => {
+    assert.match(code, /BEGIN;\s*SET LOCAL lock_timeout = '3s';/);
   });
 });

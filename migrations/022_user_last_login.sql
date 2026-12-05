@@ -20,6 +20,9 @@
 
 BEGIN;
 
+-- A migração já roda numa transação (BEGIN/COMMIT). SET LOCAL vale só nela.
+SET LOCAL lock_timeout = '3s';
+
 ALTER TABLE users
   ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
 

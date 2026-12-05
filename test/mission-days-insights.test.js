@@ -1,6 +1,6 @@
 // Insights do admin (routes/insights.js) e dias livres. Banco simulado:
 // as linhas que o SQL devolveria são montadas aqui; o teste confere o que a
-// rota faz com elas.
+// rota faz com elas. O painel devolve só totais (ver insights-totais.test.js).
 process.env.JWT_SECRET = 'teste-apenas-local';
 process.env.DATABASE_URL = 'postgres://127.0.0.1:5432/nexus_teste';
 
@@ -11,46 +11,14 @@ const jwt = require('jsonwebtoken');
 const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { newState, makeHandle, startedForLegacyDay } = require('./helpers/insights-db');
 const { startWeekdayFor, weekdayForDay } = require('../lib/mission-days');
 
-const DAY = 24 * 60 * 60 * 1000;
-
-const state = { first: [], inactive: [], latest: [], clockQueries: 0, sql: [] };
+const state = newState();
+const handle = makeHandle(state);
 
 function reset() {
-  state.first = [];
-  state.inactive = [];
-  state.latest = [];
-  state.clockQueries = 0;
-  state.sql = [];
-}
-
-function normalize(sql) {
-  return String(sql).replace(/\s+/g, ' ').trim();
-}
-
-function handle(sql) {
-  const text = normalize(sql);
-  state.sql.push(text);
-  if (/AS total_users/.test(text)) {
-    return { rows: [{ total_users: '3', new_users_7d: '1', total_participants: '3', waiting_missions: '0',
-      active_missions: '3', completed_missions: '0', checked_today: '1' }] };
-  }
-  if (/AS next_done_day/.test(text)) return { rows: state.first.map(r => ({ ...r })) };
-  if (/AS missed_days/.test(text)) return { rows: state.inactive.map(r => ({ ...r })) };
-  if (/LEFT JOIN LATERAL/.test(text)) return { rows: state.latest.map(r => ({ ...r })) };
-  if (/id = ANY/.test(text)) {
-    state.clockQueries += 1;
-    return { rows: [] };
-  }
-  if (/HAVING COUNT/.test(text) || /NOT EXISTS/.test(text) || /m.status = 'waiting'/.test(text)) {
-    return { rows: [] };
-  }
-  throw new Error(`SQL inesperada no teste: ${text}`);
-}
-
-function startedForLegacyDay(dayNumber) {
-  return new Date(Date.now() - (dayNumber - 1) * DAY - 60 * 1000).toISOString();
+  Object.assign(state, newState());
 }
 
 function weekdaysWithFreeDays(startedAt, freeDays) {
@@ -61,18 +29,9 @@ function weekdaysWithFreeDays(startedAt, freeDays) {
 
 function inactiveRow(extra) {
   return {
-    mission_id: 10, user_id: 1, title: 'missao', category: 'habito', mode: 'solo', username: 'pessoa',
-    mission_created_at: '2026-11-01T10:00:00.000Z', started_at: startedForLegacyDay(6), duration_days: 30,
+    mission_id: 10, user_id: 1,
+    started_at: startedForLegacyDay(6), duration_days: 30,
     mission_weekdays: null, current_day: 6, last_checkin_day: 3, missed_days: 3,
-    ...extra
-  };
-}
-
-function latestRow(extra) {
-  return {
-    id: 1, username: 'pessoa', created_at: '2026-11-01T09:00:00.000Z', title: 'missao', category: 'habito',
-    mode: 'solo', status: 'active', completed_checkins: '2', current_day: 6, last_checkin_day: 3,
-    started_at: startedForLegacyDay(6), duration_days: 30, mission_weekdays: null,
     ...extra
   };
 }
@@ -129,7 +88,6 @@ describe('insights e dias livres', { concurrency: 1 }, () => {
     const noColumn = inactiveRow({ mission_id: 11 });
     delete noColumn.mission_weekdays;
     state.inactive = [inactiveRow(), noColumn];
-    state.latest = [latestRow()];
     state.first = [
       { mission_id: 10, user_id: 1, first_day: 1, next_done_day: 2, duration_days: 30, mission_weekdays: null },
       { mission_id: 11, user_id: 2, first_day: 1, next_done_day: 3, duration_days: 30 }
@@ -139,15 +97,11 @@ describe('insights e dias livres', { concurrency: 1 }, () => {
 
     assert.equal(res.status, 200);
     assert.equal(res.body.summary.returned_next_day_rate, 50);
-    assert.deepEqual(res.body.blockers.inactive_participants.map(r => [r.current_day, r.missed_days]), [[6, 3], [6, 3]]);
-    assert.deepEqual(Object.keys(res.body.blockers.inactive_participants[0]).sort(), [
-      'category', 'current_day', 'last_checkin_day', 'missed_days', 'mission_created_at', 'mission_id', 'mode', 'title', 'username'
-    ]);
-    assert.equal(res.body.latest_users[0].status_label, 'sumiu ha 3 dias');
+    assert.equal(res.body.funnel.inactive_in_cycle, 2);
     assert.equal(state.clockQueries, 0);
   });
 
-  test('dias livres não contam como falta (lista de sumidos e rótulo)', async () => {
+  test('dias livres não contam como falta (sumidos)', async () => {
     reset();
     const started = startedForLegacyDay(6);
     // Último feito: Dia 3. Dias 4 e 5 livres: só o Dia 6 (hoje) falta.
@@ -159,15 +113,10 @@ describe('insights e dias livres', { concurrency: 1 }, () => {
       // O SQL deixaria passar (prefiltro), mas com 1 dia só não entra.
       inactiveRow({ mission_id: 13, started_at: started, last_checkin_day: 5, mission_weekdays: weekdays })
     ];
-    state.latest = [latestRow({ started_at: started, mission_weekdays: weekdays })];
 
     const res = await get(admin);
 
-    assert.deepEqual(
-      res.body.blockers.inactive_participants.map(r => [r.mission_id, r.current_day, r.missed_days]),
-      [[12, 6, 2]]
-    );
-    assert.equal(res.body.latest_users[0].status_label, 'ativo no ciclo');
+    assert.equal(res.body.funnel.inactive_in_cycle, 1);
     assert.equal(state.clockQueries, 1);
   });
 
@@ -191,10 +140,10 @@ describe('insights e dias livres', { concurrency: 1 }, () => {
     assert.equal(res.body.summary.returned_next_day_rate, 25);
   });
 
-  test('mais de 8 sumidos: só os 8 mais recentes, como antes', async () => {
+  test('mais de 8 sumidos: conta todos (número exato, sem corte em 8)', async () => {
     reset();
     state.inactive = Array.from({ length: 10 }, (_, index) => inactiveRow({ mission_id: 100 + index }));
     const res = await get(admin);
-    assert.deepEqual(res.body.blockers.inactive_participants.map(r => r.mission_id), [100, 101, 102, 103, 104, 105, 106, 107]);
+    assert.equal(res.body.funnel.inactive_in_cycle, 10);
   });
 });

@@ -30,6 +30,7 @@ const crypto = require('crypto');
 const express = require('express');
 const { db } = require('../lib/db');
 const { canOpenMission, missionLimitBody } = require('../lib/mission-limit');
+const { DEFAULT_PROOF_MODE } = require('../lib/mission-proof');
 const auth = require('../middleware/auth');
 const { makeAdultGate, ADULT_REQUIRED_CODE } = require('../lib/adult-gate');
 
@@ -344,7 +345,10 @@ router.post('/accept', auth, async (req, res) => {
            VALUES ($1, $2, $3, $4, 'solo', $5, $6, $7, 'active', NOW(), NOW() + ($7::int * INTERVAL '1 day'))
            RETURNING *`,
           [userId, owner.title, owner.category, owner.level || 'iniciante', owner.daily_minimum || null,
-            owner.proof_mode || 'self_report', Number(owner.duration_days) || 30]
+            // Copia a prova do dono. Se a missão dele não tiver prova, a nova
+            // nasce text_note, o mesmo padrão da criação. self_report do dono
+            // continua self_report.
+            owner.proof_mode || DEFAULT_PROOF_MODE, Number(owner.duration_days) || 30]
         );
         mine = created.rows[0];
       }

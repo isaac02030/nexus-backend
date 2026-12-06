@@ -164,7 +164,7 @@ async function healWaitingSoloMissions() {
     UPDATE missions
     SET status = 'active',
         started_at = COALESCE(started_at, created_at, NOW()),
-        ends_at = COALESCE(ends_at, COALESCE(started_at, created_at, NOW()) + INTERVAL '30 days')
+        ends_at = COALESCE(ends_at, COALESCE(started_at, created_at, NOW()) + COALESCE(duration_days, 30) * INTERVAL '1 day')
     WHERE mode = 'solo'
       AND status = 'waiting'
   `);
@@ -175,7 +175,7 @@ async function healWaitingSoloMissions() {
         mode = 'solo',
         status = 'active',
         started_at = COALESCE(started_at, created_at, NOW()),
-        ends_at = COALESCE(ends_at, COALESCE(started_at, created_at, NOW()) + INTERVAL '30 days')
+        ends_at = COALESCE(ends_at, COALESCE(started_at, created_at, NOW()) + COALESCE(duration_days, 30) * INTERVAL '1 day')
     WHERE status = 'waiting'
       AND mode IN ('parceiro', 'rival')
       AND partner_id IS NULL
@@ -253,7 +253,8 @@ router.post('/', auth, async (req, res) => {
     mission_weekdays,
     area,
     subject,
-    context
+    context,
+    duration_days
   } = req.body;
   const userId = req.user.userId;
 
@@ -272,6 +273,16 @@ router.post('/', auth, async (req, res) => {
 
   if (!title || !category) {
     return res.status(400).json({ error: 'Titulo e categoria sao obrigatorios.' });
+  }
+
+  // Duracao da missao (decisao de 05/12): 7, 14 ou 30 dias. Sem o campo, 30,
+  // como antes. Merito e criacao de comunidade continuam pedindo 30
+  // (MERIT_MIN_DAYS em lib/merit.js e CREATE_MIN_DAYS em routes/communities.js).
+  const durationDays = duration_days === undefined || duration_days === null || duration_days === ''
+    ? 30
+    : (typeof duration_days === 'number' || typeof duration_days === 'string' ? Number(duration_days) : NaN);
+  if (![7, 14, 30].includes(durationDays)) {
+    return res.status(400).json({ error: 'A missao dura 7, 14 ou 30 dias.', code: 'invalid_duration' });
   }
 
   // Dias da missão (1 = segunda ... 7 = domingo), de 3 a 7 por semana.
@@ -394,13 +405,13 @@ router.post('/', auth, async (req, res) => {
     });
 
     const now = new Date();
-    const endsAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    const endsAt = new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000);
     const activated = await client.query(
       `UPDATE missions
-       SET status = 'active', started_at = $1, ends_at = $2
+       SET status = 'active', started_at = $1, ends_at = $2, duration_days = $4
        WHERE id = $3
        RETURNING *`,
-      [now, endsAt, result.rows[0].id]
+      [now, endsAt, result.rows[0].id, durationDays]
     );
     await client.query('COMMIT');
     committed = true;

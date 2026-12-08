@@ -862,6 +862,12 @@ async function tryMatchMission(currentMission, currentUserId, pool) {
          )`
       : '';
 
+    // Item 5 da auditoria: Duo e Rival só casam missões com a mesma duração.
+    // Missão antiga sem duration_days conta como 30, o mesmo padrão de ends_at.
+    const currentDuration = lockedCurrent.duration_days === null || lockedCurrent.duration_days === undefined
+      ? 30
+      : Number(lockedCurrent.duration_days);
+
     const candidateRes = await client.query(
       `SELECT m.*
        FROM missions m
@@ -871,6 +877,7 @@ async function tryMatchMission(currentMission, currentUserId, pool) {
          AND LOWER(BTRIM(m.category)) = LOWER(BTRIM($2))
          AND m.user_id <> $3
          AND m.partner_id IS NULL
+         AND COALESCE(m.duration_days, 30) = $5
          ${blockClause}
          AND NOT EXISTS (
            SELECT 1 FROM mission_matches mm
@@ -893,7 +900,7 @@ async function tryMatchMission(currentMission, currentUserId, pool) {
          m.created_at ASC
        LIMIT 1
        FOR UPDATE OF m SKIP LOCKED`,
-      [requestedMode, lockedCurrent.category, currentUserId, currentRank]
+      [requestedMode, lockedCurrent.category, currentUserId, currentRank, currentDuration]
     );
     const candidate = candidateRes.rows[0];
     if (!candidate) {

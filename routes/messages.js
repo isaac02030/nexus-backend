@@ -11,6 +11,7 @@ const { NOTE_MAX_CHARS, noteLength, validateNoteLimit, tooLongToFilter } = requi
 const { messagesAllowedSql } = require('../lib/notification-preferences');
 const { sendNotification } = require('./notifications');
 const { endMatchInTransaction } = require('./missions');
+const { clearDuoPair } = require('../lib/duo-assistant');
 const { ensureAdmin } = require('../lib/admin');
 const { REPORT_REASONS, isValidReason, reasonLabel } = require('../lib/post-reports');
 const router = express.Router();
@@ -342,6 +343,12 @@ router.post('/:missionId/block', auth, async (req, res) => {
       );
     }
     await client.query('COMMIT');
+    // Duo na mesma missão: as notas da dupla do Grande Irmão e os aceites
+    // saem para os dois (decisão de 07/12, migração 023). Par por
+    // mission_matches não tem notas (o Grande Irmão do Duo é só do Duo por
+    // convite). Depois do COMMIT; falha aqui não desfaz o bloqueio (a rotina
+    // periódica apaga o que sobrar). As mensagens do chat não são apagadas.
+    if (!partner.matched) await clearDuoPair(db, mission.id);
 
     res.json({ blocked: true, message: BLOCK_DONE_MESSAGE });
   } catch (err) {

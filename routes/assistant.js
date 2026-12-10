@@ -680,3 +680,19 @@ module.exports.setAiClientForTests = setAiClientForTests;
 module.exports.aiClient = aiClient;
 module.exports.resolveAssistantModel = resolveAssistantModel;
 module.exports.ALLOWED_ASSISTANT_MODELS = ALLOWED_ASSISTANT_MODELS;
+// Grande Irmão do Duo (routes/assistant-duo.js, decisão de 07/12): o mesmo
+// contador de 4 por dia (SOMANDO Solo e Duo), a mesma chamada ao modelo e
+// os mesmos textos de crise e reserva.
+module.exports.ASSISTANT_CRISIS_MESSAGE = ASSISTANT_CRISIS_MESSAGE;
+module.exports.MISSION_ENDED_STATUSES = MISSION_ENDED_STATUSES;
+module.exports.callModel = callModel;
+module.exports.isAuthProblem = isAuthProblem;
+module.exports.errorKind = errorKind;
+module.exports.usage = Object.freeze({
+  current: usoAtual,
+  register: registrarUso,
+  giveBack: devolverUso,
+  left: (userId) => Math.max(0, ASSISTANT_DAILY_LIMIT - usoAtual(userId)),
+  // Só para os testes: o contador é em memória e vazaria de um teste a outro.
+  resetForTests: () => usoDiario.clear()
+});

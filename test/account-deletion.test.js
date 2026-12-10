@@ -377,10 +377,13 @@ describe('lista de exclusão cobre o banco', () => {
   test('ordem: troca de dono primeiro (vê os pares), depois pares, registros e missões', () => {
     const at = name => ACCOUNT_DELETION_STEPS.findIndex(step => step.name === name);
     const transfer = at('missoes_passadas_ao_parceiro');
-    // Só o assunto (migração 013) vem antes, para achar a missão pelo dono.
-    assert.equal(at('assunto_das_missoes_passadas'), 0);
-    assert.equal(at('contexto_das_missoes_passadas'), 1);
-    assert.equal(transfer, 2);
+    // Antes da troca de dono: as notas da dupla e os aceites (023), o assunto
+    // (013) e o contexto (021), para achar a missão pelo dono e pelo parceiro.
+    assert.equal(at('notas_da_dupla'), 0);
+    assert.equal(at('aceites_do_grande_irmao_da_dupla'), 1);
+    assert.equal(at('assunto_das_missoes_passadas'), 2);
+    assert.equal(at('contexto_das_missoes_passadas'), 3);
+    assert.equal(transfer, 4);
     assert.ok(transfer < at('pares_das_missoes'));
     assert.ok(at('missao_do_outro_lado_do_par') < at('pares_das_missoes'));
     for (const later of ['fusoes_apontando_para_as_missoes', 'checkins', 'mensagens', 'registro_de_avisos', 'missoes', 'conta']) {

@@ -32,6 +32,7 @@ const { db } = require('../lib/db');
 const { canOpenMission, missionLimitBody } = require('../lib/mission-limit');
 const auth = require('../middleware/auth');
 const { makeAdultGate, ADULT_REQUIRED_CODE } = require('../lib/adult-gate');
+const { turnOnMessageNoticeForPair } = require('../lib/message-notice-default');
 
 const router = express.Router();
 const { hasAdultConfirmation } = makeAdultGate(db);
@@ -371,6 +372,9 @@ router.post('/accept', auth, async (req, res) => {
       [invite.id, userId]
     );
     await client.query('COMMIT');
+    // Decisão de 07/12: o aviso de mensagem vem ligado nas duplas novas, menos
+    // para quem desligou de propósito. Depois do COMMIT; falha não derruba o aceite.
+    await turnOnMessageNoticeForPair(client, invite.created_by, userId);
     return res.json({
       accepted: true,
       kind: invite.kind,

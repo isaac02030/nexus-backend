@@ -125,7 +125,8 @@ const MISSION_SQL = `SELECT m.*,
             SELECT 1 FROM mission_matches mm
             WHERE mm.status = 'active'
               AND (mm.mission_a_id = m.id OR mm.mission_b_id = m.id)
-          ) AS matched
+          ) AS matched,
+          (m.ends_at IS NOT NULL AND m.ends_at <= NOW()) AS past_end
    FROM missions m
    WHERE m.id = $1
      AND (m.user_id = $2 OR m.partner_id = $2)
@@ -141,7 +142,9 @@ function duoProblem(mission) {
     && mission.mode === 'parceiro'
     && mission.partner_id != null
     && mission.pair_started_at != null
-    && mission.matched !== true;
+    && mission.matched !== true
+    // Fim da missão = ends_at (relógio do banco), mesmo com status 'active'.
+    && mission.past_end !== true;
   if (!active) return { status: 409, body: { error: DUO_INACTIVE_MESSAGE, code: 'duo_inactive' } };
   return null;
 }
@@ -238,12 +241,17 @@ router.post('/:missionId/consent', auth, async (req, res) => {
     // instrução que a pessoa ainda está neste Duo ativo.
     const result = await db.query(
       `INSERT INTO duo_assistant_consents (mission_id, user_id, pair_started_at, version, consented_at)
-       SELECT m.id, $2, m.pair_started_at, $3, NOW()
+       SELECT m.id, $2::int, m.pair_started_at, $3::varchar(40), NOW()
        FROM missions m
-       WHERE m.id = $1
-         AND (m.user_id = $2 OR m.partner_id = $2)
+       WHERE m.id = $1::int
+         AND (m.user_id = $2::int OR m.partner_id = $2::int)
          AND m.status = 'active' AND m.mode = 'parceiro'
          AND m.partner_id IS NOT NULL AND m.pair_started_at IS NOT NULL
+         AND (m.ends_at IS NULL OR m.ends_at > NOW())
+         AND NOT EXISTS (
+           SELECT 1 FROM mission_matches mm
+           WHERE mm.status = 'active' AND (mm.mission_a_id = m.id OR mm.mission_b_id = m.id)
+         )
        ON CONFLICT (mission_id, user_id)
        DO UPDATE SET pair_started_at = EXCLUDED.pair_started_at,
                      version = EXCLUDED.version,
@@ -374,22 +382,24 @@ router.post('/:missionId/ask', auth, async (req, res) => {
     // Grava conferindo de novo, na mesma instrução, o par, a missão e o
     // aceite (alguém pode ter saído durante a chamada).
     let saved = null;
+    let saveFailed = false;
     try {
       const insert = await db.query(
         `INSERT INTO duo_assistant_notes (mission_id, pair_started_at, author_id, question, answer)
-         SELECT m.id, m.pair_started_at, $2, $3, $4
+         SELECT m.id, m.pair_started_at, $2::int, $3::text, $4::text
          FROM missions m
-         WHERE m.id = $1
-           AND (m.user_id = $2 OR m.partner_id = $2)
+         WHERE m.id = $1::int
+           AND (m.user_id = $2::int OR m.partner_id = $2::int)
            AND m.status = 'active' AND m.mode = 'parceiro'
            AND m.partner_id IS NOT NULL AND m.pair_started_at IS NOT NULL
+           AND (m.ends_at IS NULL OR m.ends_at > NOW())
            AND NOT EXISTS (
              SELECT 1 FROM mission_matches mm
              WHERE mm.status = 'active' AND (mm.mission_a_id = m.id OR mm.mission_b_id = m.id)
            )
            AND EXISTS (
              SELECT 1 FROM duo_assistant_consents c
-             WHERE c.mission_id = m.id AND c.user_id = $2
+             WHERE c.mission_id = m.id AND c.user_id = $2::int
                AND c.pair_started_at = m.pair_started_at
            )
          RETURNING id, created_at`,
@@ -398,6 +408,7 @@ router.post('/:missionId/ask', auth, async (req, res) => {
       saved = insert.rows[0] || null;
     } catch (err) {
       // Sem texto no log: só o código. A resposta ainda sai para quem perguntou.
+      saveFailed = true;
       console.error('Duo assistant note save error:', (err && (err.code || err.name)) || 'unknown');
     }
 
@@ -409,7 +420,12 @@ router.post('/:missionId/ask', auth, async (req, res) => {
       saved: Boolean(saved),
       ...(saved ? {
         note: noteView({ id: saved.id, mine: true, question, answer: result.text, created_at: saved.created_at })
-      } : { code: 'duo_inactive', message: DUO_INACTIVE_MESSAGE }),
+      } : saveFailed
+        // Falha ao gravar (resposta longa demais para a nota, banco): código
+        // próprio e a mensagem genérica que já existe, sem frase nova.
+        ? { code: 'duo_note_save_failed', message: SERVER_ERROR_MESSAGE }
+        // O par, a missão ou o aceite deixaram de valer durante a chamada.
+        : { code: 'duo_inactive', message: DUO_INACTIVE_MESSAGE }),
       uses_left: assistant.usage.left(userId)
     });
   } catch (err) {

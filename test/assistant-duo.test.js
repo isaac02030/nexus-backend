@@ -65,6 +65,8 @@ function resetDb() {
   db.nextNote = 1;
   db.queries = [];
   db.blocks = [];
+  db.beforeInsert = null;
+  db.failNoteInsert = false;
 }
 
 const mission = (id) => db.missions.find((m) => m.id === Number(id));
@@ -89,9 +91,11 @@ function duoActiveBySql(text, m) {
   if (/m\.partner_id IS NOT NULL/.test(text) && m.partner_id == null) return false;
   if (/m\.pair_started_at IS NOT NULL/.test(text) && m.pair_started_at == null) return false;
   if (/NOT EXISTS \( SELECT 1 FROM mission_matches mm/.test(text) && matched(m)) return false;
+  if (/\(m\.ends_at IS NULL OR m\.ends_at > NOW\(\)\)/.test(text) && pastEnd(m)) return false;
   return true;
 }
-const participant = (text, m, uid) => !/\(m\.user_id = \$2 OR m\.partner_id = \$2\)/.test(text) || m.user_id === uid || m.partner_id === uid;
+const participant = (text, m, uid) => !/\(m\.user_id = \$2(::int)? OR m\.partner_id = \$2(::int)?\)/.test(text) || m.user_id === uid || m.partner_id === uid;
+const pastEnd = (m) => m.ends_at != null && new Date(m.ends_at).getTime() <= Date.now();
 
 async function query(sql, params = []) {
   const text = norm(sql);
@@ -105,7 +109,7 @@ async function query(sql, params = []) {
     const m = mission(params[0]);
     const uid = Number(params[1]);
     if (!m || (m.user_id !== uid && m.partner_id !== uid)) return { rows: [] };
-    return { rows: [{ ...m, matched: matched(m) }] };
+    return { rows: [{ ...m, matched: matched(m), ...(/ AS past_end /.test(text) ? { past_end: pastEnd(m) } : {}) }] };
   }
   if (/^SELECT c\.version, c\.consented_at FROM duo_assistant_consents c JOIN missions m/.test(text)) {
     const m = mission(params[0]);
@@ -115,6 +119,7 @@ async function query(sql, params = []) {
     return { rows: c ? [{ version: c.version, consented_at: c.consented_at }] : [] };
   }
   if (/^INSERT INTO duo_assistant_consents/.test(text)) {
+    if (db.beforeInsert) db.beforeInsert();
     const m = mission(params[0]);
     const uid = Number(params[1]);
     if (!m || !participant(text, m, uid) || !duoActiveBySql(text, m)) return { rows: [] };
@@ -134,6 +139,7 @@ async function query(sql, params = []) {
     return { rows: [], rowCount: before - db.consents.length };
   }
   if (/^INSERT INTO duo_assistant_notes/.test(text)) {
+    if (db.failNoteInsert) throw Object.assign(new Error('new row violates check constraint, TEXTO'), { code: '23514' });
     const m = mission(params[0]);
     const uid = Number(params[1]);
     if (!m || !participant(text, m, uid) || !duoActiveBySql(text, m)) return { rows: [] };
@@ -161,17 +167,17 @@ async function query(sql, params = []) {
   }
 
   // ---- limpezas (lib/duo-assistant) ----
-  if (/^DELETE FROM duo_assistant_notes WHERE mission_id = \$1$/.test(text)) {
+  if (/^DELETE FROM duo_assistant_notes WHERE mission_id = \$1::int$/.test(text)) {
     const before = db.notes.length;
     db.notes = db.notes.filter((n) => n.mission_id !== Number(params[0]));
     return { rows: [], rowCount: before - db.notes.length };
   }
-  if (/^DELETE FROM duo_assistant_consents WHERE mission_id = \$1$/.test(text)) {
+  if (/^DELETE FROM duo_assistant_consents WHERE mission_id = \$1::int$/.test(text)) {
     const before = db.consents.length;
     db.consents = db.consents.filter((c) => c.mission_id !== Number(params[0]));
     return { rows: [], rowCount: before - db.consents.length };
   }
-  const endedMatch = text.match(/^DELETE FROM (duo_assistant_notes n|duo_assistant_consents c) USING missions m WHERE \w\.mission_id = m\.id AND m\.status IN \('completed', 'abandoned'\) AND \(m\.id = \$1 OR m\.user_id = \$2 OR m\.partner_id = \$2\)$/);
+  const endedMatch = text.match(/^DELETE FROM (duo_assistant_notes n|duo_assistant_consents c) USING missions m WHERE \w\.mission_id = m\.id AND m\.status IN \('completed', 'abandoned'\) AND \(m\.id = \$1::int OR m\.user_id = \$2::int OR m\.partner_id = \$2::int\)$/);
   if (endedMatch) {
     const key = /notes/.test(endedMatch[1]) ? 'notes' : 'consents';
     const before = db[key].length;
@@ -194,6 +200,7 @@ async function query(sql, params = []) {
       // conferido no E2E descrito no PR).
       const has = (re) => re.test(text);
       const gone = (has(/m\.status IN \('completed', 'abandoned'\)/) && FINAL.includes(m.status))
+        || (has(/OR \(m\.ends_at IS NOT NULL AND m\.ends_at <= NOW\(\)\)/) && pastEnd(m))
         || (has(/m\.mode IS DISTINCT FROM 'parceiro'/) && m.mode !== 'parceiro')
         || (has(/m\.partner_id IS NULL/) && m.partner_id == null)
         || (has(/m\.pair_started_at IS DISTINCT FROM \w\.pair_started_at/) && m.pair_started_at !== x.pair_started_at)
@@ -582,6 +589,51 @@ describe('Grande Irmão do Duo (servidor)', { concurrency: 1 }, () => {
     const res = await ask(1, 'pergunta enquanto retira');
     assert.equal(res.body.saved, false);
     assert.equal(db.notes.length, 0);
+  });
+
+  test('negado: missão com prazo vencido (ends_at no passado, status ainda active) conta como terminada', async () => {
+    addConsent(500, 1);
+    addNote(500, 2, 'nota antiga');
+    mission(500).ends_at = new Date(Date.now() - 60 * 1000);
+    for (const res of [await ask(1, 'ainda vale?'), await consent(2), await notes(1), await call('GET', '/api/assistant/duo/500', 2)]) {
+      assert.equal(res.status, 409);
+      assert.equal(res.body.code, 'duo_inactive');
+    }
+    assert.equal(sent.length, 0);
+    // A rotina apaga a partir do ends_at, sem esperar 30 dias.
+    addNote(1000, 11, 'duo sem prazo vencido');
+    await sweepMissionContexts({ query });
+    assert.deepEqual(db.notes.map((n) => n.question), ['duo sem prazo vencido']);
+    assert.equal(db.consents.length, 0);
+  });
+
+  test('negado: o prazo vence durante a chamada à IA: nada gravado (duo_inactive)', async () => {
+    addConsent(500, 1);
+    onAiCall = () => { mission(500).ends_at = new Date(Date.now() - 1000); };
+    const res = await ask(1, 'pergunta no último minuto');
+    assert.equal(res.body.saved, false);
+    assert.equal(res.body.code, 'duo_inactive');
+    assert.equal(db.notes.length, 0);
+  });
+
+  test('falha ao gravar a nota: código próprio e a mensagem genérica, não «duo_inactive»; sem texto no log', async () => {
+    addConsent(500, 1);
+    db.failNoteInsert = true;
+    const res = await ask(1, 'pergunta com falha ao gravar');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.source, 'ai');
+    assert.equal(res.body.saved, false);
+    assert.equal(res.body.code, 'duo_note_save_failed');
+    assert.equal(res.body.message, 'Não foi possível gerar uma resposta agora. Tente de novo daqui a pouco.');
+    assert.equal(everywhere().includes('pergunta com falha'), false);
+    assert.equal(everywhere().includes('TEXTO'), false);
+  });
+
+  test('negado: o par vira par por matches entre a leitura e o aceite: nada gravado', async () => {
+    db.beforeInsert = () => db.matches.push({ id: 2, mission_a_id: 500, mission_b_id: 1000, status: 'active' });
+    const res = await consent(2);
+    assert.equal(res.status, 409);
+    assert.equal(db.consents.length, 0);
   });
 
   // ---------- Lista ----------

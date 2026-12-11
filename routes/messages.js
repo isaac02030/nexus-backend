@@ -100,7 +100,8 @@ const MESSAGE_SERVER_ERROR_MESSAGE = 'Erro ao enviar mensagem.';
 
 // PR C: aviso de mensagem nova (decisão de 23/11). Texto fixo, sem nome nem
 // trecho (a tela bloqueada não mostra nada da conversa). Interruptor próprio
-// (migração 010, message_notice_opt_in), desligado por padrão. No máximo 1 por
+// (migração 010, message_notice_opt_in). Desde 07/12 vem ligado nas duplas
+// novas, menos para quem desligou (lib/message-notice-default.js). No máximo 1 por
 // dia por conversa: notification_log com kind 'chat' (UNIQUE por pessoa,
 // missão, tipo e dia). Mensagem barrada por crise nunca chega aqui.
 const MESSAGE_NOTICE_TITLE = 'Você tem uma mensagem nova.';

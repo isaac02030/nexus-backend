@@ -31,6 +31,7 @@ function withMissionDay(row, clock, deviceTimezone, now) {
 const { canOpenMission, missionLimitBody } = require('../lib/mission-limit');
 const { reserveContextSave, releaseContextSave, markContextSaved } = require('../lib/context-gate');
 const { clearEndedMissionContext, clearLeftDuoMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
+const { turnOnMessageNoticeForPair } = require('../lib/message-notice-default');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
 // de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).
@@ -933,6 +934,10 @@ async function tryMatchMission(currentMission, currentUserId, pool) {
       [requestedMode, currentUserId, candidate.id]
     );
     await client.query('COMMIT');
+    // Decisão de 07/12: aviso de mensagem ligado de fábrica nas duplas novas,
+    // menos para quem desligou de propósito. Depois do COMMIT; falha não
+    // desfaz o par (lib/message-notice-default.js).
+    await turnOnMessageNoticeForPair(client, currentUserId, candidate.user_id);
 
     return {
       currentMission: { ...lockedCurrent, mode: requestedMode, partner_id: candidate.user_id, pair_started_at: now },

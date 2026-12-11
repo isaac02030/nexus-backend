@@ -48,6 +48,15 @@ function resetDb() {
   db.locks = new Map();
   db.nextMission = 900;
   db.slow = 0;
+  // Aviso de mensagem (migração 010): null = nunca mexeu, false = desligou
+  // de propósito, true = ligou. 1 e 2 nunca mexeram; 3 desligou; 7 ligou.
+  db.migrated010 = true;
+  db.notice = new Map([
+    [1, { opt_in: null, at: null, version: null }],
+    [2, { opt_in: null, at: null, version: null }],
+    [3, { opt_in: false, at: new Date('2026-12-01T10:00:00Z'), version: 'avisos-beta-1' }],
+    [7, { opt_in: true, at: new Date('2026-12-02T10:00:00Z'), version: 'avisos-beta-1' }]
+  ]);
 }
 
 const normalize = (sql) => String(sql).replace(/\s+/g, ' ').trim();
@@ -195,6 +204,20 @@ function connection() {
     if (/^UPDATE missions SET mode = 'rival', partner_id = \$2, pair_started_at = NOW\(\)/.test(text)) {
       change(mission(params[0]), { mode: 'rival', partner_id: Number(params[1]), pair_started_at: new Date(), match_preference: null });
       return { rows: [], rowCount: 1 };
+    }
+    // Aviso de mensagem ligado de fábrica (decisão de 07/12): só muda quem
+    // nunca escolheu, e só se o SQL tiver a condição «IS NULL».
+    if (/^UPDATE users SET message_notice_opt_in = TRUE/.test(text)) {
+      if (!db.migrated010) throw Object.assign(new Error('column does not exist'), { code: '42703' });
+      const onlyNull = /AND message_notice_opt_in IS NULL$/.test(text);
+      let rowCount = 0;
+      for (const id of [params[0], params[1]].map(Number)) {
+        const row = db.notice.get(id) || { opt_in: null };
+        if (onlyNull && row.opt_in !== null) continue;
+        db.notice.set(id, { opt_in: true, at: new Date(), version: params[2] });
+        rowCount += 1;
+      }
+      return { rows: [], rowCount };
     }
     if (/^UPDATE mission_invites SET used_at = NOW\(\), used_by = \$2 WHERE id = \$1$/.test(text)) {
       change(db.invites.find((i) => i.id === Number(params[0])), { used_at: new Date(), used_by: Number(params[1]) });
@@ -491,6 +514,64 @@ describe('convite por link (Duo e Rival)', { concurrency: 1 }, () => {
       assert.equal(res.body.error, MSG.unavailable);
     }
     assert.equal(mission(100).partner_id, null);
+    assert.equal(consoleCalls.length, 0);
+  });
+
+  // ---------- Aviso de mensagem ligado de fábrica (decisão de 07/12) ----------
+  test('Duo: o aviso de mensagem vem ligado para os dois que nunca mexeram', async () => {
+    const { body } = await create(1);
+    assert.equal(db.notice.get(1).opt_in, null);
+    const res = await accept(2, body.token);
+    assert.equal(res.status, 200);
+    for (const id of [1, 2]) {
+      assert.equal(db.notice.get(id).opt_in, true, `pessoa ${id} com o aviso ligado`);
+      assert.ok(db.notice.get(id).at instanceof Date, 'com a hora (regra da 010)');
+      assert.equal(db.notice.get(id).version, 'aviso-par-padrao-1', 'a versão mostra que veio do padrão');
+    }
+    const commit = db.queries.findIndex((q) => q.text === 'COMMIT');
+    const update = db.queries.findIndex((q) => /^UPDATE users SET message_notice_opt_in/.test(q.text));
+    assert.ok(update > commit, 'liga depois do COMMIT (antes da 010 não derruba o aceite)');
+  });
+
+  test('Rival: liga para os dois; quem desligou de propósito continua desligado', async () => {
+    db.missions.push({ id: 600, user_id: 3, partner_id: null, mode: 'solo', status: 'active', title: 'Rival', category: 'estudo', level: 'iniciante', duration_days: 30, pair_started_at: null });
+    const { body } = await create(1, 100, 'rival');
+    const res = await accept(3, body.token, { mission_id: 600 });
+    assert.equal(res.status, 200);
+    assert.equal(db.notice.get(1).opt_in, true);
+    assert.deepEqual(db.notice.get(3), { opt_in: false, at: new Date('2026-12-01T10:00:00Z'), version: 'avisos-beta-1' },
+      'negado: quem desligou não é religado (nem a data muda)');
+  });
+
+  test('quem já tinha ligado fica como estava (a data da escolha não muda)', async () => {
+    db.missions.push({ id: 700, user_id: 7, partner_id: null, mode: 'solo', status: 'active', title: 'R', category: 'estudo', level: 'iniciante', duration_days: 30, pair_started_at: null });
+    const { body } = await create(1, 100, 'rival');
+    assert.equal((await accept(7, body.token, { mission_id: 700 })).status, 200);
+    assert.deepEqual(db.notice.get(7), { opt_in: true, at: new Date('2026-12-02T10:00:00Z'), version: 'avisos-beta-1' });
+  });
+
+  test('negado: aceite recusado (bloqueio, convite usado, já em par, sem login) não liga nada', async () => {
+    const { body } = await create(1);
+    assert.equal((await accept(6, body.token)).status, 403);
+    assert.equal((await accept(5, body.token)).status, 409);
+    assert.equal((await accept(null, body.token)).status, 401);
+    assert.equal(db.notice.get(1).opt_in, null);
+    assert.equal(db.queries.some((q) => /message_notice_opt_in/.test(q.text)), false);
+    assert.equal((await accept(2, body.token)).status, 200);
+    db.notice.set(1, { opt_in: null, at: null, version: null });
+    db.queries.length = 0;
+    assert.equal((await accept(3, body.token)).status, 409, 'convite já usado');
+    assert.equal(db.notice.get(1).opt_in, null);
+    assert.equal(db.queries.some((q) => /message_notice_opt_in/.test(q.text)), false);
+  });
+
+  test('antes da 010 (sem a coluna), o aceite segue e o par se forma', async () => {
+    db.migrated010 = false;
+    const { body } = await create(1);
+    const res = await accept(2, body.token);
+    assert.equal(res.status, 200);
+    assert.equal(mission(100).partner_id, 2);
+    assert.equal(db.invites[0].used_by, 2);
     assert.equal(consoleCalls.length, 0);
   });
 

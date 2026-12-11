@@ -93,7 +93,7 @@ async function post(route, body) {
 const login = (senha) => post('login', { email: EMAIL, password: senha });
 const cadastro = () => post('register', {
   username: 'Duo Exemplo', email: 'duo@exemplo.test', password: SENHA,
-  birth_date: '1990-01-01', terms_version: 'beta-3', privacy_version: 'beta-3'
+  birth_date: '1990-01-01', terms_version: 'beta-4', privacy_version: 'beta-4'
 });
 const updates = () => db.queries.filter(q => /^UPDATE users SET last_login_at/.test(q.text));
 

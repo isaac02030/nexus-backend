@@ -111,6 +111,9 @@ const verticeRoutes = require('./routes/vertice');
 app.use('/api/vertice', verticeRoutes);
 
 // --- ASSISTENTE IA ---
+// Grande Irmão do Duo (07/12, migração 023): antes do /api/assistant.
+const assistantDuoRoutes = require('./routes/assistant-duo');
+app.use('/api/assistant/duo', assistantDuoRoutes);
 const assistantRoutes = require('./routes/assistant');
 app.use('/api/assistant', assistantRoutes);
 

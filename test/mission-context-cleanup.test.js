@@ -125,6 +125,11 @@ describe('lib/mission-context-cleanup', () => {
   test('na transição: zera o contexto e apaga o resumo, só de missão em estado final', async () => {
     const d = fakeDb();
     await clearEndedMissionContext(d, { missionId: '7', userId: 3 });
+    // As notas da dupla (023) vêm depois, com o mesmo filtro do estado.
+    const duo = d.calls.filter((c) => /duo_assistant/.test(c.text));
+    assert.equal(duo.length, 2);
+    for (const c of duo) assert.deepEqual(c.params, [7, 3]);
+    d.calls.splice(0, d.calls.length, ...d.calls.filter((c) => !/duo_assistant/.test(c.text)));
     assert.equal(d.calls.length, 2);
     const [upd, del] = d.calls;
     assert.match(upd.text, /^UPDATE missions SET context = NULL WHERE context IS NOT NULL AND status IN \('completed', 'abandoned'\) AND \(id = \$1 OR user_id = \$2\)$/);
@@ -139,6 +144,8 @@ describe('lib/mission-context-cleanup', () => {
   test('limpeza periódica: estado final ou ativa vencida há mais de 30 dias; resumo vencido sai', async () => {
     const d = fakeDb(() => ({ rows: [], rowCount: 2 }));
     const r = await sweepMissionContexts(d);
+    assert.equal(d.calls.filter((c) => /duo_assistant/.test(c.text)).length, 2, 'notas da dupla (023)');
+    d.calls.splice(0, d.calls.length, ...d.calls.filter((c) => !/duo_assistant/.test(c.text)));
     assert.equal(d.calls.length, 3);
     assert.match(d.calls[0].text, /^UPDATE missions SET context = NULL WHERE context IS NOT NULL AND \(status IN \('completed', 'abandoned'\) OR \(status = 'active' AND ends_at IS NOT NULL AND ends_at <= NOW\(\) - INTERVAL '30 days'\)\)$/);
     assert.match(d.calls[1].text, /m\.status IN \('completed', 'abandoned'\) OR \(m\.status = 'active' AND m\.ends_at IS NOT NULL AND m\.ends_at <= NOW\(\) - INTERVAL '30 days'\)/);
@@ -159,7 +166,7 @@ describe('lib/mission-context-cleanup', () => {
 
       const quebrado = fakeDb(() => { throw Object.assign(new Error('falhou com SEGREDO'), { code: '57014' }); });
       await clearEndedMissionContext(quebrado, { missionId: 1, userId: 1 });
-      assert.equal(logged.length, 2);
+      assert.equal(logged.length, 4, 'contexto, resumo e as duas tabelas da dupla (023)');
       for (const l of logged) {
         assert.match(l, /57014/);
         assert.doesNotMatch(l, /SEGREDO/);

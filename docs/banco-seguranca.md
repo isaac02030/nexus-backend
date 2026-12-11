@@ -64,7 +64,8 @@ O usuário das migrações precisa poder criar papéis (CREATEROLE). No Railway 
 
 ### Passo a passo (banco novo)
 
-1. Com o endereço do usuário das migrações, rode **todas** as migrações que existem em `migrations/`, em ordem: `001` a `015`, depois `017`, `018`, `019`, `020`, `021` e `022` (não existe `016`). O `database.sql` aplica só `001` a `006`: é um começo, não um banco completo. Sem a `008`, cadastro e reaceite fecham com 503; sem a `019`, a IA fica sem a memória de 30 dias.
+1. Com o endereço do usuário das migrações, rode **todas** as migrações que existem em `migrations/`, em ordem: `001` a `015`, depois `017`, `018`, `019`, `020`, `021`, `022` e `023` (não existe `016`). O `database.sql` aplica só `001` a `006`: é um começo, não um banco completo. Sem a `008`, cadastro e reaceite fecham com 503; sem a `019`, a IA fica sem a memória de 30 dias.
+   - A `023` acrescenta o Grande Irmão do Duo (07/12): duas tabelas novas e vazias, `duo_assistant_consents` (o aceite próprio de cada pessoa, com hora e versão) e `duo_assistant_notes` (as notas da dupla). Só acrescenta. **Não foi aplicada**; aplicar exige backup antes, sim escrito citando o número do PR e a Privacidade/Termos beta-4 no ar. Sem ela, as rotas `/api/assistant/duo` respondem 503 calmo e o Solo segue igual.
    - A `022` acrescenta a hora do último login (`users.last_login_at`, 05/12), para o painel do admin: só acrescenta, coluna vazia. **Não foi aplicada**; aplicar exige backup antes e sim escrito citando o número do PR.
    - A `021` acrescenta o contexto da missão (`missions.context`, 01/12): só acrescenta. **Não foi aplicada**; aplicar exige backup antes e sim escrito citando o número do PR.
    - A `020` alinha o banco de produção ANTIGO com as migrações (30/11): só acrescenta, e num banco novo não muda nada. **Não foi aplicada**; aplicar exige backup antes e sim escrito citando o número do PR.

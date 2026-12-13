@@ -121,6 +121,10 @@ app.use('/api/assistant', assistantRoutes);
 const insightsRoutes = require('./routes/insights');
 app.use('/api/insights', insightsRoutes);
 
+// --- OPINIOES (Parte 8) ---
+const feedbackRoutes = require('./routes/feedback');
+app.use('/api/feedback', feedbackRoutes);
+
 // --- MISSÕES DAS COMUNIDADES ---
 const inviteRoutes = require('./routes/invites');
 app.use('/api/invites', inviteRoutes);

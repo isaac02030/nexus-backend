@@ -186,7 +186,9 @@ const SOLO_INTRO = 'Você é o Grande Irmão do Nexus: o companheiro de quem per
 const DUO_INTRO = 'Você é o Grande Irmão do Nexus numa missão em dupla. Duas pessoas fazem esta missão juntas, e a pergunta e a sua resposta ficam visíveis para as duas. Responda só ao que foi perguntado; não comente a vida pessoal de ninguém nem cite nomes.';
 
 function buildDuoMissionContext(mission, question, { freeDay = false } = {}) {
-  const prompt = assistant.buildMissionContext(mission, question, '', [], { freeDay });
+  // O «onde» do contrato é dado pessoal do dono: no Duo, o contexto não leva a
+  // janela, senão a resposta poderia contá-la ao parceiro (Orfeu, 13/12).
+  const prompt = assistant.buildMissionContext(mission, question, '', [], { freeDay, semJanela: true });
   if (!prompt.includes(SOLO_INTRO)) throw new Error('O começo do prompt do Solo mudou: ajuste o do Duo.');
   return prompt.replace(SOLO_INTRO, DUO_INTRO);
 }

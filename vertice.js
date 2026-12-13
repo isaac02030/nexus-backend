@@ -183,7 +183,6 @@ function getMissionSpecificBody(context) {
     userDoneToday,
     recoveryNeeded,
     dailyMinimum,
-    commitmentWindow,
     whyItMatters,
     studyFocus,
     studyCurrentStage,
@@ -220,7 +219,7 @@ function getMissionSpecificBody(context) {
 
   if (category === 'criatividade') {
     const minimum = dailyMinimum || '1 saida pequena';
-    const windowText = commitmentWindow || 'a janela prometida';
+    const windowText = 'a janela prometida';
 
     if (userDoneToday && latestProof) {
       return `Saida registada. ${latestProof}`;
@@ -235,7 +234,7 @@ function getMissionSpecificBody(context) {
 
   if (category === 'habito') {
     const minimum = dailyMinimum || 'a versao minima do habito';
-    const windowText = commitmentWindow || 'a janela prometida';
+    const windowText = 'a janela prometida';
     const motive = whyItMatters || 'o motivo que deste a esta promessa';
 
     if (userDoneToday) {

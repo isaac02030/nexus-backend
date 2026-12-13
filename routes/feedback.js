@@ -72,25 +72,37 @@ router.post('/', auth, async (req, res) => {
   if (!texto) return res.status(400).json({ error: FEEDBACK_EMPTY_MESSAGE, code: 'feedback_empty' });
   if (noteLength(texto) > FEEDBACK_MAX) return res.status(400).json({ error: FEEDBACK_TOO_LONG_MESSAGE, code: 'feedback_too_long' });
 
+  let client = null;
   try {
-    /* Janela móvel de 24 h, contada e inserida na MESMA instrução: dois envios
-       ao mesmo tempo não passam de 5. */
-    const result = await db.query(
-      `INSERT INTO feedback (user_id, kind, texto)
-       SELECT $1, $2, $3
-       WHERE (SELECT COUNT(*) FROM feedback
-              WHERE user_id = $1 AND created_at > NOW() - interval '24 hours') < $4
-       RETURNING id`,
-      [userId, kind, texto, FEEDBACK_POR_DIA]
+    /* O limite fecha numa transação com trava por pessoa: dois envios ao mesmo
+       tempo não passam de 5 (READ COMMITTED sozinho deixaria passar). */
+    client = await db.connect();
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1)', [userId]);
+    const conta = await client.query(
+      `SELECT COUNT(*)::int AS n FROM feedback
+       WHERE user_id = $1 AND created_at > NOW() - interval '24 hours'`,
+      [userId]
     );
-    if (!result.rows[0]) {
+    if (conta.rows[0] && Number(conta.rows[0].n) >= FEEDBACK_POR_DIA) {
+      await client.query('ROLLBACK');
       return res.status(429).json({ error: FEEDBACK_LIMIT_MESSAGE, code: 'feedback_limit' });
     }
+    const result = await client.query(
+      'INSERT INTO feedback (user_id, kind, texto) VALUES ($1, $2, $3) RETURNING id',
+      [userId, kind, texto]
+    );
+    await client.query('COMMIT');
     await sweepFeedback();
     return res.status(201).json({ saved: true, id: String(result.rows[0].id), message: FEEDBACK_SENT_MESSAGE });
   } catch (err) {
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (erroRollback) { /* nada a desfazer */ }
+    }
     if (isMissingSchema(err)) return res.status(503).json({ error: FEEDBACK_UNAVAILABLE_MESSAGE, code: 'feedback_unavailable' });
     return res.status(500).json({ error: 'Não foi possível enviar a opinião agora. Tente de novo daqui a pouco.' });
+  } finally {
+    if (client) client.release();
   }
 });
 

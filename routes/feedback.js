@@ -73,18 +73,19 @@ router.post('/', auth, async (req, res) => {
   if (noteLength(texto) > FEEDBACK_MAX) return res.status(400).json({ error: FEEDBACK_TOO_LONG_MESSAGE, code: 'feedback_too_long' });
 
   try {
-    const hoje = await db.query(
-      `SELECT COUNT(*)::int AS n FROM feedback
-       WHERE user_id = $1 AND created_at >= date_trunc('day', NOW())`,
-      [userId]
+    /* Janela móvel de 24 h, contada e inserida na MESMA instrução: dois envios
+       ao mesmo tempo não passam de 5. */
+    const result = await db.query(
+      `INSERT INTO feedback (user_id, kind, texto)
+       SELECT $1, $2, $3
+       WHERE (SELECT COUNT(*) FROM feedback
+              WHERE user_id = $1 AND created_at > NOW() - interval '24 hours') < $4
+       RETURNING id`,
+      [userId, kind, texto, FEEDBACK_POR_DIA]
     );
-    if (hoje.rows[0] && Number(hoje.rows[0].n) >= FEEDBACK_POR_DIA) {
+    if (!result.rows[0]) {
       return res.status(429).json({ error: FEEDBACK_LIMIT_MESSAGE, code: 'feedback_limit' });
     }
-    const result = await db.query(
-      `INSERT INTO feedback (user_id, kind, texto) VALUES ($1, $2, $3) RETURNING id`,
-      [userId, kind, texto]
-    );
     await sweepFeedback();
     return res.status(201).json({ saved: true, id: String(result.rows[0].id), message: FEEDBACK_SENT_MESSAGE });
   } catch (err) {
@@ -97,6 +98,8 @@ router.post('/', auth, async (req, res) => {
 router.get('/admin', auth, async (req, res) => {
   if (!ensureAdmin(req, res)) return;
   try {
+    /* A limpeza roda também aqui: não depende de alguém enviar opinião. */
+    await sweepFeedback();
     const result = await db.query(
       `SELECT id, kind, texto, created_at FROM feedback ORDER BY created_at DESC, id DESC LIMIT 100`
     );

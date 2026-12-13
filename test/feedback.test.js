@@ -25,9 +25,9 @@ const state = { queries: [], inseridos: [], contagem: 0, linhas: [] };
 function handle(sql, params = []) {
   const text = normalize(sql);
   state.queries.push({ text, params });
-  if (/^SELECT COUNT\(\*\)::int AS n FROM feedback/i.test(text)) return { rows: [{ n: state.contagem }] };
-  if (/^INSERT INTO feedback/i.test(text)) {
-    state.inseridos.push({ params });
+  if (/^INSERT INTO feedback \(user_id, kind, texto\) SELECT/i.test(text)) {
+    if (state.contagem >= 5) return { rows: [] };
+    state.inseridos.push({ params, text });
     return { rows: [{ id: 55 }] };
   }
   if (/^DELETE FROM feedback WHERE created_at/i.test(text)) return { rowCount: 3 };
@@ -112,12 +112,15 @@ describe('opiniões (feedback)', { concurrency: 1 }, () => {
     assert.equal(state.inseridos[0].params[2], 'gostei do Hoje');
   });
 
-  test('6.ª do dia: 429 calmo', async () => {
+  test('6.ª em 24 h: 429 calmo, na mesma instrução', async () => {
     state.contagem = 5;
     const r = await chamar('POST', '/api/feedback', 2, { texto: 'mais uma' });
     assert.equal(r.status, 429);
     assert.match(r.body.error, /5 opiniões hoje/);
     assert.equal(state.inseridos.length, 0);
+    const q = state.queries.find((x) => /^INSERT INTO feedback \(user_id, kind, texto\) SELECT/i.test(x.text));
+    assert.ok(q, 'a contagem e o INSERT têm de ir juntos');
+    assert.match(q.text, /interval '24 hours'/);
   });
 
   test('lista do admin: só admin; sem e-mail', async () => {
@@ -127,6 +130,7 @@ describe('opiniões (feedback)', { concurrency: 1 }, () => {
     const r = await chamar('GET', '/api/feedback/admin', 1);
     assert.equal(r.status, 200);
     assert.equal(r.body.feedback[0].id, '55');
+    assert.ok(state.queries.some((x) => /^DELETE FROM feedback WHERE created_at/i.test(x.text)), 'a leitura do admin também limpa os 180 dias');
     assert.equal(Object.prototype.hasOwnProperty.call(r.body.feedback[0], 'email'), false);
   });
 

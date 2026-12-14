@@ -12,12 +12,13 @@ const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { parseArea, parseSubject, SUBJECT_TOO_LONG_MESSAGE } = require('../lib/community-access');
 const { tooLongToFilter } = require('../lib/note-limit');
 const { classifyNote } = require('../lib/crisis-filter');
-const { publicMission } = require('../lib/mission-public');
+const { publicMission, hideCommitmentWindow } = require('../lib/mission-public');
 
 // Dia do calendário para a tela. Não substitui started_at.
 // Sem início: day e local_date ficam null (a missão ainda não tem dia).
-function withMissionDay(row, clock, deviceTimezone, now) {
-  const pub = publicMission(row);
+function withMissionDay(row, clock, deviceTimezone, now, viewerId) {
+  let pub = publicMission(row);
+  pub = hideCommitmentWindow(pub, viewerId);
   if (!pub || pub.started_at == null || pub.started_at === '') {
     return { ...pub, day: null, local_date: null };
   }
@@ -57,6 +58,24 @@ const CONTEXT_LIMIT_MESSAGE = 'Você já mudou a descrição 5 vezes hoje. Amanh
 const CONTEXT_ENDED_MESSAGE = 'Esta missão já terminou, então a descrição não é guardada. Para o Grande Irmão te acompanhar, comece uma missão nova.';
 const FINAL_STATUS_SQL = FINAL_MISSION_STATUSES.map((s) => `'${s}'`).join(', ');
 const CONTEXT_CRISIS_MESSAGE = 'A descrição não foi guardada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
+
+// «Quando e onde» do contrato (Parte 5, 13/12): texto livre opcional, até 120
+// letras (VARCHAR(120)), nunca GPS. O «onde» é dado pessoal do dono.
+const COMMITMENT_WINDOW_MAX = 120;
+const COMMITMENT_WINDOW_TOO_LONG_MESSAGE = `O «quando e onde» passou do limite de ${COMMITMENT_WINDOW_MAX} letras. Encurte um pouco e guarde de novo.`;
+const COMMITMENT_WINDOW_NOT_TEXT_MESSAGE = 'O «quando e onde» precisa ser um texto. Escreva de novo e guarde.';
+const COMMITMENT_WINDOW_SAVED_MESSAGE = 'Quando e onde guardado.';
+const COMMITMENT_WINDOW_CLEARED_MESSAGE = 'Quando e onde apagado.';
+const COMMITMENT_WINDOW_CRISIS_MESSAGE = 'O «quando e onde» não foi guardado. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
+
+function parseCommitmentWindow(raw) {
+  if (raw == null) return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false, error: COMMITMENT_WINDOW_NOT_TEXT_MESSAGE, code: 'invalid_commitment_window' };
+  const limpo = raw.trim();
+  if (!limpo) return { ok: true, value: null };
+  if ([...limpo].length > COMMITMENT_WINDOW_MAX) return { ok: false, error: COMMITMENT_WINDOW_TOO_LONG_MESSAGE, code: 'commitment_window_too_long' };
+  return { ok: true, value: limpo };
+}
 
 // Vazio vira null (apaga o contexto). Não texto ou longo demais: erro.
 function parseContext(value) {
@@ -276,6 +295,10 @@ router.post('/', auth, async (req, res) => {
     return res.status(400).json({ error: 'Titulo e categoria sao obrigatorios.' });
   }
 
+  // «Quando e onde» (Parte 5): opcional, aparado, no máximo 120 letras.
+  const janela = parseCommitmentWindow(commitment_window);
+  if (!janela.ok) return res.status(400).json({ error: janela.error, code: janela.code });
+
   // Duracao da missao (decisao de 05/12): 7, 14 ou 30 dias. Sem o campo, 30,
   // como antes. Merito e criacao de comunidade continuam pedindo 30
   // (MERIT_MIN_DAYS em lib/merit.js e CREATE_MIN_DAYS em routes/communities.js).
@@ -382,7 +405,7 @@ router.post('/', auth, async (req, res) => {
         requestedMode === 'solo' ? null : requestedMode,
         description || null,
         daily_minimum || null,
-        commitment_window || null,
+        janela.value,
         why_it_matters || null,
         fallback_plan || null,
         proof_mode || 'self_report',
@@ -485,7 +508,7 @@ router.get('/:id', auth, async (req, res) => {
     }
 
     const clock = await reminderClock(req.user.userId);
-    res.json(withMissionDay(result.rows[0], clock, deviceTimezoneFromRequest(req), new Date()));
+    res.json(withMissionDay(result.rows[0], clock, deviceTimezoneFromRequest(req), new Date(), req.user.userId));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao obter missao.' });
   }
@@ -554,7 +577,7 @@ router.get('/', auth, async (req, res) => {
     res.json(result.rows.map(mission => withMissionDay({
       ...mission,
       matching_enabled: isMatchingEnabled()
-    }, clock, deviceTimezone, now)));
+    }, clock, deviceTimezone, now, req.user.userId)));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao listar missoes.' });
   }
@@ -629,6 +652,51 @@ router.patch('/:id/context', auth, async (req, res) => {
   } finally {
     // Só conta no teto o que foi gravado de verdade.
     if (!saved) releaseContextSave(userId);
+  }
+});
+
+// ============================================
+// QUANDO E ONDE DO CONTRATO (Parte 5, 13/12)
+// PATCH /api/missions/:id/commitment-window   Body: { commitment_window }  (vazio apaga)
+// Só o dono da missão (parceiro e estranho: 404, sem revelar).
+// Filtro de crise antes de tudo: com alerta, nada é gravado.
+// Texto livre, opcional, nunca GPS. Até 120 letras (a coluna é VARCHAR(120)).
+// ============================================
+router.patch('/:id/commitment-window', auth, async (req, res) => {
+  const userId = req.user.userId;
+  const raw = req.body ? req.body.commitment_window : undefined;
+  // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
+  if (tooLongToFilter(raw)) return res.status(400).json({ error: COMMITMENT_WINDOW_TOO_LONG_MESSAGE, code: 'commitment_window_too_long' });
+  const crisis = typeof raw === 'string' ? classifyNote(raw) : null;
+  if (crisis) {
+    return res.status(200).json({
+      saved: false,
+      crisis: true,
+      crisis_level: crisis,
+      message: COMMITMENT_WINDOW_CRISIS_MESSAGE
+    });
+  }
+  const choice = parseCommitmentWindow(raw);
+  if (!choice.ok) return res.status(400).json({ error: choice.error, code: choice.code });
+  const missionId = Number(req.params.id);
+  if (!Number.isInteger(missionId) || missionId < 1 || missionId > 2147483647) {
+    return res.status(404).json({ error: 'Missão não encontrada.' });
+  }
+  try {
+    const result = await db.query(
+      `UPDATE missions SET commitment_window = $3
+       WHERE id = $1 AND user_id = $2
+       RETURNING commitment_window`,
+      [missionId, userId, choice.value]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: 'Missão não encontrada.' });
+    res.json({
+      saved: true,
+      commitment_window: result.rows[0].commitment_window,
+      message: result.rows[0].commitment_window === null ? COMMITMENT_WINDOW_CLEARED_MESSAGE : COMMITMENT_WINDOW_SAVED_MESSAGE
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Não deu para guardar o «quando e onde» agora. Tente de novo daqui a pouco.' });
   }
 });
 

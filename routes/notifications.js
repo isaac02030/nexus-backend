@@ -29,6 +29,7 @@ const {
 const { missionDayContextFor, splitDoneDays } = require('../lib/mission-days');
 const { allowedSqlFor, remindersAllowedSql } = require('../lib/notification-preferences');
 const { sweepMissionContexts } = require('../lib/mission-context-cleanup');
+const { sweepFeedback } = require('./feedback');
 
 const router = express.Router();
 
@@ -444,6 +445,9 @@ async function runMissionContextSweep() {
   contextSweepRunning = true;
   try {
     await sweepMissionContexts(db);
+    // O prazo de 180 dias das opiniões (Parte 8, 14/12): a Política promete,
+    // então a limpeza também corre de hora em hora, sem depender de envios.
+    await sweepFeedback(db);
   } catch (err) {
     console.error('Erro na limpeza do contexto das missões:', err && err.code ? err.code : 'erro');
   } finally {

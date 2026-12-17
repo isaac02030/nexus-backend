@@ -152,7 +152,7 @@ describe('nota do check-in é só do autor', { concurrency: 1 }, () => {
     assert.equal(doAutor.status, 200);
     assert.equal(checkinsOf(doAutor.body, 1)[0].note, NOTA_DO_AUTOR);
     assert.equal('note' in checkinsOf(doAutor.body, 2)[0], false);
-    assert.deepEqual(checkinsOf(doAutor.body, 2)[0], { day: 1, completed: true, difficult: false });
+    assert.deepEqual(checkinsOf(doAutor.body, 2)[0], { day: 1, completed: true, difficult: false, logged_late: false });
     assert.equal(JSON.stringify(doAutor.body).includes(NOTA_DO_PARCEIRO), false);
 
     const doParceiro = await request('GET', '/api/checkins/10', { token: tokenFor(2) });
@@ -173,7 +173,7 @@ describe('nota do check-in é só do autor', { concurrency: 1 }, () => {
     const response = await request('GET', '/api/checkins/10', { token: tokenFor(1) });
     assert.equal(response.status, 200);
     assert.equal(checkinsOf(response.body, 1)[0].note, NOTA_DO_AUTOR);
-    assert.deepEqual(checkinsOf(response.body, 2)[0], { day: 3, completed: true, difficult: false });
+    assert.deepEqual(checkinsOf(response.body, 2)[0], { day: 3, completed: true, difficult: false, logged_late: false });
     assert.equal(JSON.stringify(response.body).includes(NOTA_DO_PARCEIRO), false);
   });
 

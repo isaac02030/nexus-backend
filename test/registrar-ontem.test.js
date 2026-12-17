@@ -22,7 +22,7 @@ function normalize(sql) {
   return String(sql).replace(/\s+/g, ' ').trim();
 }
 
-const state = { queries: [], inserirRecusa: false, jaFeitoOntem: false, diasAtras: 9, semColuna: false, status: 'active', dono: 1 };
+const state = { queries: [], inserirRecusa: false, jaFeitoOntem: false, diasAtras: 9, semColuna: false, status: 'active', dono: 1, linhasGet: [] };
 const MISSAO = {
   id: 7, partner_id: null, duration_days: 30,
   get user_id() { return state.dono; },
@@ -37,6 +37,7 @@ function handle(sql, params = []) {
   if (/FROM missions/i.test(texto)) return { rows: [{ ...MISSAO }] };
   if (/FROM users/i.test(texto)) return { rows: [{ timezone: 'Europe/Lisbon', reminder_time: '08:00' }] };
   if (/^SELECT completed FROM checkins/i.test(texto)) return { rows: state.jaFeitoOntem ? [{ completed: true }] : [] };
+  if (/^SELECT c\.\*, u\.username FROM checkins c/i.test(texto)) return { rows: state.linhasGet };
   if (/^INSERT INTO checkins/i.test(texto)) {
     if (state.semColuna) throw Object.assign(new Error('coluna'), { code: '42703' });
     if (state.inserirRecusa) return { rows: [] };
@@ -182,6 +183,16 @@ describe('registrar ontem', { concurrency: 1 }, () => {
     } finally {
       mock.timers.reset();
     }
+  });
+
+  test('GET do parceiro: só o booleano logged_late, sem hora nem nota', async () => {
+    state.linhasGet = [{ mission_id: 7, user_id: 2, username: 'par', day_number: 3, completed: true, is_difficult: false, note: 'segredo', logged_late: true, created_at: '2026-12-16T22:00:00Z' }];
+    const r = await fetch(baseUrl + '/api/checkins/7', { headers: { Authorization: 'Bearer ' + token } });
+    const j = await r.json();
+    const item = j.progress[2].checkins[0];
+    assert.equal(item.logged_late, true);
+    assert.equal(item.created_at, undefined);
+    assert.equal(item.note, undefined);
   });
 
   test('a trilha: check-in tardio não cobre o dia do created_at', () => {

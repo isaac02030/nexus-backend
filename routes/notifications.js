@@ -209,7 +209,7 @@ function buildReminderCopy(kind, mission, dayNumber, options = {}) {
   switch (kind) {
     case 'midday_recovery':
       return {
-        title: 'Ontem falhou. Hoje ainda volta.',
+        title: 'Ontem ficou sem registro. Hoje ainda dá.',
         body: `${cleanTitle}: ainda cabe no dia ${dayNumber}. Volta antes da quebra virar padrao.`
       };
     case 'evening_recovery':
@@ -272,7 +272,7 @@ async function deliverDueReminders(participant, mission, now, dayNumber, todayDo
   const settings = resolveReminderSettings(participant.reminderTime, participant.timezone);
   if (settings.mode === 'invalid') return;
 
-  // Ontem livre nao e falta: o aviso de recuperacao ("Ontem falhou") so sai
+  // Ontem livre nao e falta: o aviso de recuperacao ("Ontem ficou sem registro") so sai
   // quando ontem era dia da missao.
   const missedYesterday = dayNumber > 1
     && isMissionDay(dayNumber - 1)
@@ -479,4 +479,4 @@ if (process.env.NODE_ENV !== 'test') {
   startReminderScheduler();
 }
 
-module.exports = { router, sendNotification, runReminderSweep, runMissionContextSweep, stopReminderScheduler };
+module.exports = { router, sendNotification, runReminderSweep, runMissionContextSweep, stopReminderScheduler, buildReminderCopy };

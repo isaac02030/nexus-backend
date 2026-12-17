@@ -242,7 +242,7 @@ function getMissionSpecificBody(context) {
     }
 
     if (recoveryNeeded) {
-      return `Ontem falhou. Hoje fecha ${minimum} em ${windowText}. O motivo continua: ${motive}.`;
+      return `Ontem ficou sem registro. Hoje fecha ${minimum} em ${windowText}. O motivo continua: ${motive}.`;
     }
 
     return `Ainda falta ${minimum}. O habito forma-se quando deixas de discutir com ${motive}.`;

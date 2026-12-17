@@ -209,7 +209,7 @@ function buildReminderCopy(kind, mission, dayNumber, options = {}) {
   switch (kind) {
     case 'midday_recovery':
       return {
-        title: 'Ontem falhou. Hoje ainda volta.',
+        title: 'Ontem ficou sem registro. Hoje ainda dá.',
         body: `${cleanTitle}: ainda cabe no dia ${dayNumber}. Volta antes da quebra virar padrao.`
       };
     case 'evening_recovery':
@@ -479,4 +479,4 @@ if (process.env.NODE_ENV !== 'test') {
   startReminderScheduler();
 }
 
-module.exports = { router, sendNotification, runReminderSweep, runMissionContextSweep, stopReminderScheduler };
+module.exports = { router, sendNotification, runReminderSweep, runMissionContextSweep, stopReminderScheduler, buildReminderCopy };

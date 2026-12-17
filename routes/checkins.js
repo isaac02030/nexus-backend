@@ -34,6 +34,18 @@ function missionParticipantWhere(alias = 'm', userParam = '$2') {
   )`;
 }
 
+// Minutos desde a meia-noite no fuso da missão. A janela de ontem fecha às 12h.
+function minutosLocais(now, zone) {
+  try {
+    const partes = new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(now);
+    const hora = Number((partes.find((p) => p.type === 'hour') || {}).value || 0) % 24;
+    const minuto = Number((partes.find((p) => p.type === 'minute') || {}).value || 0);
+    return hora * 60 + minuto;
+  } catch (erro) {
+    return 12 * 60; // sem fuso confiável, a janela fecha
+  }
+}
+
 function getProofValidation(proofMode, note) {
   const text = (note || '').trim();
 
@@ -122,9 +134,17 @@ function crisisFields(check) {
 }
 
 router.post('/', auth, async (req, res) => {
-  const { mission_id, difficult } = req.body;
+  const { mission_id, difficult, for_day } = req.body;
   const userId = req.user.userId;
   const wantsDifficult = difficult === true;
+  // Registrar ontem (Parte 3): só a palavra "yesterday", nunca número nem data.
+  const forYesterday = for_day === 'yesterday';
+  if (for_day != null && !forYesterday) {
+    return res.status(400).json({ error: 'Só dá para registrar o dia de ontem.' });
+  }
+  if (forYesterday && wantsDifficult) {
+    return res.status(400).json({ error: 'O dia difícil não entra no registro de ontem.' });
+  }
 
   // Filtro de crise antes de tudo. Se dispara, a nota é descartada aqui:
   // não vai para o banco, nem para log, nem para a IA (que lê do banco).
@@ -156,8 +176,17 @@ router.post('/', auth, async (req, res) => {
     // Dia livre: sem check-in, antes de olhar nota e prova. Só consulta o
     // relógio quando a missão tem dias escolhidos. A trava confere de novo.
     const now = new Date();
-    const deviceTimezone = deviceTimezoneFromRequest(req);
-    if (normalizeStoredWeekdays(mission.mission_weekdays)) {
+    let deviceTimezone = deviceTimezoneFromRequest(req);
+    // Registrar ontem: o fuso gravado manda (o do pedido podia esticar a janela
+    // até ~26h). Sem fuso gravado, aceitamos o do pedido (risco documentado).
+    if (forYesterday) {
+      try {
+        const fuso = await db.query('SELECT timezone FROM users WHERE id = $1', [userId]);
+        const salvo = fuso.rows[0] && fuso.rows[0].timezone;
+        if (salvo) deviceTimezone = salvo;
+      } catch (erroFuso) { /* segue com o do pedido */ }
+    }
+    if (!forYesterday && normalizeStoredWeekdays(mission.mission_weekdays)) {
       const today = await missionDayContext(mission, userId, db, now, deviceTimezone);
       if (isOpenDay(today.dayNumber, mission.duration_days) && !today.isMissionDay(today.dayNumber)) {
         return reply(400, { error: FREE_DAY_CHECKIN_MESSAGE, free_day: true });
@@ -186,7 +215,7 @@ router.post('/', auth, async (req, res) => {
     // A nota (já validada acima: tamanho, prova) só é GRAVADA com o
     // consentimento da pessoa, lido no servidor dentro da transação.
     const recorded = await recordCheckin({
-      mission, userId, note, wantsDifficult, clearNote: Boolean(crisisLevel), now, deviceTimezone
+      mission, userId, note, wantsDifficult, clearNote: Boolean(crisisLevel), now, deviceTimezone, forYesterday
     });
     return reply(recorded.status, recorded.body);
 
@@ -236,7 +265,9 @@ router.get('/:missionId', auth, async (req, res) => {
       const item = {
         day: row.day_number,
         completed: row.completed,
-        difficult: isDifficultDay(row)
+        difficult: isDifficultDay(row),
+        /* Só a marca: a hora real (created_at) nunca sai para o parceiro/rival. */
+        logged_late: row.logged_late === true
       };
       if (Number(row.user_id) === requesterId) item.note = row.note;
       acc[row.user_id].checkins.push(item);
@@ -410,7 +441,7 @@ function checkinMessage(dayNumber, alreadyDone) {
 // gravado e nenhuma nota antiga volta a aparecer ao lado de um pedido de ajuda.
 // Consentimento da nota (migração 007, lib/note-consent.js): sem o "sim"
 // da pessoa, a nota não é gravada (NULL) e o check-in segue igual.
-async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote, now = new Date(), deviceTimezone = null }) {
+async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote, now = new Date(), deviceTimezone = null, forYesterday = false }) {
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -455,6 +486,67 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote,
     if (!Number.isInteger(dayNumber) || dayNumber < 1) {
       await client.query('ROLLBACK');
       return { status: 400, body: { error: 'A missão ainda não começou.' } };
+    }
+
+    // ---------- Registrar ontem (Parte 3) ----------
+    // Só ontem, uma vez, até as 12h do fuso, sem editar. Ramo separado do de
+    // hoje: nunca o DO UPDATE de hoje. A nota segue as mesmas regras.
+    if (forYesterday) {
+      const ontem = dayNumber - 1;
+      const minutos = minutosLocais(now, dayCtx.zone);
+      const recusar = async (erro) => {
+        await client.query('ROLLBACK');
+        return { status: 400, body: { error: erro } };
+      };
+      if (ontem < 1) return recusar('A missão começou hoje: não há ontem para registrar.');
+      if (!isMissionDay(ontem)) return recusar(FREE_DAY_CHECKIN_MESSAGE);
+      if (minutos >= 12 * 60) return recusar('A janela para registrar ontem já fechou (até as 12h).');
+      if (ontem > Number(locked.duration_days)) return recusar('A missão já terminou.');
+      const feitoOntem = await client.query(
+        `SELECT completed FROM checkins
+         WHERE mission_id = $1 AND user_id = $2 AND day_number = $3
+         FOR UPDATE`,
+        [locked.id, userId, ontem]
+      );
+      if (feitoOntem.rows[0] && feitoOntem.rows[0].completed === true) {
+        return recusar('O dia de ontem já foi registrado.');
+      }
+      let tardio;
+      try {
+        tardio = await client.query(
+          `INSERT INTO checkins (mission_id, user_id, day_number, completed, note, is_difficult, logged_late)
+           VALUES ($1, $2, $3, true, $4, false, true)
+           ON CONFLICT (mission_id, user_id, day_number) DO NOTHING
+           RETURNING *`,
+          [locked.id, userId, ontem, storedNote]
+        );
+      } catch (erroColuna) {
+        // Sem a migração 025: nada foi gravado, 503 calmo.
+        if (erroColuna && erroColuna.code === '42703') {
+          await client.query('ROLLBACK');
+          return { status: 503, body: { error: 'Ainda não dá para registrar ontem. Tente mais tarde.' } };
+        }
+        throw erroColuna;
+      }
+      if (!tardio.rows[0]) return recusar('O dia de ontem já foi registrado.');
+      await updateScore(locked, userId, client);
+      const concluiu = await checkMissionCompletion({ ...mission, ...locked }, userId, client, isMissionDay);
+      await client.query('COMMIT');
+      if (concluiu) {
+        await clearEndedMissionContext(db, { missionId: mission.id, userId });
+      }
+      return {
+        status: 201,
+        body: {
+          checkin: withDifficultFlag(tardio.rows[0]),
+          day: ontem,
+          local_date: dayCtx.localDate || null,
+          already_done: false,
+          logged_late: true,
+          note_saved: storedNote !== null,
+          message: 'Ontem registrado. Obrigado por voltar.'
+        }
+      };
     }
     if (dayNumber > locked.duration_days) {
       await client.query('ROLLBACK');

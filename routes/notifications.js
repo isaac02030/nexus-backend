@@ -385,7 +385,8 @@ async function runReminderSweep(now = new Date()) {
       ]))];
       const placeholders = dayNumbers.map((_, index) => `$${index + 2}`).join(', ');
       const checkinsRes = await db.query(
-        `SELECT user_id, day_number, created_at
+        `SELECT user_id, day_number, created_at,
+                (to_jsonb(checkins)->>'logged_late')::boolean AS logged_late
          FROM checkins
          WHERE mission_id = $1 AND completed = true AND day_number IN (${placeholders})`,
         [mission.id, ...dayNumbers]

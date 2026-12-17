@@ -350,7 +350,9 @@ router.get('/:missionId/score', auth, async (req, res) => {
       scoreLocalDate = ctx.localDate || null;
 
       const streakRes = await db.query(
-        `SELECT day_number, completed, created_at FROM checkins
+        `SELECT day_number, completed, created_at,
+                (to_jsonb(checkins)->>'logged_late')::boolean AS logged_late
+         FROM checkins
          WHERE mission_id = $1 AND user_id = $2 AND completed = true
          ORDER BY day_number DESC`,
         [req.params.missionId, req.user.userId]
@@ -638,7 +640,8 @@ async function streakSummary(mission, userId, deviceTimezone = null, now = new D
   const safeToday = Number.isInteger(todayDay) ? todayDay : 0;
 
   const result = await db.query(
-    `SELECT day_number, completed, is_difficult, created_at
+    `SELECT day_number, completed, is_difficult, created_at,
+            (to_jsonb(checkins)->>'logged_late')::boolean AS logged_late
      FROM checkins
      WHERE mission_id = $1 AND user_id = $2
      ORDER BY day_number ASC`,

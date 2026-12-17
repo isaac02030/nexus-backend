@@ -139,7 +139,9 @@ router.get('/message', auth, async (req, res) => {
     }
 
     const streakDaysRes = await db.query(
-      `SELECT day_number, completed, created_at FROM checkins
+      `SELECT day_number, completed, created_at,
+              (to_jsonb(checkins)->>'logged_late')::boolean AS logged_late
+       FROM checkins
        WHERE mission_id = $1 AND user_id = $2 AND completed = true
        ORDER BY day_number DESC`,
       [mission.id, userId]

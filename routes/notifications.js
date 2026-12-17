@@ -272,7 +272,7 @@ async function deliverDueReminders(participant, mission, now, dayNumber, todayDo
   const settings = resolveReminderSettings(participant.reminderTime, participant.timezone);
   if (settings.mode === 'invalid') return;
 
-  // Ontem livre nao e falta: o aviso de recuperacao ("Ontem falhou") so sai
+  // Ontem livre nao e falta: o aviso de recuperacao ("Ontem ficou sem registro") so sai
   // quando ontem era dia da missao.
   const missedYesterday = dayNumber > 1
     && isMissionDay(dayNumber - 1)

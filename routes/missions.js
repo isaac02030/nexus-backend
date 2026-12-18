@@ -4,6 +4,7 @@
 // ============================================
 
 const express = require('express');
+const { RIVAL_NO_STOP_MESSAGE, RIVAL_NO_STOP_CODE, isStopMission } = require('../lib/stop-mission');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { validateMissionWeekdays, missionDayContextFor } = require('../lib/mission-days');
@@ -407,6 +408,10 @@ router.post('/', auth, async (req, res) => {
     return res.status(400).json({ error: URGE_PLAN_NEEDS_STOP_MESSAGE, code: 'urge_plan_needs_stop' });
   }
   const dailyMinimum = directionChoice.value === 'menos' ? stopLimitText(daily_minimum) : daily_minimum;
+  // Missão de parar não entra no Rival (decisão de 17/12), nem esperando par.
+  if (directionChoice.value === 'menos' && mode === 'rival') {
+    return res.status(409).json({ error: RIVAL_NO_STOP_MESSAGE, code: RIVAL_NO_STOP_CODE });
+  }
 
   let client;
   let committed = false;
@@ -1160,6 +1165,11 @@ async function tryMatchMission(currentMission, currentUserId, pool) {
       await client.query('COMMIT');
       return null;
     }
+    // Missão de parar não entra no Rival (Parte 5): nem como quem procura.
+    if (requestedMode === 'rival' && isStopMission(lockedCurrent)) {
+      await client.query('COMMIT');
+      return null;
+    }
 
     // Bloqueio do chat (migração 011): quem bloqueou ou foi bloqueado nunca
     // vira par de novo. Antes da 011 a tabela não existe e não há bloqueio.
@@ -1215,7 +1225,8 @@ async function tryMatchMission(currentMission, currentUserId, pool) {
       [requestedMode, lockedCurrent.category, currentUserId, currentRank, currentDuration]
     );
     const candidate = candidateRes.rows[0];
-    if (!candidate) {
+    // ... nem como quem é achado (defesa extra; a criação já nega).
+    if (!candidate || (requestedMode === 'rival' && isStopMission(candidate))) {
       await client.query('COMMIT');
       return null;
     }

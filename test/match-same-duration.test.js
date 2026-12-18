@@ -136,3 +136,35 @@ describe('tryMatchMission: Duo e Rival só casam missões com a mesma duração'
     assert.equal(candidate.params[4], 7);
   });
 });
+
+describe('tryMatchMission: missão de parar não entra no Rival (Parte 5)', () => {
+  test('negado: quem procura Rival com missão de parar não casa', async () => {
+    const missions = [
+      mission(1, 10, 30, { match_preference: 'rival', direction: 'menos' }),
+      mission(2, 20, 30, { match_preference: 'rival' })
+    ];
+    const { result } = await tryPair(missions);
+    assert.equal(result, null);
+    assert.equal(missions[0].partner_id, null);
+    assert.equal(missions[1].partner_id, null);
+  });
+
+  test('negado: missão de parar achada como candidata ao Rival não casa', async () => {
+    const missions = [
+      mission(1, 10, 30, { match_preference: 'rival' }),
+      mission(2, 20, 30, { match_preference: 'rival', direction: 'menos' })
+    ];
+    const { result } = await tryPair(missions);
+    assert.equal(result, null);
+    assert.equal(missions[1].partner_id, null);
+  });
+
+  test('controle: no Duo a missão de parar casa normalmente', async () => {
+    const missions = [
+      mission(1, 10, 30, { direction: 'menos' }),
+      mission(2, 20, 30, { direction: 'menos' })
+    ];
+    await tryPair(missions);
+    assert.equal(missions[0].partner_id, 20);
+  });
+});

@@ -155,6 +155,18 @@ describe('missão de parar: criação', { concurrency: 1 }, () => {
     assert.equal(inserts()[0].params[6], 'Uma página');
   });
 
+  test('nega missão de parar no Rival (409 calmo, nada gravado); Duo e Solo seguem', async () => {
+    const r = await chamar('POST', '/api/missions', 1, { ...CONTRATO, direction: 'menos', mode: 'rival' });
+    assert.equal(r.status, 409);
+    assert.equal(r.body.code, 'rival_no_stop');
+    assert.equal(r.body.error, 'Missão de parar não entra no Rival.');
+    assert.equal(inserts().length, 0);
+    for (const mode of ['parceiro', 'solo', undefined]) {
+      assert.equal((await chamar('POST', '/api/missions', 1, { ...CONTRATO, direction: 'menos', mode })).status, 201, String(mode));
+    }
+    assert.equal((await chamar('POST', '/api/missions', 1, { ...CONTRATO, direction: 'mais', mode: 'rival' })).status, 201);
+  });
+
   test('nega direção inválida (nada gravado)', async () => {
     for (const direction of ['parar', 'MENOS', 1, true, ['menos'], { v: 'menos' }]) {
       const r = await chamar('POST', '/api/missions', 1, { ...CONTRATO, direction });

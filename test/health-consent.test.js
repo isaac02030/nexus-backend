@@ -201,12 +201,12 @@ describe('o que sai com a conta', () => {
 
 describe('o Grande Irmão não recebe o dado de saúde', () => {
   const base = {
-    id: 7, user_id: 1, title: 'Parar de roer as unhas', category: 'rotina', mode: 'solo', level: 'iniciante',
+    id: 7, user_id: 1, title: 'Parar de roer as unhas', category: 'rotina', mode: 'solo', level: 'iniciante', direction: 'menos',
     daily_minimum: '0', why_it_matters: 'quero mãos bonitas', fallback_plan: 'recomeço amanhã', proof_mode: 'self_report',
     started_at: '2026-12-10T08:00:00Z', ends_at: '2027-01-09T08:00:00Z'
   };
   const sensivel = {
-    ...base, direction: 'menos', urge_plan: PLANO, direction_switched_at: '2026-12-12T10:00:00Z',
+    ...base, urge_plan: PLANO, direction_switched_at: '2026-12-12T10:00:00Z',
     health_consent_at: '2026-12-18T09:00:00Z', health_consent_version: 'saude-parar-1'
   };
   const checkinsBase = [{ day_number: 3, completed: true, note: 'fiz o combinado hoje de manhã', is_difficult: false }];

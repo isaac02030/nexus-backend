@@ -81,12 +81,12 @@ const { clearEndedMissionContext } = require('../lib/mission-context-cleanup');
 // nunca no Rival, nunca junto do dia difícil nem do registro de ontem.
 // Frases: PROPOSTAS para o sim do dono do projeto.
 const RELAPSE_INVALID_MESSAGE = 'Não deu para entender o registro. Toque de novo em uma das opções.';
-const RELAPSE_ONLY_STOP_MESSAGE = 'A recaída é só para missão de parar.';
-const RELAPSE_RIVAL_MESSAGE = 'No Rival a recaída não entra.';
+const RELAPSE_ONLY_STOP_MESSAGE = '«Passei do limite» é só para missão de parar.';
+const RELAPSE_RIVAL_MESSAGE = 'No Rival não existe «passei do limite».';
 const RELAPSE_WITH_DIFFICULT_MESSAGE = 'Escolha uma opção só: dia difícil ou passou do limite.';
-const RELAPSE_YESTERDAY_MESSAGE = 'A recaída entra só no registro de hoje.';
-const RELAPSE_UNAVAILABLE_MESSAGE = 'Ainda não dá para registrar a recaída. Tente mais tarde.';
-const RELAPSE_SAVED_MESSAGE = 'Registrado. A recaída não zera seus dias. Amanhã continua.';
+const RELAPSE_YESTERDAY_MESSAGE = '«Passei do limite» entra só no registro de hoje.';
+const RELAPSE_UNAVAILABLE_MESSAGE = 'Ainda não dá para registrar «passei do limite». Tente mais tarde.';
+const RELAPSE_SAVED_MESSAGE = 'Registrado. Passar do limite não zera seus dias. Amanhã continua.';
 
 function isDifficultDay(row) {
   return row.is_difficult === true;

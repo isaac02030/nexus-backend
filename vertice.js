@@ -178,6 +178,9 @@ function getMessage(category, key, vars = {}) {
 }
 
 function getMissionSpecificBody(context) {
+  // Missão de parar (Parte 5): nada de «fecha {mínimo}» nem «ainda falta»;
+  // fica a mensagem geral do modo, que não cita número.
+  if (context.stopMission) return null;
   const {
     category,
     userDoneToday,

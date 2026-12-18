@@ -116,7 +116,7 @@ describe('recaída na missão de parar', { concurrency: 1 }, () => {
     assert.equal(r.status, 201);
     assert.equal(r.body.relapse, true);
     assert.equal(r.body.checkin.completed, true);
-    assert.equal(r.body.message, 'Registrado. A recaída não zera seus dias. Amanhã continua.');
+    assert.equal(r.body.message, 'Registrado. Passar do limite não zera seus dias. Amanhã continua.');
     assert.match(insercoes()[0].texto, /is_difficult, relapse\)/);
   });
 

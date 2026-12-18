@@ -15,10 +15,10 @@ const existentes = fs.readdirSync(path.join(ROOT, 'migrations'))
 describe('guia do banco', () => {
   test('as migrações listadas no guia são as que existem', () => {
     const esperados = Array.from({ length: 15 }, (_, i) => String(i + 1).padStart(3, '0'))
-      .concat(['017', '018', '019', '020', '021', '022', '023', '024', '025']);
+      .concat(['017', '018', '019', '020', '021', '022', '023', '024', '025', '026']);
     assert.deepEqual(existentes, esperados);
     assert.doesNotMatch(guia, /001` a `009/);
-    assert.match(guia, /001` a `015`, depois `017`, `018`, `019`, `020`, `021`, `022`, `023`, `024` e `025`/);
+    assert.match(guia, /001` a `015`, depois `017`, `018`, `019`, `020`, `021`, `022`, `023`, `024`, `025` e `026`/);
     assert.equal(existentes.includes('016'), false);
   });
 

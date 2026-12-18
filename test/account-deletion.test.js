@@ -383,7 +383,9 @@ describe('lista de exclusão cobre o banco', () => {
     assert.equal(at('aceites_do_grande_irmao_da_dupla'), 1);
     assert.equal(at('assunto_das_missoes_passadas'), 2);
     assert.equal(at('contexto_das_missoes_passadas'), 3);
-    assert.equal(transfer, 4);
+    // e o «quando der vontade» da missão de parar (026).
+    assert.equal(at('plano_da_vontade_das_missoes_passadas'), 4);
+    assert.equal(transfer, 5);
     assert.ok(transfer < at('pares_das_missoes'));
     assert.ok(at('missao_do_outro_lado_do_par') < at('pares_das_missoes'));
     for (const later of ['fusoes_apontando_para_as_missoes', 'checkins', 'mensagens', 'registro_de_avisos', 'missoes', 'conta']) {
@@ -420,6 +422,27 @@ describe('lista de exclusão cobre o banco', () => {
     assert.deepEqual(subject.missingCodes, ['42703']);
     // A área fica (é a classificação da missão que o parceiro continua).
     assert.doesNotMatch(transfer, /\barea = /);
+  });
+
+  test('plano da vontade (026): vira NULL só nas missões que passam ao parceiro; antes da 026 a exclusão segue', async () => {
+    const step = ACCOUNT_DELETION_STEPS.find(item => item.name === 'plano_da_vontade_das_missoes_passadas');
+    const transfer = normalize(ACCOUNT_DELETION_STEPS.find(item => item.name === 'missoes_passadas_ao_parceiro').sql);
+    const sql = normalize(step.sql);
+    assert.match(sql, /^UPDATE missions SET urge_plan = NULL WHERE /);
+    assert.equal(sql.slice(sql.indexOf(' WHERE ')), transfer.slice(transfer.indexOf(' WHERE ')));
+    assert.equal(step.optional, true);
+    assert.deepEqual(step.missingCodes, ['42703']);
+    // A direção fica: é o tipo da missão que o parceiro continua.
+    assert.doesNotMatch(transfer, /\bdirection = /);
+    const client = {
+      async query(text) {
+        if (/SET urge_plan = NULL/.test(normalize(text))) throw Object.assign(new Error('falta'), { code: '42703' });
+        return { rowCount: 0, rows: [] };
+      }
+    };
+    const counts = await deleteAccountData(client, 7);
+    assert.equal(counts.plano_da_vontade_das_missoes_passadas, 0);
+    assert.equal(counts.conta, 0);
   });
 
   test('passo opcional: coluna que falta (42703) só é tolerada onde foi listada', async () => {

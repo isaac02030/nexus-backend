@@ -33,6 +33,7 @@ const { canOpenMission, missionLimitBody } = require('../lib/mission-limit');
 const auth = require('../middleware/auth');
 const { makeAdultGate, ADULT_REQUIRED_CODE } = require('../lib/adult-gate');
 const { turnOnMessageNoticeForPair } = require('../lib/message-notice-default');
+const { RIVAL_NO_STOP_MESSAGE, RIVAL_NO_STOP_CODE, isStopMission } = require('../lib/stop-mission');
 
 const router = express.Router();
 const { hasAdultConfirmation } = makeAdultGate(db);
@@ -131,7 +132,7 @@ router.post('/', auth, async (req, res) => {
     );
     // Só o dono, e só numa missão Solo ativa sem par.
     const missionRes = await client.query(
-      `SELECT m.id, m.user_id, m.status, m.mode, ${PAIRED_SQL} AS paired
+      `SELECT m.id, m.user_id, m.status, m.mode, to_jsonb(m)->>'direction' AS direction, ${PAIRED_SQL} AS paired
        FROM missions m
        WHERE m.id = $1 AND m.user_id = $2
        FOR UPDATE`,
@@ -145,6 +146,12 @@ router.post('/', auth, async (req, res) => {
     if (mission.status !== 'active' || mission.paired === true) {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: MSG.notSolo });
+    }
+    // Missão de parar não entra no Rival (Parte 5). No Duo o parceiro entra
+    // na MESMA missão do dono (nada é copiado), então a direção vai junto.
+    if (kind === 'rival' && isStopMission(mission)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: RIVAL_NO_STOP_MESSAGE, code: RIVAL_NO_STOP_CODE });
     }
     // Um convite aberto por missão: o anterior é cancelado.
     await client.query(
@@ -311,6 +318,12 @@ router.post('/accept', auth, async (req, res) => {
     if (!owner || Number(owner.user_id) !== Number(invite.created_by) || owner.status !== 'active' || owner.paired === true) {
       return fail(409, MSG.missionTaken);
     }
+    // Rival a partir de missão de parar: negado, inclusive para convite criado
+    // antes desta regra. Nada é copiado nem pareado.
+    if (invite.kind === 'rival' && isStopMission(owner)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: RIVAL_NO_STOP_MESSAGE, code: RIVAL_NO_STOP_CODE });
+    }
 
     let joinedMissionId;
     if (invite.kind === 'duo') {
@@ -331,6 +344,10 @@ router.post('/accept', auth, async (req, res) => {
         );
         mine = mineRes.rows[0];
         if (!mine || mine.status !== 'active' || mine.paired === true) return fail(400, MSG.ownMissionInvalid);
+        if (isStopMission(mine)) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({ error: RIVAL_NO_STOP_MESSAGE, code: RIVAL_NO_STOP_CODE });
+        }
       } else {
         // Missão nova da pessoa: vale o limite de 3 ativas (lib/mission-limit;
         // a linha dela já está travada no começo do aceite).

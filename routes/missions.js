@@ -4,6 +4,7 @@
 // ============================================
 
 const express = require('express');
+const { RIVAL_NO_STOP_MESSAGE, RIVAL_NO_STOP_CODE, isStopMission } = require('../lib/stop-mission');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { validateMissionWeekdays, missionDayContextFor } = require('../lib/mission-days');
@@ -13,6 +14,7 @@ const { parseArea, parseSubject, SUBJECT_TOO_LONG_MESSAGE } = require('../lib/co
 const { tooLongToFilter } = require('../lib/note-limit');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission, hideCommitmentWindow } = require('../lib/mission-public');
+const { healthConsentState, URGE_PLAN_CONSENT_MESSAGE } = require('../lib/health-consent');
 
 // Dia do calendário para a tela. Não substitui started_at.
 // Sem início: day e local_date ficam null (a missão ainda não tem dia).
@@ -41,7 +43,8 @@ const { turnOnMessageNoticeForPair } = require('../lib/message-notice-default');
 const MISSION_CRISIS_MESSAGE = 'A missão não foi criada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
 const MISSION_TEXT_FIELDS = Object.freeze([
   'title', 'category', 'description', 'daily_minimum', 'commitment_window', 'why_it_matters',
-  'fallback_plan', 'study_focus', 'study_current_stage', 'study_target_outcome', 'subject', 'context'
+  'fallback_plan', 'study_focus', 'study_current_stage', 'study_target_outcome', 'subject', 'context',
+  'urge_plan'
 ]);
 
 // Contexto da missão (migração 021, decisão de 01/12): até 280 caracteres,
@@ -75,6 +78,59 @@ function parseCommitmentWindow(raw) {
   if (!limpo) return { ok: true, value: null };
   if ([...limpo].length > COMMITMENT_WINDOW_MAX) return { ok: false, error: COMMITMENT_WINDOW_TOO_LONG_MESSAGE, code: 'commitment_window_too_long' };
   return { ok: true, value: limpo };
+}
+
+// Missão de parar (Parte 5, 18/12; migração 026). Direção: 'mais' (começar
+// ou fazer mais) ou 'menos' (parar ou diminuir); sem o campo, a missão nasce
+// como antes (NULL). O limite da missão de parar é o daily_minimum (pode ser
+// «0»). O «quando der vontade, eu faço…» (urge_plan) é opcional, até 200
+// letras, só na missão de parar, e o parceiro não o vê. Frases: PROPOSTAS
+// para o sim do dono do projeto.
+const DIRECTIONS = Object.freeze(['mais', 'menos']);
+const URGE_PLAN_MAX = 200;
+const DIRECTION_INVALID_MESSAGE = 'Escolha se a missão é para começar ou para parar.';
+const URGE_PLAN_TOO_LONG_MESSAGE = `O «quando der vontade» passou do limite de ${URGE_PLAN_MAX} letras. Encurte um pouco e envie de novo.`;
+const URGE_PLAN_NOT_TEXT_MESSAGE = 'O «quando der vontade» precisa ser um texto. Escreva de novo e envie.';
+const URGE_PLAN_NEEDS_STOP_MESSAGE = 'O «quando der vontade» é só da missão de parar.';
+const DIRECTION_UNAVAILABLE_MESSAGE = 'A missão de parar ainda não está disponível. Tente de novo mais tarde.';
+const SWITCH_CRISIS_MESSAGE = 'A missão não foi trocada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
+const SWITCH_ONLY_STOP_MESSAGE = 'A troca é só para virar missão de parar.';
+const SWITCH_NOT_FOUND_MESSAGE = 'Missão não encontrada.';
+const SWITCH_NOT_ACTIVE_MESSAGE = 'Só dá para trocar uma missão que está em andamento.';
+const SWITCH_RIVAL_MESSAGE = 'No Rival a missão não muda de tipo.';
+const SWITCH_ALREADY_MESSAGE = 'Esta missão já foi trocada uma vez.';
+const SWITCH_ALREADY_STOP_MESSAGE = 'Esta missão já é de parar.';
+const SWITCH_DONE_MESSAGE = 'Pronto. Agora é uma missão de parar, e seus dias continuam.';
+const SWITCH_ERROR_MESSAGE = 'Não deu para trocar a missão agora. Tente de novo daqui a pouco.';
+// Aviso ao parceiro do Duo: sem título nem detalhe (a tela bloqueada não
+// mostra do que é a missão). Mecanismo de sempre: notification_log + push.
+const SWITCH_NOTICE_TITLE = 'A missão do seu Duo mudou. Abra para ver.';
+const SWITCH_NOTICE_BODY = '';
+const SWITCH_NOTICE_URL = '/nexus-v2/missao.html';
+const SWITCH_NOTICE_KIND = 'direction_switch';
+
+function parseDirection(raw) {
+  if (raw === undefined || raw === null || raw === '') return { ok: true, value: null };
+  if (typeof raw !== 'string' || !DIRECTIONS.includes(raw)) {
+    return { ok: false, error: DIRECTION_INVALID_MESSAGE, code: 'invalid_direction' };
+  }
+  return { ok: true, value: raw };
+}
+
+function parseUrgePlan(raw) {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false, error: URGE_PLAN_NOT_TEXT_MESSAGE, code: 'invalid_urge_plan' };
+  const limpo = raw.replace(/\s+/g, ' ').trim();
+  if (!limpo) return { ok: true, value: null };
+  if ([...limpo].length > URGE_PLAN_MAX) return { ok: false, error: URGE_PLAN_TOO_LONG_MESSAGE, code: 'urge_plan_too_long' };
+  return { ok: true, value: limpo };
+}
+
+// Limite da missão de parar: «0» vale. Número vira texto (0 não pode sumir
+// no «|| null» do INSERT).
+function stopLimitText(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  return raw;
 }
 
 // Vazio vira null (apaga o contexto). Não texto ou longo demais: erro.
@@ -274,7 +330,9 @@ router.post('/', auth, async (req, res) => {
     area,
     subject,
     context,
-    duration_days
+    duration_days,
+    direction,
+    urge_plan
   } = req.body;
   const userId = req.user.userId;
 
@@ -337,6 +395,23 @@ router.post('/', auth, async (req, res) => {
   if (!contextChoice.ok) {
     return res.status(400).json({ error: contextChoice.error, code: contextChoice.code });
   }
+  // Direção e «quando der vontade» (Parte 5, migração 026).
+  const directionChoice = parseDirection(direction);
+  if (!directionChoice.ok) {
+    return res.status(400).json({ error: directionChoice.error, code: directionChoice.code });
+  }
+  const urgeChoice = parseUrgePlan(urge_plan);
+  if (!urgeChoice.ok) {
+    return res.status(400).json({ error: urgeChoice.error, code: urgeChoice.code });
+  }
+  if (urgeChoice.value !== null && directionChoice.value !== 'menos') {
+    return res.status(400).json({ error: URGE_PLAN_NEEDS_STOP_MESSAGE, code: 'urge_plan_needs_stop' });
+  }
+  const dailyMinimum = directionChoice.value === 'menos' ? stopLimitText(daily_minimum) : daily_minimum;
+  // Missão de parar não entra no Rival (decisão de 17/12), nem esperando par.
+  if (directionChoice.value === 'menos' && mode === 'rival') {
+    return res.status(409).json({ error: RIVAL_NO_STOP_MESSAGE, code: RIVAL_NO_STOP_CODE });
+  }
 
   let client;
   let committed = false;
@@ -350,6 +425,21 @@ router.post('/', auth, async (req, res) => {
     client = await db.connect();
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    // «Quando der vontade» (dado de saúde, Parte 5): só com o sim da tela
+    // 5-C, lido com a linha da pessoa travada. Sem a 026: 503 calmo.
+    if (urgeChoice.value !== null) {
+      const consent = await healthConsentState(client, userId);
+      if (!consent.available) {
+        await client.query('ROLLBACK');
+        committed = true;
+        return res.status(503).json({ error: DIRECTION_UNAVAILABLE_MESSAGE, code: 'direction_unavailable' });
+      }
+      if (!consent.granted) {
+        await client.query('ROLLBACK');
+        committed = true;
+        return res.status(403).json({ error: URGE_PLAN_CONSENT_MESSAGE, code: 'health_consent_required' });
+      }
+    }
     if (!(await canOpenMission(userId, client))) {
       await client.query('ROLLBACK');
       committed = true;
@@ -389,6 +479,19 @@ router.post('/', auth, async (req, res) => {
       extraParams.push(contextChoice.value);
       extraValues.push(`$${14 + extraParams.length}`);
     }
+    // Direção e «quando der vontade» (migração 026): só entram no INSERT
+    // quando vieram; sem eles o INSERT é o de antes e funciona sem a 026.
+    const withDirection = directionChoice.value !== null;
+    if (withDirection) {
+      extraColumns.push('direction');
+      extraParams.push(directionChoice.value);
+      extraValues.push(`$${14 + extraParams.length}`);
+    }
+    if (urgeChoice.value !== null) {
+      extraColumns.push('urge_plan');
+      extraParams.push(urgeChoice.value);
+      extraValues.push(`$${14 + extraParams.length}`);
+    }
     const result = await client.query(
       `INSERT INTO missions (
          user_id, title, category, level, mode, match_preference, description,
@@ -404,7 +507,7 @@ router.post('/', auth, async (req, res) => {
         level || 'iniciante',
         requestedMode === 'solo' ? null : requestedMode,
         description || null,
-        daily_minimum || null,
+        dailyMinimum || null,
         janela.value,
         why_it_matters || null,
         fallback_plan || null,
@@ -422,7 +525,8 @@ router.post('/', auth, async (req, res) => {
         const message = String(err.message || '');
         if (withContext && /"context"/.test(message)) err.missionContextMissing = true;
         const areaColumn = /"(area|subject)"/.test(message);
-        if (withArea && (areaColumn || !withWeekdays)) err.missionAreaMissing = true;
+        if (withDirection && /"(direction|urge_plan)"/.test(message)) err.missionDirectionMissing = true;
+        else if (withArea && (areaColumn || !withWeekdays)) err.missionAreaMissing = true;
         else if (withWeekdays) err.missionWeekdaysMissing = true;
       }
       throw err;
@@ -463,6 +567,9 @@ router.post('/', auth, async (req, res) => {
   } catch (err) {
     if (err && err.missionContextMissing === true) {
       return res.status(503).json({ error: CONTEXT_UNAVAILABLE_MESSAGE, code: 'context_unavailable' });
+    }
+    if (err && err.missionDirectionMissing === true) {
+      return res.status(503).json({ error: DIRECTION_UNAVAILABLE_MESSAGE, code: 'direction_unavailable' });
     }
     if (err && err.missionAreaMissing === true) {
       return res.status(503).json({
@@ -700,6 +807,147 @@ router.patch('/:id/commitment-window', auth, async (req, res) => {
   }
 });
 
+// ============================================
+// TROCA ÚNICA: MISSÃO VIRA «DE PARAR» (Parte 5, 18/12; migração 026)
+// POST /api/missions/:id/direction   Body: { direction: 'menos', daily_minimum?, urge_plan? }
+// Só o dono (parceiro e estranho: 404, sem revelar). Só missão ativa, nunca
+// Rival, uma vez por missão. Não mexe em started_at nem nos check-ins: os
+// dias continuam. Duo: o parceiro recebe o aviso (notification_log + push).
+// Filtro de crise nos textos antes de tudo: com alerta, nada é gravado.
+// Antes da 026: 503 calmo, nada gravado.
+// ============================================
+router.post('/:id/direction', auth, async (req, res) => {
+  const userId = req.user.userId;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  if (body.direction !== 'menos') {
+    return res.status(400).json({ error: SWITCH_ONLY_STOP_MESSAGE, code: 'invalid_direction' });
+  }
+  const textos = { daily_minimum: stopLimitText(body.daily_minimum), urge_plan: body.urge_plan };
+  const tooLong = missionTooLong(textos);
+  if (tooLong) return res.status(400).json(tooLong);
+  const crisisLevel = missionCrisisLevel(textos);
+  if (crisisLevel) {
+    return res.status(200).json({ saved: false, crisis: true, crisis_level: crisisLevel, message: SWITCH_CRISIS_MESSAGE });
+  }
+  let limite = null;
+  if (textos.daily_minimum !== undefined && textos.daily_minimum !== null) {
+    if (typeof textos.daily_minimum !== 'string') {
+      return res.status(400).json({ error: 'O limite precisa ser um texto. Escreva de novo e envie.', code: 'invalid_daily_minimum' });
+    }
+    limite = textos.daily_minimum.trim() || null;
+  }
+  const urgeChoice = parseUrgePlan(textos.urge_plan);
+  if (!urgeChoice.ok) return res.status(400).json({ error: urgeChoice.error, code: urgeChoice.code });
+  const missionId = Number(req.params.id);
+  if (!Number.isInteger(missionId) || missionId < 1 || missionId > 2147483647) {
+    return res.status(404).json({ error: SWITCH_NOT_FOUND_MESSAGE, code: 'not_found' });
+  }
+
+  let client;
+  let finished = false;
+  try {
+    client = await db.connect();
+    await client.query('BEGIN');
+    // «Quando der vontade» na troca: só com o sim da tela 5-C. A linha da
+    // pessoa é travada ANTES da missão (mesma ordem do check-in e da
+    // retirada do consentimento). A troca sem esse texto não depende dele.
+    if (urgeChoice.value !== null) {
+      const consent = await healthConsentState(client, userId, { lock: 'share' });
+      if (consent.available && !consent.granted) {
+        await client.query('ROLLBACK');
+        finished = true;
+        return res.status(403).json({ error: URGE_PLAN_CONSENT_MESSAGE, code: 'health_consent_required' });
+      }
+    }
+    // to_jsonb: a leitura funciona antes da 026 e diz se as colunas existem.
+    const lockedRes = await client.query(
+      `SELECT m.id, m.user_id, m.partner_id, m.mode, m.match_preference, m.status,
+              (to_jsonb(m) ? 'direction_switched_at') AS has_direction_columns,
+              to_jsonb(m) ->> 'direction' AS direction,
+              to_jsonb(m) ->> 'direction_switched_at' AS direction_switched_at
+       FROM missions m
+       WHERE m.id = $1 AND m.user_id = $2
+       FOR UPDATE`,
+      [missionId, userId]
+    );
+    const locked = lockedRes.rows[0];
+    const deny = async (status, error, code) => {
+      await client.query('ROLLBACK');
+      finished = true;
+      return res.status(status).json({ error, code });
+    };
+    if (!locked) return deny(404, SWITCH_NOT_FOUND_MESSAGE, 'not_found');
+    if (locked.status !== 'active') return deny(409, SWITCH_NOT_ACTIVE_MESSAGE, 'mission_not_active');
+    if (locked.mode === 'rival' || locked.match_preference === 'rival') {
+      return deny(409, SWITCH_RIVAL_MESSAGE, 'rival_no_switch');
+    }
+    if (locked.has_direction_columns !== true) return deny(503, DIRECTION_UNAVAILABLE_MESSAGE, 'direction_unavailable');
+    if (locked.direction_switched_at) return deny(409, SWITCH_ALREADY_MESSAGE, 'already_switched');
+    if (locked.direction === 'menos') return deny(409, SWITCH_ALREADY_STOP_MESSAGE, 'already_stop');
+
+    const updated = await client.query(
+      `UPDATE missions
+       SET direction = 'menos',
+           direction_switched_at = NOW(),
+           daily_minimum = COALESCE($3, daily_minimum),
+           urge_plan = COALESCE($4, urge_plan)
+       WHERE id = $1 AND user_id = $2 AND status = 'active' AND direction_switched_at IS NULL
+       RETURNING *`,
+      [missionId, userId, limite, urgeChoice.value]
+    );
+    if (!updated.rows[0]) return deny(409, SWITCH_ALREADY_MESSAGE, 'already_switched');
+    await client.query('COMMIT');
+    finished = true;
+    client.release();
+    client = null;
+
+    // Duo: aviso ao parceiro, depois do COMMIT e sem derrubar a troca.
+    let partnerNotified = false;
+    if (locked.mode === 'parceiro' && locked.partner_id != null && Number(locked.partner_id) !== Number(userId)) {
+      partnerNotified = await noticeDirectionSwitch(locked.partner_id, missionId);
+    }
+    return res.json({
+      saved: true,
+      mission: hideCommitmentWindow(publicMission(updated.rows[0]), userId),
+      partner_notified: partnerNotified,
+      message: SWITCH_DONE_MESSAGE
+    });
+  } catch (err) {
+    if (client && !finished) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
+      finished = true;
+    }
+    if (err && err.code === '42703') {
+      return res.status(503).json({ error: DIRECTION_UNAVAILABLE_MESSAGE, code: 'direction_unavailable' });
+    }
+    return res.status(500).json({ error: SWITCH_ERROR_MESSAGE });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// Mesmo mecanismo do aviso de mensagem (routes/messages.js): reserva no
+// notification_log (um por dia por missão) e manda o push do tipo «missão»
+// (só sai para quem aceitou os avisos). Require tardio: routes/notifications
+// liga o agendador de lembretes ao ser carregado.
+async function noticeDirectionSwitch(partnerId, missionId) {
+  try {
+    const claim = await db.query(
+      `INSERT INTO notification_log (user_id, mission_id, kind)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (user_id, mission_id, kind, sent_on) DO NOTHING
+       RETURNING id`,
+      [partnerId, missionId, SWITCH_NOTICE_KIND]
+    );
+    if (!claim.rows[0]) return false;
+    const { sendNotification } = require('./notifications');
+    await sendNotification(partnerId, SWITCH_NOTICE_TITLE, SWITCH_NOTICE_BODY, SWITCH_NOTICE_URL, { kind: 'mission' });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 router.post('/:id/match', auth, async (req, res) => {
   try {
     const missionRes = await db.query(
@@ -917,6 +1165,11 @@ async function tryMatchMission(currentMission, currentUserId, pool) {
       await client.query('COMMIT');
       return null;
     }
+    // Missão de parar não entra no Rival (Parte 5): nem como quem procura.
+    if (requestedMode === 'rival' && isStopMission(lockedCurrent)) {
+      await client.query('COMMIT');
+      return null;
+    }
 
     // Bloqueio do chat (migração 011): quem bloqueou ou foi bloqueado nunca
     // vira par de novo. Antes da 011 a tabela não existe e não há bloqueio.
@@ -972,7 +1225,8 @@ async function tryMatchMission(currentMission, currentUserId, pool) {
       [requestedMode, lockedCurrent.category, currentUserId, currentRank, currentDuration]
     );
     const candidate = candidateRes.rows[0];
-    if (!candidate) {
+    // ... nem como quem é achado (defesa extra; a criação já nega).
+    if (!candidate || (requestedMode === 'rival' && isStopMission(candidate))) {
       await client.query('COMMIT');
       return null;
     }

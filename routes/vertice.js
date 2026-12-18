@@ -180,7 +180,9 @@ router.get('/message', auth, async (req, res) => {
       partnerDoneToday,
       userDoneToday,
       recoveryNeeded,
-      dailyMinimum: mission.daily_minimum,
+      // Missão de parar (Parte 5): o limite não entra no texto do Grande Irmão.
+      stopMission: mission.direction === 'menos',
+      dailyMinimum: mission.direction === 'menos' ? null : mission.daily_minimum,
       whyItMatters: mission.why_it_matters,
       studyFocus: mission.study_focus,
       studyCurrentStage: mission.study_current_stage,

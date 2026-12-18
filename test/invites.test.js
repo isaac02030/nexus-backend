@@ -124,7 +124,11 @@ function connection() {
     if (/^SELECT m\.id, m\.user_id, m\.status, m\.mode, .* FROM missions m WHERE m\.id = \$1 AND m\.user_id = \$2 FOR UPDATE$/.test(text)) {
       await lock(`mission:${params[0]}`);
       const m = mission(params[0]);
-      return { rows: m && m.user_id === Number(params[1]) ? [{ ...m, paired: paired(m) }] : [] };
+      if (!m || m.user_id !== Number(params[1])) return { rows: [] };
+      // Só as colunas pedidas: a direção só vem se o SELECT a lê.
+      const row = { id: m.id, user_id: m.user_id, status: m.status, mode: m.mode, paired: paired(m) };
+      if (/to_jsonb\(m\)->>'direction' AS direction/.test(text)) row.direction = m.direction == null ? null : m.direction;
+      return { rows: [row] };
     }
     if (/^UPDATE mission_invites SET canceled_at = NOW\(\) WHERE mission_id = \$1/.test(text)) {
       // UPDATE também trava as linhas, como no Postgres.
@@ -579,6 +583,59 @@ describe('convite por link (Duo e Rival)', { concurrency: 1 }, () => {
     db.migrated011 = false;
     const { body } = await create(1);
     assert.equal((await accept(2, body.token)).status, 200);
+  });
+
+  // ---------- Missão de parar não entra no Rival (Parte 5, decisão de 17/12) ----------
+  test('missão de parar: criar convite Rival dá 409 calmo e nada é criado', async () => {
+    mission(100).direction = 'menos';
+    const res = await create(1, 100, 'rival');
+    assert.equal(res.status, 409);
+    assert.equal(res.body.code, 'rival_no_stop');
+    assert.equal(res.body.error, 'Missão de parar não entra no Rival.');
+    assert.equal(db.invites.length, 0);
+  });
+
+  test('missão de parar: convite Duo continua (o parceiro entra na mesma missão, com a direção)', async () => {
+    mission(100).direction = 'menos';
+    const { status, body } = await create(1, 100, 'duo');
+    assert.equal(status, 201);
+    assert.equal((await accept(2, body.token)).status, 200);
+    assert.equal(mission(100).mode, 'parceiro');
+    assert.equal(mission(100).partner_id, 2);
+    assert.equal(mission(100).direction, 'menos', 'nada é copiado: a direção é a da missão do dono');
+    assert.equal(db.missions.length, 5, 'o Duo não cria missão nova');
+  });
+
+  test('missão de parar: aceitar convite Rival antigo dá 409, sem copiar o limite nem parear', async () => {
+    const { body } = await create(1, 100, 'rival');
+    mission(100).direction = 'menos';
+    mission(100).daily_minimum = '3 cigarros';
+    const antes = db.missions.length;
+    const res = await accept(2, body.token);
+    assert.equal(res.status, 409);
+    assert.equal(res.body.code, 'rival_no_stop');
+    assert.equal(db.missions.length, antes, 'nenhuma missão nova com «3 cigarros»');
+    assert.ok(!db.missions.some((m) => m.user_id === 2 && m.daily_minimum === '3 cigarros'));
+    assert.equal(db.matches.length, 0);
+    assert.equal(mission(100).mode, 'solo');
+    assert.equal(db.invites[0].used_at, null, 'o convite não é gasto');
+  });
+
+  test('aceitar Rival ligando a própria missão de parar dá 409', async () => {
+    const { body } = await create(1, 100, 'rival');
+    mission(200).direction = 'menos';
+    const res = await accept(2, body.token, { mission_id: 200 });
+    assert.equal(res.status, 409);
+    assert.equal(res.body.code, 'rival_no_stop');
+    assert.equal(db.matches.length, 0);
+    assert.equal(mission(200).mode, 'solo');
+  });
+
+  test('caso de controle: Rival de missão de fazer mais continua', async () => {
+    mission(100).direction = 'mais';
+    const { body } = await create(1, 100, 'rival');
+    assert.equal((await accept(2, body.token)).status, 200);
+    assert.equal(db.matches.length, 1);
   });
 
   test('o token nunca vai na URL nem para o log', async () => {

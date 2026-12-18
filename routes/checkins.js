@@ -25,6 +25,7 @@ const {
 const { checkCheckinNote, crisisResponseFields } = require('../lib/eating-filter');
 const { validateNoteLimit, tooLongToFilter, NOTE_TOO_LONG_MESSAGE } = require('../lib/note-limit');
 const { notesAllowed } = require('../lib/note-consent');
+const { healthConsentState, RELAPSE_CONSENT_MESSAGE } = require('../lib/health-consent');
 const router   = express.Router();
 
 function missionParticipantWhere(alias = 'm', userParam = '$2') {
@@ -73,6 +74,19 @@ const { POINTS_PER_DAY, rivalPoints } = require('../lib/rival-points');
 const { missionDayContext } = require('../lib/mission-today');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { clearEndedMissionContext } = require('../lib/mission-context-cleanup');
+
+// Recaída na missão de parar (Parte 5, 18/12; migração 026): a pessoa
+// registra o dia dizendo que passou do limite. O dia conta e a sequência não
+// zera; a marca (relapse) e a nota são só do autor. Só na missão «menos»,
+// nunca no Rival, nunca junto do dia difícil nem do registro de ontem.
+// Frases: PROPOSTAS para o sim do dono do projeto.
+const RELAPSE_INVALID_MESSAGE = 'Não deu para entender o registro. Toque de novo em uma das opções.';
+const RELAPSE_ONLY_STOP_MESSAGE = '«Passei do limite» é só para missão de parar.';
+const RELAPSE_RIVAL_MESSAGE = 'No Rival não existe «passei do limite».';
+const RELAPSE_WITH_DIFFICULT_MESSAGE = 'Escolha uma opção só: dia difícil ou passou do limite.';
+const RELAPSE_YESTERDAY_MESSAGE = '«Passei do limite» entra só no registro de hoje.';
+const RELAPSE_UNAVAILABLE_MESSAGE = 'Ainda não dá para registrar «passei do limite». Tente mais tarde.';
+const RELAPSE_SAVED_MESSAGE = 'Registrado. Passar do limite não zera seus dias. Amanhã continua.';
 
 function isDifficultDay(row) {
   return row.is_difficult === true;
@@ -134,9 +148,19 @@ function crisisFields(check) {
 }
 
 router.post('/', auth, async (req, res) => {
-  const { mission_id, difficult, for_day } = req.body;
+  const { mission_id, difficult, for_day, relapse } = req.body;
   const userId = req.user.userId;
   const wantsDifficult = difficult === true;
+  if (relapse !== undefined && relapse !== null && typeof relapse !== 'boolean') {
+    return res.status(400).json({ error: RELAPSE_INVALID_MESSAGE, code: 'invalid_relapse' });
+  }
+  const wantsRelapse = relapse === true;
+  if (wantsRelapse && wantsDifficult) {
+    return res.status(400).json({ error: RELAPSE_WITH_DIFFICULT_MESSAGE, code: 'relapse_with_difficult' });
+  }
+  if (wantsRelapse && for_day != null) {
+    return res.status(400).json({ error: RELAPSE_YESTERDAY_MESSAGE, code: 'relapse_yesterday' });
+  }
   // Registrar ontem (Parte 3): só a palavra "yesterday", nunca número nem data.
   const forYesterday = for_day === 'yesterday';
   if (for_day != null && !forYesterday) {
@@ -173,6 +197,15 @@ router.post('/', auth, async (req, res) => {
     const mission = missionRes.rows[0];
     if (!mission) return reply(404, { error: 'Missão não encontrada.' });
     if (mission.status !== 'active') return reply(400, { error: 'Missão não está ativa.' });
+    // Recaída: só missão de parar (direction vem do SELECT *; antes da 026 não
+    // existe, então nenhuma missão é de parar) e nunca no Rival.
+    if (wantsRelapse) {
+      // Rival em par (mode) ou esperando par (match_preference), como a troca.
+      if (mission.mode === 'rival' || mission.match_preference === 'rival') {
+        return reply(400, { error: RELAPSE_RIVAL_MESSAGE, code: 'relapse_rival' });
+      }
+      if (mission.direction !== 'menos') return reply(400, { error: RELAPSE_ONLY_STOP_MESSAGE, code: 'relapse_only_stop' });
+    }
     // Dia livre: sem check-in, antes de olhar nota e prova. Só consulta o
     // relógio quando a missão tem dias escolhidos. A trava confere de novo.
     const now = new Date();
@@ -202,7 +235,7 @@ router.post('/', auth, async (req, res) => {
     if (wantsDifficult && req.body.minimum_done !== true) {
       return reply(400, { error: DIFFICULT_MINIMUM_MESSAGE });
     }
-    const proofError = (crisisLevel || wantsDifficult)
+    const proofError = (crisisLevel || wantsDifficult || wantsRelapse)
       ? null
       : getProofValidation(mission.proof_mode, note);
     if (proofError) {
@@ -215,7 +248,7 @@ router.post('/', auth, async (req, res) => {
     // A nota (já validada acima: tamanho, prova) só é GRAVADA com o
     // consentimento da pessoa, lido no servidor dentro da transação.
     const recorded = await recordCheckin({
-      mission, userId, note, wantsDifficult, clearNote: Boolean(crisisLevel), now, deviceTimezone, forYesterday
+      mission, userId, note, wantsDifficult, wantsRelapse, clearNote: Boolean(crisisLevel), now, deviceTimezone, forYesterday
     });
     return reply(recorded.status, recorded.body);
 
@@ -269,7 +302,11 @@ router.get('/:missionId', auth, async (req, res) => {
         /* Só a marca: a hora real (created_at) nunca sai para o parceiro/rival. */
         logged_late: row.logged_late === true
       };
-      if (Number(row.user_id) === requesterId) item.note = row.note;
+      // A recaída (026) também é só do autor: o parceiro vê o dia registrado.
+      if (Number(row.user_id) === requesterId) {
+        item.note = row.note;
+        item.relapse = row.relapse === true;
+      }
       acc[row.user_id].checkins.push(item);
       return acc;
     }, {});
@@ -443,7 +480,7 @@ function checkinMessage(dayNumber, alreadyDone) {
 // gravado e nenhuma nota antiga volta a aparecer ao lado de um pedido de ajuda.
 // Consentimento da nota (migração 007, lib/note-consent.js): sem o "sim"
 // da pessoa, a nota não é gravada (NULL) e o check-in segue igual.
-async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote, now = new Date(), deviceTimezone = null, forYesterday = false }) {
+async function recordCheckin({ mission, userId, note, wantsDifficult, wantsRelapse = false, clearNote, now = new Date(), deviceTimezone = null, forYesterday = false }) {
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -459,6 +496,21 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote,
     // Argos no PR 27): nenhuma nota fica guardada sem consentimento.
     // Com o "sim", sem frase nova a nota do dia fica (como antes).
     const wipeNote = clearNote === true || !keepNote;
+
+    // Recaída (dado de saúde, Parte 5): só com o sim da tela 5-C, lido com a
+    // linha da pessoa já travada (FOR SHARE acima). Sem ele: 403 calmo e nada
+    // gravado; o dia pode ser registrado do jeito comum. Sem a 026: 503.
+    if (wantsRelapse) {
+      const consent = await healthConsentState(client, userId);
+      if (!consent.available) {
+        await client.query('ROLLBACK');
+        return { status: 503, body: { error: RELAPSE_UNAVAILABLE_MESSAGE, code: 'relapse_unavailable' } };
+      }
+      if (!consent.granted) {
+        await client.query('ROLLBACK');
+        return { status: 403, body: { error: RELAPSE_CONSENT_MESSAGE, code: 'health_consent_required' } };
+      }
+    }
 
     // mission_weekdays via to_jsonb: devolve NULL (todos os dias) enquanto a
     // migração 004 não estiver aplicada, em vez de quebrar a consulta.
@@ -587,16 +639,40 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote,
     );
     const alreadyDone = existing.rows.length > 0 && existing.rows[0].completed === true;
 
-    const checkinRes = await client.query(
-      `INSERT INTO checkins (mission_id, user_id, day_number, completed, note, is_difficult)
-       VALUES ($1, $2, $3, true, $4, $5)
-       ON CONFLICT (mission_id, user_id, day_number)
-       DO UPDATE SET completed = true,
-                     note = CASE WHEN $6 THEN NULL ELSE COALESCE($4, checkins.note) END,
-                     is_difficult = checkins.is_difficult OR EXCLUDED.is_difficult
-       RETURNING *`,
-      [mission.id, userId, dayNumber, storedNote, wantsDifficult, wipeNote]
-    );
+    // Recaída (026): o mesmo registro do dia, com a marca. Só esta consulta
+    // usa a coluna nova; o check-in comum continua igual e funciona sem a 026.
+    let checkinRes;
+    if (wantsRelapse) {
+      try {
+        checkinRes = await client.query(
+          `INSERT INTO checkins (mission_id, user_id, day_number, completed, note, is_difficult, relapse)
+           VALUES ($1, $2, $3, true, $4, false, true)
+           ON CONFLICT (mission_id, user_id, day_number)
+           DO UPDATE SET completed = true,
+                         note = CASE WHEN $5 THEN NULL ELSE COALESCE($4, checkins.note) END,
+                         relapse = true
+           RETURNING *`,
+          [mission.id, userId, dayNumber, storedNote, wipeNote]
+        );
+      } catch (erroColuna) {
+        if (erroColuna && erroColuna.code === '42703') {
+          await client.query('ROLLBACK');
+          return { status: 503, body: { error: RELAPSE_UNAVAILABLE_MESSAGE, code: 'relapse_unavailable' } };
+        }
+        throw erroColuna;
+      }
+    } else {
+      checkinRes = await client.query(
+        `INSERT INTO checkins (mission_id, user_id, day_number, completed, note, is_difficult)
+         VALUES ($1, $2, $3, true, $4, $5)
+         ON CONFLICT (mission_id, user_id, day_number)
+         DO UPDATE SET completed = true,
+                       note = CASE WHEN $6 THEN NULL ELSE COALESCE($4, checkins.note) END,
+                       is_difficult = checkins.is_difficult OR EXCLUDED.is_difficult
+         RETURNING *`,
+        [mission.id, userId, dayNumber, storedNote, wantsDifficult, wipeNote]
+      );
+    }
 
     if (!alreadyDone) {
       await updateScore(locked, userId, client);
@@ -617,9 +693,10 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, clearNote,
         day: dayNumber,
         local_date: dayCtx.localDate || null,
         already_done: alreadyDone,
+        relapse: checkinRes.rows[0] && checkinRes.rows[0].relapse === true,
         // Para o site: a nota DESTE pedido foi guardada? (só com o "sim")
         note_saved: storedNote !== null,
-        message: checkinMessage(dayNumber, alreadyDone)
+        message: wantsRelapse ? RELAPSE_SAVED_MESSAGE : checkinMessage(dayNumber, alreadyDone)
       }
     };
   } catch (err) {
@@ -641,7 +718,8 @@ async function streakSummary(mission, userId, deviceTimezone = null, now = new D
 
   const result = await db.query(
     `SELECT day_number, completed, is_difficult, created_at,
-            (to_jsonb(checkins)->>'logged_late')::boolean AS logged_late
+            (to_jsonb(checkins)->>'logged_late')::boolean AS logged_late,
+            (to_jsonb(checkins)->>'relapse')::boolean AS relapse
      FROM checkins
      WHERE mission_id = $1 AND user_id = $2
      ORDER BY day_number ASC`,
@@ -684,7 +762,13 @@ async function streakSummary(mission, userId, deviceTimezone = null, now = new D
     ...recovery,
     difficult_days_used: difficultDays.length,
     difficult_days_remaining: Math.max(0, DIFFICULT_DAY_LIMIT - difficultDays.length),
-    difficult_days: difficultDays
+    difficult_days: difficultDays,
+    // Recaídas (026): dias registrados com a marca. Contam e não quebram a
+    // sequência; a lista é só para a tela de quem pediu (rota do próprio).
+    relapse_days: result.rows
+      .filter(row => row.relapse === true)
+      .map(row => row.day_number)
+      .sort((left, right) => left - right)
   };
 }
 

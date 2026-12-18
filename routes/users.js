@@ -15,6 +15,15 @@ const { recordLogin } = require('../lib/last-login');
 const { lockedForSeconds, recordWrong, clearAttempts } = require('../lib/password-attempts');
 const { consumeBlockListRead, consumeBlockListDelete } = require('../lib/block-list-limit');
 const {
+  HEALTH_CONSENT_VERSION,
+  HEALTH_CONSENT_LOAD_ERROR,
+  HEALTH_CONSENT_SAVE_ERROR,
+  HEALTH_CONSENT_BODY_ERROR,
+  HEALTH_CONSENT_UNAVAILABLE,
+  healthConsentSelectSql,
+  healthConsentPayload
+} = require('../lib/health-consent');
+const {
   NOTE_CONSENT_VERSION,
   NOTE_CONSENT_LOAD_ERROR,
   NOTE_CONSENT_SAVE_ERROR,
@@ -530,6 +539,101 @@ router.delete('/me/note-consent', auth, async (req, res) => {
       return res.status(503).json({ error: NOTE_CONSENT_SAVE_ERROR, code: 'consent_unavailable' });
     }
     return res.status(500).json({ error: NOTE_CONSENT_SAVE_ERROR });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// ============================================
+// CONSENTIMENTO PARA DADO DE SAÚDE DA MISSÃO DE PARAR (Parte 5, 18/12)
+// GET    /api/users/me/health-consent  → { health_consent: "yes" | null, decided_at, version }
+// POST   /api/users/me/health-consent  Body: { consent: true }  (só o sim explícito)
+// DELETE /api/users/me/health-consent  → retira e apaga o «quando der vontade»
+//        (missions.urge_plan) e as marcas «passei do limite» (checkins.relapse)
+//        DESTA pessoa. Os dias continuam registrados; a sequência não muda.
+// Migração 026. Antes dela: GET responde null; POST e DELETE, 503 calmo.
+// O limite por dia e a troca única não dependem deste consentimento.
+// Nada do pedido vai para log.
+// ============================================
+router.get('/me/health-consent', auth, async (req, res) => {
+  try {
+    const result = await db.query(healthConsentSelectSql(), [req.user.userId]);
+    if (!result.rows[0]) return res.status(404).json({ error: 'Utilizador nao encontrado.' });
+    return res.json({ ...healthConsentPayload(result.rows[0]), available: result.rows[0].has_column === true });
+  } catch (err) {
+    return res.status(500).json({ error: HEALTH_CONSENT_LOAD_ERROR });
+  }
+});
+
+router.post('/me/health-consent', auth, async (req, res) => {
+  if (!req.body || req.body.consent !== true) {
+    return res.status(400).json({ error: HEALTH_CONSENT_BODY_ERROR, code: 'consent_required' });
+  }
+  try {
+    const result = await db.query(
+      `UPDATE users
+       SET health_consent_at = NOW(), health_consent_version = $2
+       WHERE id = $1
+       RETURNING health_consent_at AS decided_at, health_consent_version AS version`,
+      [req.user.userId, HEALTH_CONSENT_VERSION]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: 'Utilizador nao encontrado.' });
+    return res.json(healthConsentPayload(result.rows[0]));
+  } catch (err) {
+    if (err && err.code === '42703') {
+      return res.status(503).json({ error: HEALTH_CONSENT_UNAVAILABLE, code: 'health_consent_unavailable' });
+    }
+    return res.status(500).json({ error: HEALTH_CONSENT_SAVE_ERROR });
+  }
+});
+
+router.delete('/me/health-consent', auth, async (req, res) => {
+  let client;
+  try {
+    client = await db.connect();
+    await client.query('BEGIN');
+    // O UPDATE trava a linha da pessoa. A criação da missão, a troca e o
+    // check-in com recaída leem a escolha com a mesma linha travada: ou
+    // terminam antes (e o que gravaram é apagado abaixo), ou esperam e já
+    // leem o «não».
+    const result = await client.query(
+      `UPDATE users
+       SET health_consent_at = NULL, health_consent_version = NULL
+       WHERE id = $1
+       RETURNING health_consent_at AS decided_at, health_consent_version AS version`,
+      [req.user.userId]
+    );
+    if (!result.rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Utilizador nao encontrado.' });
+    }
+    // Só o que é DESTA pessoa: o plano das missões dela e as marcas dos
+    // check-ins dela (no Duo, as do parceiro ficam). O dia continua registrado.
+    const plans = await client.query(
+      `UPDATE missions SET urge_plan = NULL
+       WHERE user_id = $1 AND urge_plan IS NOT NULL`,
+      [req.user.userId]
+    );
+    const marks = await client.query(
+      `UPDATE checkins SET relapse = FALSE
+       WHERE user_id = $1 AND relapse = TRUE`,
+      [req.user.userId]
+    );
+    await client.query('COMMIT');
+    const count = (r) => (r && typeof r.rowCount === 'number' ? r.rowCount : 0);
+    return res.json({
+      ...healthConsentPayload(result.rows[0]),
+      plans_deleted: count(plans),
+      relapse_marks_deleted: count(marks)
+    });
+  } catch (err) {
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
+    }
+    if (err && err.code === '42703') {
+      return res.status(503).json({ error: HEALTH_CONSENT_UNAVAILABLE, code: 'health_consent_unavailable' });
+    }
+    return res.status(500).json({ error: HEALTH_CONSENT_SAVE_ERROR });
   } finally {
     if (client) client.release();
   }

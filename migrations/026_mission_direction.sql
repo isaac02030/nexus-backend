@@ -13,14 +13,20 @@
 --   única. Preenchida = já trocou; não troca de novo.
 -- checkins.relapse: TRUE quando a pessoa registrou o dia dizendo que passou do
 --   limite. O dia conta e a sequência não zera; a marca é só do autor.
+-- users.health_consent_at / health_consent_version: o sim explícito e separado
+--   (tela 5-C) para guardar urge_plan e relapse, que podem revelar saúde.
+--   NULL = não autorizou. Retirar volta a NULL e apaga urge_plan e relapse
+--   da pessoa (lib/health-consent.js). O limite e a troca não dependem dele.
 --
 -- Para voltar atrás (perde a direção, o plano da vontade, a marca da troca e
--- a marca da recaída; deixar as colunas sem uso também serve):
+-- a marca da recaída e o consentimento; deixar as colunas sem uso também serve):
 --   ALTER TABLE missions DROP CONSTRAINT IF EXISTS missions_direction_valida;
 --   ALTER TABLE missions DROP COLUMN IF EXISTS direction;
 --   ALTER TABLE missions DROP COLUMN IF EXISTS urge_plan;
 --   ALTER TABLE missions DROP COLUMN IF EXISTS direction_switched_at;
 --   ALTER TABLE checkins DROP COLUMN IF EXISTS relapse;
+--   ALTER TABLE users DROP COLUMN IF EXISTS health_consent_at;
+--   ALTER TABLE users DROP COLUMN IF EXISTS health_consent_version;
 --   DELETE FROM schema_migrations WHERE version = '026_mission_direction';
 
 BEGIN;
@@ -48,6 +54,10 @@ END $$;
 ALTER TABLE checkins
   ADD COLUMN IF NOT EXISTS relapse BOOLEAN NOT NULL DEFAULT FALSE;
 
+ALTER TABLE users
+  ADD COLUMN IF NOT EXISTS health_consent_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS health_consent_version VARCHAR(40);
+
 COMMENT ON COLUMN missions.direction IS
   'mais (começar/fazer mais) ou menos (parar/diminuir). NULL = missão antiga.';
 COMMENT ON COLUMN missions.urge_plan IS
@@ -56,6 +66,10 @@ COMMENT ON COLUMN missions.direction_switched_at IS
   'Quando a missão virou de parar pela troca única. Preenchida = não troca de novo.';
 COMMENT ON COLUMN checkins.relapse IS
   'TRUE quando o dia foi registrado com recaída. O dia conta; a marca é só do autor.';
+COMMENT ON COLUMN users.health_consent_at IS
+  'Quando a pessoa autorizou guardar urge_plan e relapse (tela 5-C). NULL = não autorizou.';
+COMMENT ON COLUMN users.health_consent_version IS
+  'Versão do texto da tela 5-C que a pessoa viu ao autorizar.';
 
 INSERT INTO schema_migrations (version)
 VALUES ('026_mission_direction')

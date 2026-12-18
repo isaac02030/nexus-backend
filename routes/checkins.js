@@ -25,6 +25,7 @@ const {
 const { checkCheckinNote, crisisResponseFields } = require('../lib/eating-filter');
 const { validateNoteLimit, tooLongToFilter, NOTE_TOO_LONG_MESSAGE } = require('../lib/note-limit');
 const { notesAllowed } = require('../lib/note-consent');
+const { healthConsentState, RELAPSE_CONSENT_MESSAGE } = require('../lib/health-consent');
 const router   = express.Router();
 
 function missionParticipantWhere(alias = 'm', userParam = '$2') {
@@ -199,7 +200,10 @@ router.post('/', auth, async (req, res) => {
     // Recaída: só missão de parar (direction vem do SELECT *; antes da 026 não
     // existe, então nenhuma missão é de parar) e nunca no Rival.
     if (wantsRelapse) {
-      if (mission.mode === 'rival') return reply(400, { error: RELAPSE_RIVAL_MESSAGE, code: 'relapse_rival' });
+      // Rival em par (mode) ou esperando par (match_preference), como a troca.
+      if (mission.mode === 'rival' || mission.match_preference === 'rival') {
+        return reply(400, { error: RELAPSE_RIVAL_MESSAGE, code: 'relapse_rival' });
+      }
       if (mission.direction !== 'menos') return reply(400, { error: RELAPSE_ONLY_STOP_MESSAGE, code: 'relapse_only_stop' });
     }
     // Dia livre: sem check-in, antes de olhar nota e prova. Só consulta o
@@ -492,6 +496,21 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, wantsRelap
     // Argos no PR 27): nenhuma nota fica guardada sem consentimento.
     // Com o "sim", sem frase nova a nota do dia fica (como antes).
     const wipeNote = clearNote === true || !keepNote;
+
+    // Recaída (dado de saúde, Parte 5): só com o sim da tela 5-C, lido com a
+    // linha da pessoa já travada (FOR SHARE acima). Sem ele: 403 calmo e nada
+    // gravado; o dia pode ser registrado do jeito comum. Sem a 026: 503.
+    if (wantsRelapse) {
+      const consent = await healthConsentState(client, userId);
+      if (!consent.available) {
+        await client.query('ROLLBACK');
+        return { status: 503, body: { error: RELAPSE_UNAVAILABLE_MESSAGE, code: 'relapse_unavailable' } };
+      }
+      if (!consent.granted) {
+        await client.query('ROLLBACK');
+        return { status: 403, body: { error: RELAPSE_CONSENT_MESSAGE, code: 'health_consent_required' } };
+      }
+    }
 
     // mission_weekdays via to_jsonb: devolve NULL (todos os dias) enquanto a
     // migração 004 não estiver aplicada, em vez de quebrar a consulta.

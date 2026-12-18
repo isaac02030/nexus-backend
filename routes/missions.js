@@ -13,6 +13,7 @@ const { parseArea, parseSubject, SUBJECT_TOO_LONG_MESSAGE } = require('../lib/co
 const { tooLongToFilter } = require('../lib/note-limit');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission, hideCommitmentWindow } = require('../lib/mission-public');
+const { healthConsentState, URGE_PLAN_CONSENT_MESSAGE } = require('../lib/health-consent');
 
 // Dia do calendário para a tela. Não substitui started_at.
 // Sem início: day e local_date ficam null (a missão ainda não tem dia).
@@ -419,6 +420,21 @@ router.post('/', auth, async (req, res) => {
     client = await db.connect();
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    // «Quando der vontade» (dado de saúde, Parte 5): só com o sim da tela
+    // 5-C, lido com a linha da pessoa travada. Sem a 026: 503 calmo.
+    if (urgeChoice.value !== null) {
+      const consent = await healthConsentState(client, userId);
+      if (!consent.available) {
+        await client.query('ROLLBACK');
+        committed = true;
+        return res.status(503).json({ error: DIRECTION_UNAVAILABLE_MESSAGE, code: 'direction_unavailable' });
+      }
+      if (!consent.granted) {
+        await client.query('ROLLBACK');
+        committed = true;
+        return res.status(403).json({ error: URGE_PLAN_CONSENT_MESSAGE, code: 'health_consent_required' });
+      }
+    }
     if (!(await canOpenMission(userId, client))) {
       await client.query('ROLLBACK');
       committed = true;
@@ -827,6 +843,17 @@ router.post('/:id/direction', auth, async (req, res) => {
   try {
     client = await db.connect();
     await client.query('BEGIN');
+    // «Quando der vontade» na troca: só com o sim da tela 5-C. A linha da
+    // pessoa é travada ANTES da missão (mesma ordem do check-in e da
+    // retirada do consentimento). A troca sem esse texto não depende dele.
+    if (urgeChoice.value !== null) {
+      const consent = await healthConsentState(client, userId, { lock: 'share' });
+      if (consent.available && !consent.granted) {
+        await client.query('ROLLBACK');
+        finished = true;
+        return res.status(403).json({ error: URGE_PLAN_CONSENT_MESSAGE, code: 'health_consent_required' });
+      }
+    }
     // to_jsonb: a leitura funciona antes da 026 e diz se as colunas existem.
     const lockedRes = await client.query(
       `SELECT m.id, m.user_id, m.partner_id, m.mode, m.match_preference, m.status,

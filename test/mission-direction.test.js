@@ -20,7 +20,7 @@ function normalize(sql) {
   return String(sql).replace(/\s+/g, ' ').trim();
 }
 
-const state = { queries: [], missoes: new Map(), proximoId: 100, semColuna: false, avisos: [], pushes: 0 };
+const state = { queries: [], missoes: new Map(), proximoId: 100, semColuna: false, consentimento: true, avisos: [], pushes: 0 };
 
 function handle(sql, params = []) {
   const text = normalize(sql);
@@ -73,6 +73,9 @@ function handle(sql, params = []) {
     state.pushes += 1;
     return { rows: [] };
   }
+  if (/health_consent_at/.test(text)) {
+    return { rows: [{ has_column: !state.semColuna, decided_at: state.consentimento ? '2026-12-18T09:00:00Z' : null, version: 'saude-parar-1' }] };
+  }
   if (/FROM users/i.test(text)) return { rows: [{ reminder_time: '08:00', timezone: 'Europe/Lisbon' }] };
   return { rows: [] };
 }
@@ -121,6 +124,7 @@ describe('missão de parar: criação', { concurrency: 1 }, () => {
     state.missoes.clear();
     state.proximoId = 100;
     state.semColuna = false;
+    state.consentimento = true;
     state.avisos = [];
     state.pushes = 0;
   });
@@ -188,6 +192,32 @@ describe('missão de parar: criação', { concurrency: 1 }, () => {
     assert.equal(inserts().length, 0);
   });
 
+  test('sem o consentimento de saúde: «quando der vontade» dá 403 e nada é criado', async () => {
+    state.consentimento = false;
+    const r = await chamar('POST', '/api/missions', 1, { ...CONTRATO, direction: 'menos', daily_minimum: '0', urge_plan: 'saio para caminhar' });
+    assert.equal(r.status, 403);
+    assert.equal(r.body.code, 'health_consent_required');
+    assert.equal(r.body.error, 'O «quando der vontade» só é guardado com a sua autorização. Sem ela, a missão de parar funciona sem esse texto.');
+    assert.equal(inserts().length, 0);
+  });
+
+  test('sem o consentimento, a missão de parar com limite nasce normal', async () => {
+    state.consentimento = false;
+    const r = await chamar('POST', '/api/missions', 1, { ...CONTRATO, direction: 'menos', daily_minimum: '0' });
+    assert.equal(r.status, 201);
+    assert.match(inserts()[0].text, /, direction \)/);
+    assert.equal(state.queries.filter((q) => /health_consent_at/.test(q.text)).length, 0, 'sem urge_plan nem lê o consentimento');
+  });
+
+  test('o consentimento é lido depois de travar a linha da pessoa', async () => {
+    await chamar('POST', '/api/missions', 1, { ...CONTRATO, direction: 'menos', urge_plan: 'respiro fundo' });
+    const t = state.queries.map((q) => q.text);
+    const trava = t.findIndex((x) => /^SELECT id FROM users WHERE id = \$1 FOR UPDATE/.test(x));
+    const leitura = t.findIndex((x) => /health_consent_at/.test(x));
+    const grava = t.findIndex((x) => /^INSERT INTO missions/.test(x));
+    assert.ok(trava >= 0 && trava < leitura && leitura < grava, `${trava} ${leitura} ${grava}`);
+  });
+
   test('antes da 026: direção dá 503 calmo (o site reenvia sem); sem direção segue', async () => {
     state.semColuna = true;
     const r = await chamar('POST', '/api/missions', 1, { ...CONTRATO, direction: 'menos', area: 'corpo' });
@@ -213,6 +243,7 @@ describe('missão de parar: troca única', { concurrency: 1 }, () => {
     state.queries = [];
     state.missoes.clear();
     state.semColuna = false;
+    state.consentimento = true;
     state.avisos = [];
     state.pushes = 0;
   });
@@ -343,6 +374,26 @@ describe('missão de parar: troca única', { concurrency: 1 }, () => {
     assert.equal(r.status, 503);
     assert.equal(r.body.code, 'direction_unavailable');
     assert.equal(trocas().length, 0);
+  });
+
+  test('sem o consentimento: troca com «quando der vontade» dá 403 e nada muda', async () => {
+    state.consentimento = false;
+    missao();
+    const r = await chamar('POST', '/api/missions/7/direction', 1, { direction: 'menos', urge_plan: 'saio para caminhar' });
+    assert.equal(r.status, 403);
+    assert.equal(r.body.code, 'health_consent_required');
+    assert.equal(trocas().length, 0);
+    assert.equal(state.missoes.get(7).direction, null);
+  });
+
+  test('sem o consentimento: a troca com limite (sem o plano) funciona', async () => {
+    state.consentimento = false;
+    const m = missao();
+    const r = await chamar('POST', '/api/missions/7/direction', 1, { direction: 'menos', daily_minimum: '0' });
+    assert.equal(r.status, 200);
+    assert.equal(m.direction, 'menos');
+    assert.equal(m.daily_minimum, '0');
+    assert.equal(m.urge_plan, undefined);
   });
 
   test('Duo: o parceiro é avisado pelo registro de avisos, sem título da missão', async () => {

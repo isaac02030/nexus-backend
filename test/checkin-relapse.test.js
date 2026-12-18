@@ -21,11 +21,12 @@ function normalize(sql) {
   return String(sql).replace(/\s+/g, ' ').trim();
 }
 
-const state = { queries: [], semColuna: false, semColunaCheckin: false, direcao: 'menos', modo: 'solo', status: 'active', diasAtras: 4, dias: new Map(), linhasGet: [] };
+const state = { queries: [], semColuna: false, semColunaCheckin: false, consentimento: true, leiturasConsentimento: [], preferencia: null, direcao: 'menos', modo: 'solo', status: 'active', diasAtras: 4, dias: new Map(), linhasGet: [] };
 const MISSAO = {
   id: 7, user_id: 1, duration_days: 30, proof_mode: 'text_note', title: 'Parar de fumar', mission_weekdays: null,
   get partner_id() { return state.modo === 'solo' ? null : 2; },
   get mode() { return state.modo; },
+  get match_preference() { return state.preferencia; },
   get status() { return state.status; },
   get direction() { return state.direcao; },
   get started_at() { return new Date(Date.now() - state.diasAtras * 24 * 60 * 60 * 1000).toISOString(); }
@@ -43,6 +44,10 @@ function handle(sql, params = []) {
     // SELECT * traz a coluna só depois da 026.
     if (!state.semColuna && state.direcao !== undefined) m.direction = direction;
     return { rows: [m] };
+  }
+  if (/health_consent_at/.test(texto)) {
+    state.leiturasConsentimento.push(texto);
+    return { rows: [{ has_column: !state.semColuna, decided_at: state.consentimento ? '2026-12-18T09:00:00Z' : null, version: 'saude-parar-1' }] };
   }
   if (/FROM users/i.test(texto)) return { rows: [{ timezone: 'Europe/Lisbon', reminder_time: '08:00', note_consent: true }] };
   if (/^SELECT completed FROM checkins/i.test(texto)) {
@@ -95,6 +100,9 @@ describe('recaída na missão de parar', { concurrency: 1 }, () => {
     state.queries = [];
     state.semColuna = false;
     state.semColunaCheckin = false;
+    state.consentimento = true;
+    state.leiturasConsentimento = [];
+    state.preferencia = null;
     state.direcao = 'menos';
     state.modo = 'solo';
     state.status = 'active';
@@ -209,5 +217,52 @@ describe('recaída na missão de parar', { concurrency: 1 }, () => {
     assert.equal(item.completed, true);
     assert.equal(item.relapse, undefined);
     assert.equal(item.note, undefined);
+  });
+
+  test('sem o consentimento de saúde: 403 calmo e nada gravado', async () => {
+    state.consentimento = false;
+    const r = await chamar('POST', '/api/checkins', { mission_id: 7, relapse: true, note: 'passei do limite' });
+    assert.equal(r.status, 403);
+    assert.equal(r.body.code, 'health_consent_required');
+    assert.equal(r.body.error, 'A marca «passei do limite» só é guardada com a sua autorização. Você pode registrar o dia normalmente.');
+    assert.equal(insercoes().length, 0);
+    assert.equal(state.dias.size, 0);
+    assert.ok(state.queries.some((q) => q.texto === 'ROLLBACK'));
+  });
+
+  test('sem o consentimento, o check-in comum da missão de parar funciona', async () => {
+    state.consentimento = false;
+    const r = await chamar('POST', '/api/checkins', { mission_id: 7, note: 'fiquei no limite hoje' });
+    assert.equal(r.status, 201);
+    assert.doesNotMatch(insercoes()[0].texto, /relapse/);
+    assert.equal(state.leiturasConsentimento.length, 0, 'o check-in comum nem lê o consentimento de saúde');
+  });
+
+  test('o consentimento é lido com a linha da pessoa travada, antes de gravar', async () => {
+    await chamar('POST', '/api/checkins', { mission_id: 7, relapse: true });
+    const ordem = state.queries.map((q) => q.texto);
+    const trava = ordem.findIndex((t) => /FROM users/.test(t) && /FOR SHARE/.test(t));
+    const leitura = ordem.findIndex((t) => /health_consent_at/.test(t));
+    const grava = ordem.findIndex((t) => /^INSERT INTO checkins/.test(t));
+    assert.ok(trava >= 0 && trava < leitura && leitura < grava, `${trava} ${leitura} ${grava}`);
+  });
+
+  test('nega recaída no Rival que espera par (match_preference), como a troca', async () => {
+    state.preferencia = 'rival';
+    const r = await chamar('POST', '/api/checkins', { mission_id: 7, relapse: true });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.code, 'relapse_rival');
+    assert.equal(insercoes().length, 0);
+  });
+
+  test('o dia de recaída soma o mesmo ponto de um dia comum', async () => {
+    await chamar('POST', '/api/checkins', { mission_id: 7, relapse: true });
+    const recaida = state.queries.filter((q) => /^UPDATE missions SET (user|partner)_score/.test(q.texto)).map((q) => q.texto);
+    state.queries = [];
+    state.dias = new Map();
+    await chamar('POST', '/api/checkins', { mission_id: 7, note: 'fiquei no limite hoje' });
+    const comum = state.queries.filter((q) => /^UPDATE missions SET (user|partner)_score/.test(q.texto)).map((q) => q.texto);
+    assert.equal(recaida.length, 1);
+    assert.deepEqual(recaida, comum);
   });
 });

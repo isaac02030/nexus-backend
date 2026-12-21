@@ -25,6 +25,7 @@ const {
 const { checkCheckinNote, crisisResponseFields } = require('../lib/eating-filter');
 const { validateNoteLimit, tooLongToFilter, NOTE_TOO_LONG_MESSAGE } = require('../lib/note-limit');
 const { notesAllowed } = require('../lib/note-consent');
+const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { healthConsentState, RELAPSE_CONSENT_MESSAGE } = require('../lib/health-consent');
 const router   = express.Router();
 
@@ -179,6 +180,8 @@ router.post('/', auth, async (req, res) => {
   if (tooLongToFilter(req.body.note)) return res.status(400).json({ error: NOTE_TOO_LONG_MESSAGE });
   const crisisCheck = checkCheckinNote(req.body.note);
   const crisisLevel = crisisCheck ? crisisCheck.level : null;
+  // Crise pausa os avisos por 24 h (sem guardar o motivo; falha não quebra o check-in).
+  if (crisisLevel) await pausarAvisosPorCrise(db, req.user.userId);
   const note = crisisLevel ? null : req.body.note;
   const reply = (status, body) => res.status(status).json({ ...body, ...crisisFields(crisisCheck) });
 

@@ -14,6 +14,7 @@ const { parseArea, parseSubject, SUBJECT_TOO_LONG_MESSAGE } = require('../lib/co
 const { tooLongToFilter } = require('../lib/note-limit');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission, hideCommitmentWindow } = require('../lib/mission-public');
+const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { healthConsentState, URGE_PLAN_CONSENT_MESSAGE } = require('../lib/health-consent');
 
 // Dia do calendário para a tela. Não substitui started_at.
@@ -340,6 +341,7 @@ router.post('/', auth, async (req, res) => {
   const tooLong = missionTooLong(req.body);
   if (tooLong) return res.status(400).json(tooLong);
   const crisisLevel = missionCrisisLevel(req.body);
+  if (crisisLevel) await pausarAvisosPorCrise(db, req.user.userId);
   if (crisisLevel) {
     return res.status(200).json({
       saved: false,
@@ -826,6 +828,7 @@ router.post('/:id/direction', auth, async (req, res) => {
   const tooLong = missionTooLong(textos);
   if (tooLong) return res.status(400).json(tooLong);
   const crisisLevel = missionCrisisLevel(textos);
+  if (crisisLevel) await pausarAvisosPorCrise(db, req.user.userId);
   if (crisisLevel) {
     return res.status(200).json({ saved: false, crisis: true, crisis_level: crisisLevel, message: SWITCH_CRISIS_MESSAGE });
   }

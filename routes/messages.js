@@ -7,6 +7,7 @@ const express = require('express');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { classifyNote } = require('../lib/crisis-filter');
+const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { NOTE_MAX_CHARS, noteLength, validateNoteLimit, tooLongToFilter } = require('../lib/note-limit');
 const { messagesAllowedSql } = require('../lib/notification-preferences');
 const { sendNotification } = require('./notifications');
@@ -173,6 +174,8 @@ router.post('/', auth, async (req, res) => {
   const filtered = tooBig ? [...content].slice(0, MESSAGE_HARD_MAX_CHARS).join('') : content;
   const crisisLevel = typeof filtered === 'string' ? classifyNote(filtered) : null;
   if (crisisLevel) {
+    // Crise pausa os avisos por 24 h (sem guardar o motivo; falha não quebra o envio).
+    await pausarAvisosPorCrise(db, req.user.userId);
     return res.status(200).json({
       sent: false,
       crisis: true,

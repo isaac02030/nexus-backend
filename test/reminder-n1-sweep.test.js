@@ -1,0 +1,94 @@
+// N1 (21/12): o sweep pela regra. Casos negados: sem opt-in (fica antes,
+// nos testes do sweep), dia difícil de hoje, teto de 3 por pessoa/dia,
+// missão de parar 1/dia, silêncio 22h-8h e a volta uma vez só.
+const { describe, test, mock, before, after, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const webpush = require('web-push');
+const { Pool } = require('pg');
+const { withAuthDb } = require('./helpers/auth-db');
+
+process.env.NODE_ENV = 'test';
+process.env.JWT_SECRET = 'teste-apenas-local';
+process.env.DATABASE_URL = 'postgres://127.0.0.1:5432/nexus_teste';
+
+const state = { dificilHoje: false, totalHoje: 0, jaVoltou: false, ultimaAtividade: null };
+const enviados = [];
+
+function normalize(sql) {
+  return String(sql).replace(/\s+/g, ' ').trim();
+}
+
+function handle(sql, params = []) {
+  const texto = normalize(sql);
+  if (/FROM push_subscriptions/i.test(texto)) return { rows: [{ endpoint: 'https://push.example.test/sub', p256dh: 'x', auth: 'y' }] };
+  if (/is_difficult = true/i.test(texto)) return { rows: state.dificilHoje ? [{ '?column?': 1 }] : [] };
+  if (/last_login_at/i.test(texto) && /GREATEST/i.test(texto)) return { rows: [{ ultima: state.ultimaAtividade }] };
+  if (/^SELECT COUNT\(\*\)::int AS n FROM notification_log/i.test(texto)) return { rows: [{ n: state.totalHoje }] };
+  if (/kind = 'volta'/i.test(texto)) return { rows: state.jaVoltou ? [{ '?column?': 1 }] : [] };
+  if (/^SELECT created_at FROM checkins/i.test(texto)) return { rows: [] };
+  if (/^SELECT kind FROM notification_log/i.test(texto)) return { rows: [] };
+  if (/^INSERT INTO notification_log/i.test(texto)) return { rows: [], rowCount: 1 };
+  return { rows: [], rowCount: 0 };
+}
+
+let notifications;
+describe('sweep pela regra', { concurrency: 1 }, () => {
+  before(() => {
+    mock.method(Pool.prototype, 'query', withAuthDb(async (sql, params) => handle(sql, params)));
+    mock.method(webpush, 'sendNotification', async (sub, payload) => { enviados.push(JSON.parse(payload)); });
+    notifications = require('../routes/notifications');
+  });
+  after(() => {
+    mock.restoreAll();
+  });
+  beforeEach(() => {
+    enviados.length = 0;
+    state.dificilHoje = false;
+    state.totalHoje = 0;
+    state.jaVoltou = false;
+    state.ultimaAtividade = null;
+  });
+
+  const participante = { id: 5, reminderTime: null, timezone: 'Europe/Lisbon' };
+  const missao = { id: 7, direction: 'mais', commitment_window: '' };
+
+  test('às 9h, envia o aviso neutro uma vez', async () => {
+    await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon');
+    assert.equal(enviados.length, 1);
+    assert.doesNotMatch(JSON.stringify(enviados[0]), /saúde|cigarro|missão|dias/i);
+  });
+
+  test('caso negado: silêncio às 22h ou depois', async () => {
+    await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T22:10:00Z'), 'Europe/Lisbon');
+    assert.equal(enviados.length, 0);
+  });
+
+  test('caso negado: dia difícil de hoje não recebe aviso', async () => {
+    state.dificilHoje = true;
+    await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon');
+    assert.equal(enviados.length, 0);
+  });
+
+  test('caso negado: teto de 3 por pessoa e dia', async () => {
+    state.totalHoje = 3;
+    await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon');
+    assert.equal(enviados.length, 0);
+  });
+
+  test('caso negado: missão de parar com 1 já enviado hoje', async () => {
+    state.totalHoje = 1;
+    await notifications.deliverRuleReminders(participante, { id: 8, direction: 'menos' }, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon');
+    assert.equal(enviados.length, 0);
+  });
+
+  test('7 dias sem abrir: uma volta, e nunca outra', async () => {
+    state.ultimaAtividade = '2026-12-13T09:00:00Z';
+    await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon');
+    assert.equal(enviados.length, 1);
+    assert.match(enviados[0].title, /continua aqui/);
+    enviados.length = 0;
+    state.jaVoltou = true;
+    await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon');
+    assert.equal(enviados.length, 0);
+  });
+});

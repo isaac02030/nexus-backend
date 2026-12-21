@@ -281,26 +281,31 @@ const TEXTO_VOLTA_TITULO = 'O Nexus continua aqui.';
 const TEXTO_VOLTA_CORPO = 'Sem culpa. Quando quiser voltar, é só abrir o app.';
 
 // Silêncio 22h-8h com a hora local conferida no envio; nenhum aviso em dia
-// difícil; quem some recebe menos (3 dias) ou uma única volta (7 dias).
+// difícil de HOJE; quem some recebe menos (3 dias) ou uma única volta (7 dias).
+// O teto de 3 por dia é por PESSOA (user_id + dia), não por missão.
 async function deliverRuleReminders(participant, mission, now, zone) {
   const dateKey = getLocalDateKey(now, zone);
   if (!dateKey) return;
   const partes = getZonedParts(now, zone);
   if (partes.hour >= 22 || partes.hour < 8) return;
 
+  // Dia difícil: só o dia local de hoje.
   const dificil = await db.query(
     `SELECT 1 FROM checkins
      WHERE mission_id = $1 AND user_id = $2 AND is_difficult = true
+       AND (created_at AT TIME ZONE $3)::date = $4::date
      LIMIT 1`,
-    [mission.id, participant.id]
+    [mission.id, participant.id, zone, dateKey]
   );
   if (dificil.rows.length > 0) return;
 
-  // Última atividade pelo que já existe (check-ins e avisos): sem coluna nova.
+  // Última atividade por abertura real (último login) ou check-in. NUNCA pelo
+  // notification_log: senão o aviso contaria como atividade e a regra 3/7 dias
+  // nunca dispararia.
   const atividade = await db.query(
     `SELECT GREATEST(
        COALESCE((SELECT MAX(created_at) FROM checkins WHERE user_id = $1), TIMESTAMPTZ 'epoch'),
-       COALESCE((SELECT MAX(created_at) FROM notification_log WHERE user_id = $1), TIMESTAMPTZ 'epoch')
+       COALESCE((SELECT (to_jsonb(u)->>'last_login_at')::timestamptz FROM users u WHERE u.id = $1), TIMESTAMPTZ 'epoch')
      ) AS ultima`,
     [participant.id]
   );
@@ -309,15 +314,27 @@ async function deliverRuleReminders(participant, mission, now, zone) {
   const regra = ruleReminderCount({ diasSemAbrir, direcao: mission.direction });
 
   if (regra.volta) {
+    // Uma vez só, para sempre: a própria linha 'volta' é a trava (dedupe).
     const jaVoltou = await db.query(
       `SELECT 1 FROM notification_log WHERE user_id = $1 AND kind = 'volta' LIMIT 1`,
       [participant.id]
     );
     if (jaVoltou.rows.length > 0) return;
     await sendNotification(participant.id, TEXTO_VOLTA_TITULO, TEXTO_VOLTA_CORPO);
-    await markReminderSent(participant.id, mission.id, 'volta');
+    await markReminderSent(participant.id, mission.id, 'volta', dateKey);
     return;
   }
+
+  // Teto por pessoa e dia (todas as missões contam).
+  const enviadosHoje = await db.query(
+    `SELECT COUNT(*)::int AS n FROM notification_log
+     WHERE user_id = $1 AND sent_on = $2::date`,
+    [participant.id, dateKey]
+  );
+  const totalHoje = enviadosHoje.rows[0] ? Number(enviadosHoje.rows[0].n) : 0;
+  if (totalHoje >= 3) return;
+  // Missão de parar: 1 por dia, contando tudo o que já saiu hoje.
+  if (String(mission.direction || '').toLowerCase() === 'menos' && totalHoje >= 1) return;
 
   const habito = await db.query(
     `SELECT created_at FROM checkins WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1`,
@@ -567,4 +584,4 @@ if (process.env.NODE_ENV !== 'test') {
   startReminderScheduler();
 }
 
-module.exports = { router, sendNotification, runReminderSweep, runMissionContextSweep, stopReminderScheduler, buildReminderCopy };
+module.exports = { router, sendNotification, runReminderSweep, runMissionContextSweep, stopReminderScheduler, buildReminderCopy, deliverRuleReminders };

@@ -24,7 +24,12 @@ const {
   getDueReminders,
   getLocalDateKey,
   isMissionDayOpen,
-  resolveReminderSettings
+  resolveReminderSettings,
+  MS_PER_DAY,
+  buildSlotsByRule,
+  getZonedParts,
+  isInSlotWindow,
+  ruleReminderCount
 } = require('../lib/reminder-schedule');
 const { missionDayContextFor, splitDoneDays } = require('../lib/mission-days');
 const { allowedSqlFor, remindersAllowedSql } = require('../lib/notification-preferences');
@@ -268,9 +273,89 @@ async function sentReminderKinds(userId, missionId, sentOn) {
   return result.rows.map(row => row.kind);
 }
 
+// N1 (21/12): avisos escolhidos pela regra. Texto neutro PROVISÓRIO (sem saúde,
+// missão, dias ou falhas): a Lanterna aprova antes do PR 4.
+const TEXTO_NEUTRO_TITULO = 'Um lembrete do Nexus.';
+const TEXTO_NEUTRO_CORPO = 'Seu combinado de hoje continua aberto. Registre quando puder.';
+const TEXTO_VOLTA_TITULO = 'O Nexus continua aqui.';
+const TEXTO_VOLTA_CORPO = 'Sem culpa. Quando quiser voltar, é só abrir o app.';
+
+// Silêncio 22h-8h com a hora local conferida no envio; nenhum aviso em dia
+// difícil; quem some recebe menos (3 dias) ou uma única volta (7 dias).
+async function deliverRuleReminders(participant, mission, now, zone) {
+  const dateKey = getLocalDateKey(now, zone);
+  if (!dateKey) return;
+  const partes = getZonedParts(now, zone);
+  if (partes.hour >= 22 || partes.hour < 8) return;
+
+  const dificil = await db.query(
+    `SELECT 1 FROM checkins
+     WHERE mission_id = $1 AND user_id = $2 AND is_difficult = true
+     LIMIT 1`,
+    [mission.id, participant.id]
+  );
+  if (dificil.rows.length > 0) return;
+
+  // Última atividade pelo que já existe (check-ins e avisos): sem coluna nova.
+  const atividade = await db.query(
+    `SELECT GREATEST(
+       COALESCE((SELECT MAX(created_at) FROM checkins WHERE user_id = $1), TIMESTAMPTZ 'epoch'),
+       COALESCE((SELECT MAX(created_at) FROM notification_log WHERE user_id = $1), TIMESTAMPTZ 'epoch')
+     ) AS ultima`,
+    [participant.id]
+  );
+  const ultima = atividade.rows[0] && atividade.rows[0].ultima ? new Date(atividade.rows[0].ultima) : null;
+  const diasSemAbrir = ultima ? Math.floor((now.getTime() - ultima.getTime()) / MS_PER_DAY) : 0;
+  const regra = ruleReminderCount({ diasSemAbrir, direcao: mission.direction });
+
+  if (regra.volta) {
+    const jaVoltou = await db.query(
+      `SELECT 1 FROM notification_log WHERE user_id = $1 AND kind = 'volta' LIMIT 1`,
+      [participant.id]
+    );
+    if (jaVoltou.rows.length > 0) return;
+    await sendNotification(participant.id, TEXTO_VOLTA_TITULO, TEXTO_VOLTA_CORPO);
+    await markReminderSent(participant.id, mission.id, 'volta');
+    return;
+  }
+
+  const habito = await db.query(
+    `SELECT created_at FROM checkins WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    [participant.id]
+  );
+  let horarioHabitual = '';
+  if (habito.rows[0] && habito.rows[0].created_at) {
+    const h = getZonedParts(new Date(habito.rows[0].created_at), zone);
+    horarioHabitual = String(h.hour).padStart(2, '0') + ':' + String(h.minute).padStart(2, '0');
+  }
+
+  const jaEnviados = await sentReminderKinds(participant.id, mission.id, dateKey);
+  const slots = buildSlotsByRule({
+    userId: participant.id,
+    dateKey,
+    quantos: regra.quantos,
+    horarioAntigo: participant.reminderTime,
+    horarioHabitual,
+    janelaDoContrato: mission.commitment_window || ''
+  });
+  const minutosAgora = partes.hour * 60 + partes.minute;
+  for (const slot of slots) {
+    if (jaEnviados.includes(slot.slot)) continue;
+    if (!isInSlotWindow(minutosAgora, slot.minutes)) continue;
+    await sendNotification(participant.id, TEXTO_NEUTRO_TITULO, TEXTO_NEUTRO_CORPO);
+    await markReminderSent(participant.id, mission.id, slot.slot, dateKey);
+    return;
+  }
+}
+
 async function deliverDueReminders(participant, mission, now, dayNumber, todayDone, yesterdayDone, isMissionDay = () => true) {
   const settings = resolveReminderSettings(participant.reminderTime, participant.timezone);
   if (settings.mode === 'invalid') return;
+
+  if (settings.mode === 'regra') {
+    await deliverRuleReminders(participant, mission, now, settings.zone);
+    return;
+  }
 
   // Ontem livre nao e falta: o aviso de recuperacao ("Ontem ficou sem registro") so sai
   // quando ontem era dia da missao.
@@ -342,6 +427,8 @@ async function runReminderSweep(now = new Date()) {
         to_jsonb(m) -> 'mission_weekdays' AS mission_weekdays,
         m.user_id,
         m.partner_id,
+        m.direction,
+        m.commitment_window,
         to_char(u1.reminder_time, 'HH24:MI') AS user_reminder_time,
         u1.timezone AS user_timezone,
         ${remindersAllowedSql('u1')} AS user_reminders_on,

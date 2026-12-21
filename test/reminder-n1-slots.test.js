@@ -69,4 +69,22 @@ describe('N1: slots por regra', () => {
       }
     }
   });
+
+  test('quem some: 3 dias 1/dia, 7 dias só a mensagem de volta', () => {
+    const { ruleReminderCount } = require('../lib/reminder-schedule');
+    assert.deepEqual(ruleReminderCount({ diasSemAbrir: 0 }), { volta: false, quantos: 3 });
+    assert.deepEqual(ruleReminderCount({ diasSemAbrir: 0, direcao: 'menos' }), { volta: false, quantos: 1 });
+    assert.deepEqual(ruleReminderCount({ diasSemAbrir: 3 }), { volta: false, quantos: 1 });
+    assert.deepEqual(ruleReminderCount({ diasSemAbrir: 3, direcao: 'menos' }), { volta: false, quantos: 1 });
+    assert.deepEqual(ruleReminderCount({ diasSemAbrir: 7 }), { volta: true, quantos: 0 });
+    assert.deepEqual(ruleReminderCount({ diasSemAbrir: 30 }), { volta: true, quantos: 0 });
+  });
+
+  test('fuso sem horário vai ao modo da regra; sem fuso fica no legado', () => {
+    const { resolveReminderSettings } = require('../lib/reminder-schedule');
+    assert.equal(resolveReminderSettings(null, 'Europe/Lisbon').mode, 'regra');
+    assert.equal(resolveReminderSettings(null, null).mode, 'legacy');
+    assert.equal(resolveReminderSettings('20:00', 'Europe/Lisbon').mode, 'chosen');
+    assert.equal(resolveReminderSettings('20:00', 'Fuso/Inventado').mode, 'invalid');
+  });
 });

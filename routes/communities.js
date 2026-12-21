@@ -7,6 +7,7 @@ const express  = require('express');
 const { db } = require('../lib/db');
 const auth     = require('../middleware/auth');
 const { classifyNote } = require('../lib/crisis-filter');
+const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 // Posts e comentários: o filtro de crise de sempre + a lista de transtorno
 // alimentar (decisão de 27/11, revisão do profissional em 02/12).
 const { checkCommunityText, crisisResponseFields, noticeResponseFields } = require('../lib/eating-filter');
@@ -1212,6 +1213,7 @@ router.post('/:slug/posts', auth, async (req, res) => {
   // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
   if (tooLongToFilter(content)) return res.status(400).json({ error: POST_TOO_LONG_MESSAGE });
   const crisisCheck = typeof content === 'string' ? checkCommunityText(content) : null;
+  if (crisisCheck) await pausarAvisosPorCrise(db, req.user.userId);
   if (crisisCheck && crisisCheck.level === 'aviso') {
     return res.status(200).json({ posted: false, ...noticeResponseFields() });
   }
@@ -1593,6 +1595,7 @@ router.post('/:slug/posts/:postId/comments', auth, async (req, res) => {
   // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
   if (tooLongToFilter(content)) return res.status(400).json({ error: COMMENT_TOO_LONG_MESSAGE });
   const crisisCheck = typeof content === 'string' ? checkCommunityText(content) : null;
+  if (crisisCheck) await pausarAvisosPorCrise(db, req.user.userId);
   if (crisisCheck && crisisCheck.level === 'aviso') {
     return res.status(200).json({ commented: false, ...noticeResponseFields() });
   }

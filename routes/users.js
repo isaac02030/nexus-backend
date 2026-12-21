@@ -7,7 +7,7 @@ const express  = require('express');
 const bcrypt   = require('bcryptjs');
 const jwt      = require('jsonwebtoken');
 const { db } = require('../lib/db');
-const { validateReminderPayload } = require('../lib/reminder-schedule');
+const { validateReminderPayload, deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { checkAdult } = require('../lib/adult-age');
 const { deleteAccountData } = require('../lib/account-deletion');
 const { isAdmin } = require('../lib/admin');
@@ -290,16 +290,27 @@ router.get('/me', auth, async (req, res) => {
 
 router.get('/me/reminder', auth, async (req, res) => {
   try {
-    const result = await db.query(
+    /* N1 (21/12): o fuso do aparelho (x-timezone) é gravado quando ainda não
+       há nenhum. Fuso inválido não grava; o que já está guardado não muda. */
+    const doAparelho = deviceTimezoneFromRequest(req);
+    const atual = await db.query(
       `SELECT to_char(reminder_time, 'HH24:MI') AS reminder_time, timezone
        FROM users
        WHERE id = $1`,
       [req.user.userId]
     );
-
-    const user = result.rows[0];
+    let user = atual.rows[0];
     if (!user) {
       return res.status(404).json({ error: 'Utilizador nao encontrado.' });
+    }
+    if (doAparelho && !user.timezone) {
+      const gravado = await db.query(
+        `UPDATE users SET timezone = $1, updated_at = NOW()
+         WHERE id = $2 AND timezone IS NULL
+         RETURNING to_char(reminder_time, 'HH24:MI') AS reminder_time, timezone`,
+        [doAparelho, req.user.userId]
+      );
+      if (gravado.rows[0]) user = gravado.rows[0];
     }
 
     res.json({

@@ -204,7 +204,7 @@ test('sem missao ativa nao ha lembrete', () => {
   assert.deepEqual(due, []);
 });
 
-test('sem reminder_time o comportamento antigo permanece', () => {
+test('sem reminder_time e sem fuso o comportamento antigo permanece', () => {
   function legacy(hour, extra = {}) {
     return dueSlots({
       now: new Date(2026, 10, 18, hour, 10, 0),
@@ -223,13 +223,14 @@ test('sem reminder_time o comportamento antigo permanece', () => {
   assert.deepEqual(legacy(22), []);
   assert.deepEqual(legacy(13, { checkedInToday: true }), []);
   assert.deepEqual(legacy(13, { alreadySent: ['midday_nudge'] }), []);
-  assert.equal(legacy(13, { timezone: 'America/Sao_Paulo' })[0].slot, 'midday_nudge');
   assert.equal(legacy(13)[0].legacy, true);
   assert.equal(legacy(13)[0].countsTowardChatLimit, false);
 });
 
 test('horario escolhido invalido nao volta para a janela antiga', () => {
-  assert.deepEqual(resolveReminderSettings(null, 'Europe/Lisbon'), { mode: 'legacy' });
+  /* N1 (21/12): fuso sem horario vai ao modo da regra; sem fuso fica no legado. */
+  assert.deepEqual(resolveReminderSettings(null, 'Europe/Lisbon'), { mode: 'regra', zone: 'Europe/Lisbon' });
+  assert.deepEqual(resolveReminderSettings(null, null), { mode: 'legacy' });
   assert.deepEqual(resolveReminderSettings('09:05:00', ' Europe/Lisbon '), {
     mode: 'chosen',
     clock: '09:05',

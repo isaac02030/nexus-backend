@@ -38,6 +38,14 @@ function handleQuery(sql, params = []) {
     return { rows: [{ reminder_time: user.reminder_time, timezone: user.timezone }] };
   }
 
+  if (/^UPDATE users SET timezone = \$1/i.test(text)) {
+    const userId = Number(params[1]);
+    const user = reminders.get(userId);
+    if (!user || user.timezone) return { rows: [] };
+    user.timezone = params[0];
+    return { rows: [{ reminder_time: user.reminder_time, timezone: user.timezone }] };
+  }
+
   if (/^UPDATE users/i.test(text) && /reminder_time/i.test(text)) {
     const userId = Number(params[2]);
     const user = reminders.get(userId);
@@ -65,12 +73,13 @@ function resetReminders() {
 let server;
 let baseUrl;
 
-async function request(method, path, { token, body } = {}) {
+async function request(method, path, { token, body, headers } = {}) {
   const response = await fetch(`${baseUrl}${path}`, {
     method,
     headers: {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(body == null ? {} : { 'Content-Type': 'application/json' })
+      ...(body == null ? {} : { 'Content-Type': 'application/json' }),
+      ...(headers || {})
     },
     body: body == null ? undefined : JSON.stringify(body)
   });
@@ -146,5 +155,19 @@ describe('lembrete da propria pessoa', { concurrency: 1 }, () => {
     assert.deepEqual(updates, []);
     assert.deepEqual(mine.body, { reminder_time: '08:30', timezone: 'America/Sao_Paulo' });
     assert.deepEqual(other.body, { reminder_time: '07:15', timezone: 'Europe/Lisbon' });
+  });
+
+  test('grava o fuso do aparelho (x-timezone) só quando não há nenhum', async () => {
+    resetReminders();
+
+    const com = await request('GET', '/api/users/me/reminder', { token: tokenFor(1), headers: { 'x-timezone': 'America/Sao_Paulo' } });
+    assert.equal(com.body.timezone, 'America/Sao_Paulo');
+
+    const ja = await request('GET', '/api/users/me/reminder', { token: tokenFor(2), headers: { 'x-timezone': 'Asia/Tokyo' } });
+    assert.equal(ja.body.timezone, 'Europe/Lisbon');
+
+    resetReminders();
+    const invalido = await request('GET', '/api/users/me/reminder', { token: tokenFor(1), headers: { 'x-timezone': 'Fuso/Inventado' } });
+    assert.equal(invalido.body.timezone, null);
   });
 });

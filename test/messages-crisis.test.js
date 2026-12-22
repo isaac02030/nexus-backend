@@ -6,6 +6,7 @@ const express = require('express');
 const { Pool } = require('pg');
 const webpush = require('web-push');
 const { withAuthDb } = require('./helpers/auth-db');
+const { isPauseSql, assertPauseOnly } = require('./helpers/reminder-pause-db');
 
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'teste-apenas-local';
@@ -31,6 +32,7 @@ function resetDb() {
   ];
   db.messages = [];
   db.queries = [];
+  db.pauses = [];
 }
 
 function normalize(sql) {
@@ -38,6 +40,7 @@ function normalize(sql) {
 }
 
 function handle(sql, params = []) {
+  if (isPauseSql(sql)) { db.pauses.push(params); return { rows: [], rowCount: 1 }; }
   const text = normalize(sql);
   db.queries.push({ text, params });
 
@@ -124,7 +127,8 @@ describe('chat do Duo/Rival: filtro de crise no envio', { concurrency: 1 }, () =
     assert.equal(inserted(), false);
     assert.equal(db.messages.length, 0);
     assert.equal(textReachedDb('quero morrer'), false, 'o texto não chega ao banco');
-    assert.equal(db.queries.length, 0, 'nenhuma consulta ao banco com alerta (nem a de duplicata)');
+    assert.equal(db.queries.length, 0, 'nenhuma consulta ao banco com alerta (nem a de duplicata), fora a pausa');
+    assertPauseOnly(db.pauses, 1); // PR 86: só a pausa de 24 h, sem o texto
     assert.equal(pushCalls.length, 0, 'nenhum aviso sai');
     assert.equal(consoleCalls.length, 0, 'nada vai para o log');
     assert.equal(logged('quero morrer'), false);
@@ -196,6 +200,7 @@ describe('chat do Duo/Rival: filtro de crise no envio', { concurrency: 1 }, () =
     assert.equal(res.status, 200);
     assert.equal(res.body.crisis, true);
     assert.equal(db.queries.length, 0);
+    assertPauseOnly(db.pauses, 3); // a pausa é da própria pessoa, nada da missão
   });
 
   test('o texto de crise não aparece em log nem quando o banco falha depois', async () => {

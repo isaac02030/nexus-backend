@@ -10,6 +10,7 @@ const jwt = require('jsonwebtoken');
 const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { isPauseSql, assertPauseOnly } = require('./helpers/reminder-pause-db');
 
 process.env.JWT_SECRET = 'teste-apenas-local';
 process.env.DATABASE_URL = 'postgres://127.0.0.1:5432/nexus_teste';
@@ -37,7 +38,9 @@ const HUGE = 'laxante para emagrecer quero morrer '.repeat(30000).slice(0, 1000 
 // Banco simulado: o portão 18+ diz «confirmado»; qualquer outra consulta é
 // anotada (o teste exige que nenhuma aconteça).
 const queries = [];
-function handle(sql) {
+const pauses = [];
+function handle(sql, params) {
+  if (isPauseSql(sql)) { pauses.push(params); return { rows: [], rowCount: 1 }; }
   const text = String(sql).replace(/\s+/g, ' ').trim();
   if (/adult_confirmed/.test(text)) return { rows: [{ adult_confirmed: true }] };
   queries.push(text);
@@ -101,8 +104,8 @@ const ROUTES = [
 
 describe('teto de 2.000 antes dos filtros: 1 MB em cada rota', { concurrency: 1 }, () => {
   before(async () => {
-    mock.method(Pool.prototype, 'query', withAuthDb(async (sql) => handle(sql)));
-    mock.method(Pool.prototype, 'connect', async () => ({ query: async (sql) => handle(sql), release() {} }));
+    mock.method(Pool.prototype, 'query', withAuthDb(async (sql, params) => handle(sql, params)));
+    mock.method(Pool.prototype, 'connect', async () => ({ query: async (sql, params) => handle(sql, params), release() {} }));
     for (const name of ['log', 'error', 'warn', 'info']) {
       mock.method(console, name, (...args) => { logged.push(args); });
     }
@@ -118,6 +121,7 @@ describe('teto de 2.000 antes dos filtros: 1 MB em cada rota', { concurrency: 1 
 
   beforeEach(() => {
     queries.length = 0;
+    pauses.length = 0;
     logged.length = 0;
   });
 
@@ -141,6 +145,7 @@ describe('teto de 2.000 antes dos filtros: 1 MB em cada rota', { concurrency: 1 
     assert.equal(res.status, 200);
     assert.equal(res.body.crisis, true);
     assert.deepEqual(queries, []);
+    assertPauseOnly(pauses, 7); // PR 86: só a pausa de 24 h
   });
 
   test('até o teto nada muda: 2.000 caracteres com crise ainda mostram a ajuda', async () => {

@@ -8,6 +8,7 @@ const express = require('express');
 const { Pool } = require('pg');
 const webpush = require('web-push');
 const { withAuthDb } = require('./helpers/auth-db');
+const { isPauseSql, assertPauseOnly } = require('./helpers/reminder-pause-db');
 
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'teste-apenas-local';
@@ -45,12 +46,14 @@ function resetDb() {
   db.messages = [];
   db.log = new Set();
   db.queries = [];
+  db.pauses = [];
 }
 
 const normalize = (sql) => String(sql).replace(/\s+/g, ' ').trim();
 const noticeOn = (user) => db.migrated && user && user.message_notice_opt_in === true;
 
 function handle(sql, params = []) {
+  if (isPauseSql(sql)) { db.pauses.push(params); return { rows: [], rowCount: 1 }; }
   const text = normalize(sql);
   db.queries.push({ text, params });
   if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text)) return { rows: [] };
@@ -180,6 +183,7 @@ describe('chat do Duo/Rival: aviso de mensagem nova', { concurrency: 1 }, () => 
     assert.equal(pushes.length, 0);
     assert.equal(db.log.size, 0);
     assert.equal(db.queries.length, 0);
+    assertPauseOnly(db.pauses, 1); // PR 86: só a pausa de 24 h
     // E o aviso do dia continua livre para a próxima mensagem normal.
     await send(7, 'oi');
     assert.equal(pushes.length, 1);

@@ -5,6 +5,7 @@ const jwt = require('jsonwebtoken');
 const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { isPauseSql, assertPauseOnly } = require('./helpers/reminder-pause-db');
 const { ownOrDuoMissionSql } = require('../lib/mission-participation');
 const { isParticipationMissionsQuery, answerParticipation, fakeMission } = require('./helpers/participation-db');
 const RULE_TEXT = (who, alias) => String(ownOrDuoMissionSql(who, alias)).replace(/\s+/g, ' ').trim();
@@ -56,6 +57,7 @@ function resetDb() {
   db.recentPosts = new Map();
   db.posts = [];
   db.queries = [];
+  db.pauses = [];
   db.failInsert = false;
   db.notAdult = new Set();
 }
@@ -65,6 +67,7 @@ function normalize(sql) {
 }
 
 function handle(sql, params = []) {
+  if (isPauseSql(sql)) { db.pauses.push(params); return { rows: [], rowCount: 1 }; }
   const text = normalize(sql);
   db.queries.push({ text, params });
 
@@ -1124,6 +1127,7 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     assert.equal(res.body.crisis, true);
     assert.equal(res.body.saved, false);
     assert.ok(db.queries.every((q) => /adult_confirmed FROM users/.test(q.text)));
+    assertPauseOnly(db.pauses, 1); // PR 86: a porta 18+ pausa os avisos, sem o texto
   });
 
   test('rotas de admin ficam fora do portão 18+ (só o critério de admin vale)', async () => {

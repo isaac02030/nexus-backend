@@ -20,6 +20,7 @@ const {
 } = require('../lib/community-access');
 const { MERIT_RULE, meritCountSql, meritConditionSql, titleFor, nextTitle } = require('../lib/merit');
 const { ownOrDuoMissionSql } = require('../lib/mission-participation');
+const { andNotBlocked, blockedEitherWay, activePairBetween } = require('../lib/community-blocks');
 // A regra da denúncia é lida no módulo a cada pedido (os testes trocam).
 const participationRules = require('../lib/community-participation');
 const { participationOf, participationFor, participationLockedBody } = participationRules;
@@ -44,6 +45,13 @@ const router   = express.Router();
 // caracteres reais) e no máximo 3 posts por pessoa a cada 24 horas,
 // somando todas as comunidades.
 const POST_MAX_CHARS = NOTE_MAX_CHARS;
+// Bloquear pessoa (PR 0, 22/12). Resposta neutra: não diz se já havia bloqueio.
+const BLOCK_DONE_MESSAGE = 'Pronto. Você não vai mais ver o que essa pessoa publica, e ela não vai ver o que você publica. Para desfazer, vá em Ajustes, Pessoas bloqueadas.';
+const BLOCK_OWN_MESSAGE = 'Este conteúdo é seu. Não dá para bloquear a si mesmo.';
+const BLOCK_NOT_FOUND_MESSAGE = 'Não encontramos este conteúdo. Ele pode ter sido removido.';
+const BLOCK_ACTIVE_PAIR_MESSAGE = 'Vocês estão numa missão juntos. Para bloquear, use «Bloquear» no chat da missão: isso encerra a dupla e o outro lado fica sabendo que acabou.';
+const BLOCK_UNAVAILABLE_MESSAGE = 'Ainda não dá para bloquear pessoas. Tente de novo mais tarde.';
+const BLOCK_ERROR_MESSAGE = 'Não foi possível bloquear agora. Tente de novo daqui a pouco.';
 const POSTS_PER_DAY = 3;
 
 const POST_CRISIS_MESSAGE = 'Seu post não foi publicado. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
@@ -781,6 +789,7 @@ router.get('/:slug', auth, async (req, res) => {
          JOIN users u ON cp.user_id = u.id
          WHERE cp.community_id = $1
            AND ((to_jsonb(cp) ->> 'hidden_at') IS NULL OR cp.user_id = $2)
+           ${await andNotBlocked(db, 'cp.user_id', '$2')}
          ORDER BY cp.created_at DESC
          LIMIT 20`,
         [community.id, userId]
@@ -906,6 +915,7 @@ router.get('/:slug/posts', auth, async (req, res) => {
        JOIN users u ON cp.user_id = u.id
        WHERE cp.community_id = $1
          AND ((to_jsonb(cp) ->> 'hidden_at') IS NULL OR cp.user_id = $2)
+         ${await andNotBlocked(db, 'cp.user_id', '$2')}
          AND ($3::timestamp IS NULL OR (cp.created_at, cp.id) < ($3::timestamp, $4::int))
        ORDER BY cp.created_at DESC, cp.id DESC
        LIMIT $5`,
@@ -949,6 +959,7 @@ router.get('/:slug/highlights', auth, async (req, res) => {
          ON s.post_id = cp.id AND s.created_at > NOW() - ($3::int * INTERVAL '1 day')
        WHERE cp.community_id = $1
          AND (to_jsonb(cp) ->> 'hidden_at') IS NULL
+         ${await andNotBlocked(db, 'cp.user_id', '$2')}
        GROUP BY cp.id, u.username
        ORDER BY week_supports DESC, cp.created_at DESC, cp.id DESC
        LIMIT $4`,
@@ -985,7 +996,8 @@ async function supportTarget(req, res) {
     [postId, community.id]
   );
   const post = postRes.rows[0];
-  if (!post || post.hidden) {
+  // Bloqueio (qualquer sentido): o post não existe para quem pede.
+  if (!post || post.hidden || await blockedEitherWay(db, req.user.userId, post.user_id)) {
     res.status(404).json({ error: REPORT_POST_NOT_FOUND_MESSAGE });
     return null;
   }
@@ -1548,7 +1560,8 @@ async function commentPostTarget(req, res) {
     [postId, community.id]
   );
   const post = postRes.rows[0];
-  if (!post || post.hidden) {
+  // Bloqueio (qualquer sentido): o post por link some, e não dá para comentar.
+  if (!post || post.hidden || await blockedEitherWay(db, req.user.userId, post.user_id)) {
     res.status(404).json({ error: COMMENT_POST_NOT_FOUND_MESSAGE });
     return null;
   }
@@ -1572,6 +1585,7 @@ router.get('/:slug/posts/:postId/comments', auth, async (req, res) => {
        JOIN users u ON cc.user_id = u.id
        WHERE cc.post_id = $1
          AND ((to_jsonb(cc) ->> 'hidden_at') IS NULL OR cc.user_id = $2)
+         ${await andNotBlocked(db, 'cc.user_id', '$2')}
        ORDER BY cc.created_at ASC, cc.id ASC
        LIMIT $3`,
       [target.post.id, req.user.userId, COMMENTS_MAX_SHOWN]
@@ -1861,14 +1875,20 @@ async function commentSupportTarget(req, res) {
     return null;
   }
   const result = await db.query(
-    `SELECT cc.id, cc.user_id, (to_jsonb(cc) ->> 'hidden_at') IS NOT NULL AS hidden
+    `SELECT cc.id, cc.user_id, cp.user_id AS post_author_id,
+            (to_jsonb(cc) ->> 'hidden_at') IS NOT NULL AS hidden
      FROM community_comments cc
      JOIN community_posts cp ON cp.id = cc.post_id
      WHERE cc.id = $1 AND cp.id = $2 AND cp.community_id = $3`,
     [commentId, postId, community.id]
   );
-  const comment = result.rows[0];
-  if (!comment || comment.hidden) {
+  const found = result.rows[0];
+  const { post_author_id: postAuthorId, ...comment } = found || {};
+  // Bloqueio com quem comentou ou com o dono do post: o comentário não existe
+  // para quem pede.
+  if (!found || comment.hidden
+    || await blockedEitherWay(db, req.user.userId, comment.user_id)
+    || await blockedEitherWay(db, req.user.userId, postAuthorId)) {
     res.status(404).json({ error: COMMENT_NOT_FOUND_MESSAGE });
     return null;
   }
@@ -1928,6 +1948,79 @@ router.delete('/:slug/posts/:postId/comments/:commentId/support', auth, async (r
   } catch (err) {
     if (isMissingSchema(err)) return res.status(503).json({ error: COMMENT_UNAVAILABLE_MESSAGE, code: 'unavailable' });
     res.status(500).json({ error: COMMENT_SERVER_ERROR_MESSAGE });
+  }
+});
+
+// ============================================
+// BLOQUEAR PESSOA (PR 0, 22/12; user_blocks, migração 011)
+// POST /api/communities/:slug/posts/:postId/block
+// POST /api/communities/:slug/posts/:postId/comments/:commentId/block
+//
+// O site manda o id do post ou do comentário, nunca o user_id: o servidor
+// acha o autor. Resposta neutra (não diz se já havia bloqueio). Vale nos
+// dois sentidos: nenhum dos dois vê, apoia ou comenta o conteúdo do outro.
+// Não encerra Duo/Rival: se os dois estão num par ativo, recusa (409) e
+// manda ao «Bloquear» do chat, que encerra o par às claras. Desbloquear:
+// GET/DELETE /api/users/me/blocks (Ajustes). Antes da 011: 503 calmo.
+// ============================================
+async function blockAuthor(req, res, authorId) {
+  const userId = Number(req.user.userId);
+  if (authorId == null) return res.status(404).json({ error: BLOCK_NOT_FOUND_MESSAGE, code: 'not_found' });
+  if (Number(authorId) === userId) return res.status(400).json({ error: BLOCK_OWN_MESSAGE, code: 'own_content' });
+  if (await activePairBetween(db, userId, authorId)) {
+    return res.status(409).json({ error: BLOCK_ACTIVE_PAIR_MESSAGE, code: 'active_pair' });
+  }
+  await db.query(
+    `INSERT INTO user_blocks (blocker_id, blocked_id)
+     VALUES ($1, $2)
+     ON CONFLICT (blocker_id, blocked_id) DO NOTHING`,
+    [userId, Number(authorId)]
+  );
+  return res.json({ blocked: true, message: BLOCK_DONE_MESSAGE });
+}
+
+function blockFailed(res, err) {
+  // Sem log: nada do pedido vai para o console.
+  if (isMissingSchema(err)) return res.status(503).json({ error: BLOCK_UNAVAILABLE_MESSAGE, code: 'unavailable' });
+  return res.status(500).json({ error: BLOCK_ERROR_MESSAGE });
+}
+
+router.post('/:slug/posts/:postId/block', auth, async (req, res) => {
+  const postId = parsePostId(req.params.postId);
+  if (!postId) return res.status(404).json({ error: BLOCK_NOT_FOUND_MESSAGE, code: 'not_found' });
+  try {
+    // Post escondido só o autor vê: para os outros, não existe.
+    const result = await db.query(
+      `SELECT cp.user_id
+       FROM community_posts cp
+       JOIN communities c ON c.id = cp.community_id
+       WHERE cp.id = $1 AND c.slug = $2
+         AND ((to_jsonb(cp) ->> 'hidden_at') IS NULL OR cp.user_id = $3)`,
+      [postId, req.params.slug, req.user.userId]
+    );
+    return await blockAuthor(req, res, result.rows[0] ? result.rows[0].user_id : null);
+  } catch (err) {
+    return blockFailed(res, err);
+  }
+});
+
+router.post('/:slug/posts/:postId/comments/:commentId/block', auth, async (req, res) => {
+  const postId = parsePostId(req.params.postId);
+  const commentId = parsePostId(req.params.commentId);
+  if (!postId || !commentId) return res.status(404).json({ error: BLOCK_NOT_FOUND_MESSAGE, code: 'not_found' });
+  try {
+    const result = await db.query(
+      `SELECT cc.user_id
+       FROM community_comments cc
+       JOIN community_posts cp ON cp.id = cc.post_id
+       JOIN communities c ON c.id = cp.community_id
+       WHERE cc.id = $1 AND cp.id = $2 AND c.slug = $3
+         AND ((to_jsonb(cc) ->> 'hidden_at') IS NULL OR cc.user_id = $4)`,
+      [commentId, postId, req.params.slug, req.user.userId]
+    );
+    return await blockAuthor(req, res, result.rows[0] ? result.rows[0].user_id : null);
+  } catch (err) {
+    return blockFailed(res, err);
   }
 });
 

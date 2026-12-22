@@ -295,7 +295,8 @@ describe('apoios, destaques e lista', { concurrency: 1 }, () => {
     await call('POST', '/api/communities/foco/posts/10/support');
     const own = db.queries.filter((q) => !/adult_confirmed|FROM users WHERE id = \$1 LIMIT 1|SELECT 1 FROM users/i.test(q.text));
     for (const q of own) {
-      assert.match(q.text, /communities|community_posts|community_post_supports|FROM missions m|reminder_time/, q.text);
+      // to_regclass/user_blocks: a conferência de bloqueio (PR 0), só leitura.
+      assert.match(q.text, /communities|community_posts|community_post_supports|FROM missions m|reminder_time|user_blocks/, q.text);
       assert.doesNotMatch(q.text, /ledger|coin|points|score/i, q.text);
       if (/^(INSERT|UPDATE|DELETE)/i.test(q.text)) assert.match(q.text, /community_post_supports/, q.text);
     }

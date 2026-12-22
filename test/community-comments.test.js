@@ -222,12 +222,13 @@ function handle(sql, params = []) {
   }
 
   // Comentário que pode receber apoio.
-  if (/^SELECT cc\.id, cc\.user_id, \(to_jsonb\(cc\) ->> 'hidden_at'\) IS NOT NULL AS hidden FROM community_comments cc JOIN community_posts cp/i.test(text)) {
+  // (PR 0, 22/12: também o dono do post, para conferir bloqueio.)
+  if (/^SELECT cc\.id, cc\.user_id, cp\.user_id AS post_author_id, \(to_jsonb\(cc\) ->> 'hidden_at'\) IS NOT NULL AS hidden FROM community_comments cc JOIN community_posts cp/i.test(text)) {
     maybeMissing(text);
     const c = db.comments.find((item) => item.id === Number(params[0])
       && item.post_id === Number(params[1]));
     if (!c || c.hidden_at) return { rows: [] };
-    return { rows: [{ id: c.id, user_id: c.user_id, hidden: false }] };
+    return { rows: [{ id: c.id, user_id: c.user_id, post_author_id: null, hidden: false }] };
   }
 
   if (/^INSERT INTO community_comment_supports/i.test(text)) {

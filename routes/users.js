@@ -355,7 +355,8 @@ router.put('/me/reminder', auth, async (req, res) => {
 
 // ============================================
 // PAUSA DOS AVISOS POR 24 H (N1 PR 2, 21/12)
-// POST   /api/users/me/reminders/pause   -> pausa 24 h
+// POST   /api/users/me/reminders/pause   -> pausa todos os avisos por 24 h
+//        (GREATEST: nunca encurta uma pausa maior já gravada)
 // DELETE /api/users/me/reminders/pause   -> retoma
 // Só a própria pessoa (o id vem do token, nunca do corpo).
 // A coluna vem da migração 027: sem ela, 503 calmo.
@@ -364,7 +365,7 @@ router.post('/me/reminders/pause', auth, async (req, res) => {
   const userId = req.user.userId;
   try {
     const r = await db.query(
-      `UPDATE users SET reminders_paused_until = NOW() + make_interval(hours => $2)
+      `UPDATE users SET reminders_paused_until = GREATEST(coalesce(reminders_paused_until, NOW()), NOW() + make_interval(hours => $2))
        WHERE id = $1
        RETURNING reminders_paused_until`,
       [userId, PAUSA_HORAS]

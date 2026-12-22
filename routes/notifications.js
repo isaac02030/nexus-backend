@@ -149,9 +149,14 @@ router.delete('/subscribe', auth, async (req, res) => {
 });
 
 // kind: 'mission' (lembretes da missão, o padrão) ou 'news' (novidades).
+// Em pausa (users.reminders_paused_until no futuro), nada sai.
 // O banco só devolve as inscrições se a pessoa escolheu receber esse tipo:
 // sem o sim, nada sai. Devolve quantos envios foram tentados.
 async function sendNotification(userId, title, body, url = '/nexus/nexus-dashboard.html', { kind = 'mission' } = {}) {
+  // Pausa de 24 h (crise ou botão) cala TODOS os avisos: lembretes, mensagem
+  // do par, troca de missão e novidades (Isaac, 22/12). Sem conseguir ler a
+  // pausa (fora a 027 ausente): silêncio. Sem log.
+  if (await avisosEmSilencio(db, userId)) return 0;
   const allowed = allowedSqlFor(kind, 'u');
   let attempted = 0;
   try {

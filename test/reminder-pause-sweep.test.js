@@ -36,9 +36,15 @@ function handleQuery(sql, params = []) {
     }
     return { rows: [{ pausado_ate: pausas.has(Number(params[0])) ? pausas.get(Number(params[0])) : null }] };
   }
-  if (/^UPDATE users SET reminders_paused_until = NOW\(\) \+ make_interval\(hours => \$2\) WHERE id = \$1 RETURNING/.test(text)) {
+  if (/^UPDATE users SET reminders_paused_until = GREATEST\(coalesce\(reminders_paused_until, NOW\(\)\), NOW\(\) \+ make_interval\(hours => \$2\)\) WHERE id = \$1 RETURNING reminders_paused_until$/.test(text)) {
     routeUpdates.push({ kind: 'pause', params });
-    return { rows: [{ reminders_paused_until: '2026-12-23T09:00:00.000Z' }] };
+    // Avalia o GREATEST com o relógio do teste (ROUTE_NOW).
+    const id = Number(params[0]);
+    const novo = new Date(ROUTE_NOW.getTime() + params[1] * 3600 * 1000);
+    const atual = pausas.get(id) ? new Date(pausas.get(id)) : ROUTE_NOW;
+    const fim = (atual > novo ? atual : novo).toISOString();
+    pausas.set(id, fim);
+    return { rows: [{ reminders_paused_until: fim }] };
   }
   if (/^UPDATE users SET reminders_paused_until = NULL WHERE id = \$1 RETURNING/.test(text)) {
     routeUpdates.push({ kind: 'resume', params });
@@ -71,6 +77,7 @@ function mission(overrides) {
   };
 }
 const AGORA_U1 = new Date('2026-11-08T02:30:00.000Z');
+const ROUTE_NOW = new Date('2026-12-22T09:00:00.000Z');
 
 const pushesFor = (userId) => pushes.filter((p) => p.userId === userId);
 
@@ -216,6 +223,19 @@ describe('rotas POST/DELETE /api/users/me/reminders/pause', { concurrency: 1 }, 
     assert.equal(res.status, 200);
     assert.equal(res.body.paused, true);
     assert.deepEqual(routeUpdates, [{ kind: 'pause', params: [5, 24] }]);
+  });
+
+  test('botão com GREATEST: não encurta uma pausa maior já gravada', async () => {
+    pausas.set(5, '2026-12-25T09:00:00.000Z'); // 3 dias
+    const res = await call('POST', { token: tokenFor(5) });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.paused_until, '2026-12-25T09:00:00.000Z');
+  });
+
+  test('botão com GREATEST: pausa menor ou vazia vira 24 h a partir de agora', async () => {
+    pausas.set(5, '2026-12-22T10:00:00.000Z');
+    assert.equal((await call('POST', { token: tokenFor(5) })).body.paused_until, '2026-12-23T09:00:00.000Z');
+    assert.equal((await call('POST', { token: tokenFor(6) })).body.paused_until, '2026-12-23T09:00:00.000Z');
   });
 
   test('retomar usa só o id do token, mesmo com outro id no corpo', async () => {

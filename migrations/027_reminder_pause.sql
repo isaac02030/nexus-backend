@@ -4,7 +4,7 @@
 --
 -- users.reminders_paused_until: até quando os avisos ficam calados.
 --   NULL = sem pausa. Preenchida = pausa (24 h depois de uma crise ou do
---   botão «pausar 24h»). Nenhum motivo é guardado. Passou a hora, volta
+--   botão «pausar todos os avisos por 24h»). Nenhum motivo é guardado. Passou a hora, volta
 --   sozinha (o sweep só compara com agora).
 --
 -- Para voltar atrás (perde só a pausa em curso):

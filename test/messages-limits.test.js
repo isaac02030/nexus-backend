@@ -5,6 +5,7 @@ const jwt = require('jsonwebtoken');
 const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { isPauseSql, assertPauseOnly } = require('./helpers/reminder-pause-db');
 
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'teste-apenas-local';
@@ -30,6 +31,7 @@ function resetDb() {
   ];
   db.messages = [];
   db.queries = [];
+  db.pauses = [];
   db.lockHeld = null;
   db.waiters = [];
   db.failInsert = false;
@@ -79,6 +81,7 @@ function connection() {
 }
 
 function handle(sql, params = []) {
+  if (isPauseSql(sql)) { db.pauses.push(params); return { rows: [], rowCount: 1 }; }
   const text = normalize(sql);
   db.queries.push({ text, params });
   if (/^BEGIN$/.test(text)) return { rows: [] };
@@ -178,6 +181,7 @@ describe('chat do Duo/Rival: tamanho, frequência e par ativo', { concurrency: 1
     assert.equal(res.body.crisis_level, 'alto');
     assert.equal(res.body.sent, false);
     assert.equal(touchedDb(), false);
+    assertPauseOnly(db.pauses, 1); // PR 86: só a pausa de 24 h
     assert.equal(consoleCalls.length, 0);
   });
 
@@ -198,6 +202,7 @@ describe('chat do Duo/Rival: tamanho, frequência e par ativo', { concurrency: 1
     assert.equal(res.status, 200);
     assert.equal(res.body.crisis, true);
     assert.equal(touchedDb(), false);
+    assertPauseOnly(db.pauses, 1);
   });
 
   test('negado: conteúdo que não é texto, vazio ou só espaços dá 400', async () => {

@@ -14,6 +14,7 @@ const { parseArea, parseSubject, SUBJECT_TOO_LONG_MESSAGE } = require('../lib/co
 const { tooLongToFilter } = require('../lib/note-limit');
 const { classifyNote } = require('../lib/crisis-filter');
 const { publicMission, hideCommitmentWindow } = require('../lib/mission-public');
+const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { healthConsentState, URGE_PLAN_CONSENT_MESSAGE } = require('../lib/health-consent');
 
 // Dia do calendário para a tela. Não substitui started_at.
@@ -340,6 +341,7 @@ router.post('/', auth, async (req, res) => {
   const tooLong = missionTooLong(req.body);
   if (tooLong) return res.status(400).json(tooLong);
   const crisisLevel = missionCrisisLevel(req.body);
+  if (crisisLevel) await pausarAvisosPorCrise(db, req.user.userId);
   if (crisisLevel) {
     return res.status(200).json({
       saved: false,
@@ -704,6 +706,8 @@ router.patch('/:id/context', auth, async (req, res) => {
   if (tooLongToFilter(raw)) return res.status(400).json({ error: CONTEXT_TOO_LONG_MESSAGE, code: 'context_too_long' });
   const crisis = typeof raw === 'string' ? classifyNote(raw) : null;
   if (crisis) {
+    // Crise pausa os avisos por 24 h (sem guardar o motivo; falha não quebra).
+    await pausarAvisosPorCrise(db, userId);
     return res.status(200).json({ saved: false, crisis: true, crisis_level: crisis, message: CONTEXT_CRISIS_MESSAGE });
   }
   if (raw === undefined) return res.status(400).json({ error: CONTEXT_NOT_TEXT_MESSAGE, code: 'invalid_context' });
@@ -776,6 +780,8 @@ router.patch('/:id/commitment-window', auth, async (req, res) => {
   if (tooLongToFilter(raw)) return res.status(400).json({ error: COMMITMENT_WINDOW_TOO_LONG_MESSAGE, code: 'commitment_window_too_long' });
   const crisis = typeof raw === 'string' ? classifyNote(raw) : null;
   if (crisis) {
+    // Crise pausa os avisos por 24 h (sem guardar o motivo; falha não quebra).
+    await pausarAvisosPorCrise(db, userId);
     return res.status(200).json({
       saved: false,
       crisis: true,
@@ -826,6 +832,7 @@ router.post('/:id/direction', auth, async (req, res) => {
   const tooLong = missionTooLong(textos);
   if (tooLong) return res.status(400).json(tooLong);
   const crisisLevel = missionCrisisLevel(textos);
+  if (crisisLevel) await pausarAvisosPorCrise(db, req.user.userId);
   if (crisisLevel) {
     return res.status(200).json({ saved: false, crisis: true, crisis_level: crisisLevel, message: SWITCH_CRISIS_MESSAGE });
   }

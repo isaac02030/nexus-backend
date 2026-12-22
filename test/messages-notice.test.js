@@ -8,6 +8,7 @@ const express = require('express');
 const { Pool } = require('pg');
 const webpush = require('web-push');
 const { withAuthDb } = require('./helpers/auth-db');
+const { isPauseSql, assertPauseOnly, isPauseReadSql } = require('./helpers/reminder-pause-db');
 
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'teste-apenas-local';
@@ -45,13 +46,18 @@ function resetDb() {
   db.messages = [];
   db.log = new Set();
   db.queries = [];
+  db.pauses = [];
+  db.pausedUntil = new Map(); // id -> fim da pausa (ISO)
 }
 
 const normalize = (sql) => String(sql).replace(/\s+/g, ' ').trim();
 const noticeOn = (user) => db.migrated && user && user.message_notice_opt_in === true;
 
 function handle(sql, params = []) {
+  if (isPauseSql(sql)) { db.pauses.push(params); return { rows: [], rowCount: 1 }; }
   const text = normalize(sql);
+  // PR 86: sendNotification lê a pausa antes de mandar (fora da contagem).
+  if (isPauseReadSql(text)) return { rows: [{ pausado_ate: db.pausedUntil.get(Number(params[0])) || null }] };
   db.queries.push({ text, params });
   if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text)) return { rows: [] };
   if (/^SELECT id FROM users WHERE id = \$1 FOR UPDATE$/.test(text)) return { rows: [{ id: params[0] }] };
@@ -155,6 +161,27 @@ describe('chat do Duo/Rival: aviso de mensagem nova', { concurrency: 1 }, () => 
     assert.equal(pushes[0].endpoint, 'https://push.example.test/1');
   });
 
+  test('negado: parceira em pausa (crise ou botão): a mensagem é enviada, o aviso não sai', async () => {
+    db.pausedUntil.set(2, new Date(Date.now() + 3600 * 1000).toISOString());
+    const res = await send(7, 'oi');
+    assert.equal(res.status, 201);
+    assert.equal(db.messages.length, 1);
+    assert.equal(pushes.length, 0);
+  });
+
+  test('pausa vencida: o aviso de mensagem volta', async () => {
+    db.pausedUntil.set(2, new Date(Date.now() - 60 * 1000).toISOString());
+    await send(7, 'oi');
+    assert.equal(pushes.length, 1);
+  });
+
+  test('a pausa de quem envia não cala o aviso da outra pessoa', async () => {
+    db.pausedUntil.set(1, new Date(Date.now() + 3600 * 1000).toISOString());
+    await send(7, 'oi');
+    assert.equal(pushes.length, 1);
+    assert.equal(pushes[0].endpoint, 'https://push.example.test/2');
+  });
+
   test('no máximo 1 aviso por dia por conversa', async () => {
     for (const content of ['um', 'dois', 'tres', 'quatro']) assert.equal((await send(7, content)).status, 201);
     assert.equal(pushes.length, 1);
@@ -180,6 +207,7 @@ describe('chat do Duo/Rival: aviso de mensagem nova', { concurrency: 1 }, () => 
     assert.equal(pushes.length, 0);
     assert.equal(db.log.size, 0);
     assert.equal(db.queries.length, 0);
+    assertPauseOnly(db.pauses, 1); // PR 86: só a pausa de 24 h
     // E o aviso do dia continua livre para a próxima mensagem normal.
     await send(7, 'oi');
     assert.equal(pushes.length, 1);

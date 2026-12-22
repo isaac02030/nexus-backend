@@ -8,6 +8,8 @@ const bcrypt   = require('bcryptjs');
 const jwt      = require('jsonwebtoken');
 const { db } = require('../lib/db');
 const { validateReminderPayload, deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
+const { PAUSA_HORAS } = require('../lib/reminder-pause');
+const PAUSA_UNAVAILABLE_MESSAGE = 'Ainda não dá para pausar os avisos. Tente de novo mais tarde.';
 const { checkAdult } = require('../lib/adult-age');
 const { deleteAccountData } = require('../lib/account-deletion');
 const { isAdmin } = require('../lib/admin');
@@ -348,6 +350,48 @@ router.put('/me/reminder', auth, async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: 'Erro ao guardar o lembrete.' });
+  }
+});
+
+// ============================================
+// PAUSA DOS AVISOS POR 24 H (N1 PR 2, 21/12)
+// POST   /api/users/me/reminders/pause   -> pausa todos os avisos por 24 h
+//        (GREATEST: nunca encurta uma pausa maior já gravada)
+// DELETE /api/users/me/reminders/pause   -> retoma
+// Só a própria pessoa (o id vem do token, nunca do corpo).
+// A coluna vem da migração 027: sem ela, 503 calmo.
+// ============================================
+router.post('/me/reminders/pause', auth, async (req, res) => {
+  const userId = req.user.userId;
+  try {
+    const r = await db.query(
+      `UPDATE users SET reminders_paused_until = GREATEST(coalesce(reminders_paused_until, NOW()), NOW() + make_interval(hours => $2))
+       WHERE id = $1
+       RETURNING reminders_paused_until`,
+      [userId, PAUSA_HORAS]
+    );
+    if (!r.rows[0]) return res.status(404).json({ error: 'Utilizador nao encontrado.' });
+    res.json({ paused: true, paused_until: r.rows[0].reminders_paused_until });
+  } catch (err) {
+    if (err && err.code === '42703') return res.status(503).json({ error: PAUSA_UNAVAILABLE_MESSAGE, code: 'pause_unavailable' });
+    res.status(500).json({ error: 'Erro ao pausar os avisos.' });
+  }
+});
+
+router.delete('/me/reminders/pause', auth, async (req, res) => {
+  const userId = req.user.userId;
+  try {
+    const r = await db.query(
+      `UPDATE users SET reminders_paused_until = NULL
+       WHERE id = $1
+       RETURNING reminders_paused_until`,
+      [userId]
+    );
+    if (!r.rows[0]) return res.status(404).json({ error: 'Utilizador nao encontrado.' });
+    res.json({ paused: false, paused_until: null });
+  } catch (err) {
+    if (err && err.code === '42703') return res.status(503).json({ error: PAUSA_UNAVAILABLE_MESSAGE, code: 'pause_unavailable' });
+    res.status(500).json({ error: 'Erro ao retomar os avisos.' });
   }
 });
 

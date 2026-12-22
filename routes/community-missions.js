@@ -24,6 +24,7 @@ const { db } = require('../lib/db');
 const auth     = require('../middleware/auth');
 const { makeAdultGate } = require('../lib/adult-gate');
 const { classifyNote } = require('../lib/crisis-filter');
+const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { tooLongToFilter } = require('../lib/note-limit');
 const { isReadOnlyCommunity, READ_ONLY_MESSAGE } = require('../lib/community-access');
 const { participationOf, participationLockedBody } = require('../lib/community-participation');
@@ -220,6 +221,8 @@ router.post('/:slug', auth, async (req, res) => {
   for (const field of [body.title, body.description]) {
     const level = typeof field === 'string' ? classifyNote(field) : null;
     if (level) {
+      // Crise pausa os avisos por 24 h (sem guardar o motivo; falha não quebra).
+      await pausarAvisosPorCrise(db, userId);
       return res.status(200).json({ saved: false, crisis: true, crisis_level: level, message: T.crisis });
     }
   }

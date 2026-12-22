@@ -18,6 +18,7 @@ const express = require('express');
 const auth = require('../middleware/auth');
 const { ensureAdmin } = require('../lib/admin');
 const { classifyNote } = require('../lib/crisis-filter');
+const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { noteLength, tooLongToFilter } = require('../lib/note-limit');
 const { db } = require('../lib/db');
 
@@ -65,6 +66,8 @@ router.post('/', auth, async (req, res) => {
   if (tooLongToFilter(raw)) return res.status(400).json({ error: FEEDBACK_TOO_LONG_MESSAGE, code: 'feedback_too_long' });
   const crisis = classifyNote(raw);
   if (crisis) {
+    // Crise pausa os avisos por 24 h (sem guardar o motivo; falha não quebra o envio).
+    await pausarAvisosPorCrise(db, userId);
     return res.status(200).json({ saved: false, crisis: true, crisis_level: crisis, message: FEEDBACK_CRISIS_MESSAGE });
   }
   if (kind !== null && KINDS.indexOf(kind) === -1) return res.status(400).json({ error: FEEDBACK_KIND_MESSAGE, code: 'invalid_kind' });

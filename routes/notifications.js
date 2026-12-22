@@ -34,6 +34,7 @@ const {
 const { missionDayContextFor, splitDoneDays } = require('../lib/mission-days');
 const { allowedSqlFor, remindersAllowedSql } = require('../lib/notification-preferences');
 const { sweepMissionContexts } = require('../lib/mission-context-cleanup');
+const { avisosEmSilencio } = require('../lib/reminder-pause');
 const { sweepFeedback } = require('./feedback');
 
 const router = express.Router();
@@ -148,9 +149,14 @@ router.delete('/subscribe', auth, async (req, res) => {
 });
 
 // kind: 'mission' (lembretes da missão, o padrão) ou 'news' (novidades).
+// Em pausa (users.reminders_paused_until no futuro), nada sai.
 // O banco só devolve as inscrições se a pessoa escolheu receber esse tipo:
 // sem o sim, nada sai. Devolve quantos envios foram tentados.
 async function sendNotification(userId, title, body, url = '/nexus/nexus-dashboard.html', { kind = 'mission' } = {}) {
+  // Pausa de 24 h (crise ou botão) cala TODOS os avisos: lembretes, mensagem
+  // do par, troca de missão e novidades (Isaac, 22/12). Sem conseguir ler a
+  // pausa (fora a 027 ausente): silêncio. Sem log.
+  if (await avisosEmSilencio(db, userId)) return 0;
   const allowed = allowedSqlFor(kind, 'u');
   let attempted = 0;
   try {
@@ -366,6 +372,9 @@ async function deliverRuleReminders(participant, mission, now, zone) {
 }
 
 async function deliverDueReminders(participant, mission, now, dayNumber, todayDone, yesterdayDone, isMissionDay = () => true) {
+  // Pausa de 24 h (crise ou botão): nada sai até acabar; volta sozinho.
+  // Sem conseguir ler a pausa (fora a 027 ausente): silêncio nesta rodada.
+  if (await avisosEmSilencio(db, participant.id, now)) return;
   const settings = resolveReminderSettings(participant.reminderTime, participant.timezone);
   if (settings.mode === 'invalid') return;
 

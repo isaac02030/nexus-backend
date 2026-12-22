@@ -3,6 +3,7 @@ const AnthropicSDK = require('@anthropic-ai/sdk');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { classifyNote } = require('../lib/crisis-filter');
+const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { checkCheckinNote } = require('../lib/eating-filter');
 const { missionDayContext, isFreeDay } = require('../lib/mission-today');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
@@ -559,6 +560,8 @@ router.post('/mission', auth, async (req, res) => {
     // passam pelo filtro, porque agora entram no prompt.
     const crisisLevel = assistantCrisisLevel(mission, question, [previousSummary, ...notasAtuais]);
     if (crisisLevel) {
+      // Crise pausa os avisos por 24 h (sem guardar o motivo; falha não quebra a resposta).
+      await pausarAvisosPorCrise(db, req.user.userId);
       return res.json({
         answer: ASSISTANT_CRISIS_MESSAGE,
         message: ASSISTANT_CRISIS_MESSAGE,

@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const webpush = require('web-push');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { isPauseReadSql, noPauseRows } = require('./helpers/reminder-pause-db');
 const { startWeekdayFor, weekdayForDay } = require('../lib/mission-days');
 
 const pushes = [];
@@ -23,6 +24,8 @@ function normalize(sql) {
 
 function handleQuery(sql, params = []) {
   const text = normalize(sql);
+  // PR 86: o agendador lê a pausa antes de cada aviso (aqui, ninguém em pausa).
+  if (isPauseReadSql(text)) return noPauseRows();
 
   if (/^ALTER TABLE users/i.test(text) || /^CREATE TABLE IF NOT EXISTS notification_log/i.test(text)) {
     return { rows: [], rowCount: 0 };

@@ -108,10 +108,10 @@ function worstCheck(texts) {
   return worst;
 }
 
-function crisisReply(res, check, userId) {
+function crisisReply(res, check, userId, message = assistant.ASSISTANT_CRISIS_MESSAGE) {
   return res.json({
-    answer: assistant.ASSISTANT_CRISIS_MESSAGE,
-    message: assistant.ASSISTANT_CRISIS_MESSAGE,
+    answer: message,
+    message,
     source: 'crisis',
     model: null,
     fallback_reason: null,
@@ -380,7 +380,10 @@ router.post('/:missionId/ask', auth, async (req, res) => {
     const answerCheck = worstCheck([result.text]);
     if (answerCheck) {
       assistant.usage.giveBack(userId);
-      return crisisReply(res, answerCheck, userId);
+      // Mesma regra do Solo (Isaac, 22/12): pausa só de quem perguntou e a
+      // frase de «resposta não mostrada» (a pergunta foi enviada).
+      await pausarAvisosPorCrise(db, userId);
+      return crisisReply(res, answerCheck, userId, assistant.ASSISTANT_ANSWER_CRISIS_MESSAGE);
     }
 
     // Grava conferindo de novo, na mesma instrução, o par, a missão e o

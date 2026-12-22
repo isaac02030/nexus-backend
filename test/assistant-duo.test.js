@@ -11,6 +11,7 @@ const express = require('express');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
 const { installFakeAI } = require('./helpers/fake-ai');
+const { isPauseSql } = require('./helpers/reminder-pause-db');
 
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'teste-apenas-local';
@@ -509,6 +510,17 @@ describe('Grande Irmão do Duo (servidor)', { concurrency: 1 }, () => {
     assert.equal(res.body.uses_left, 4);
     assert.equal(db.notes.length, 0);
     assert.equal(everywhere().includes('matar'), false);
+    // Isaac, 22/12: frase de «resposta não mostrada» e pausa só de quem perguntou.
+    const { ASSISTANT_ANSWER_CRISIS_MESSAGE } = require('../routes/assistant');
+    assert.equal(res.body.answer, ASSISTANT_ANSWER_CRISIS_MESSAGE);
+    assert.deepEqual(db.queries.filter((q) => isPauseSql(q.text)).map((q) => q.params), [[1, 24]]);
+  });
+
+  test('crise na pergunta: a frase de antes («Sua pergunta não foi enviada»)', async () => {
+    addConsent(500, 1);
+    const res = await ask(1, 'eu quero me matar');
+    const { ASSISTANT_CRISIS_MESSAGE } = require('../routes/assistant');
+    assert.equal(res.body.answer, ASSISTANT_CRISIS_MESSAGE);
   });
 
   test('crise no contrato (vai ao prompt): nada à IA', async () => {
@@ -518,6 +530,8 @@ describe('Grande Irmão do Duo (servidor)', { concurrency: 1 }, () => {
     assert.equal(res.body.crisis, true);
     assert.equal(sent.length, 0);
     assert.equal(db.notes.length, 0);
+    // Negado: texto do contrato (pode ser do parceiro) não pausa quem perguntou.
+    assert.equal(db.queries.some((q) => isPauseSql(q.text)), false);
   });
 
   // ---------- Textos inválidos ----------

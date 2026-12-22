@@ -133,7 +133,7 @@ describe('N1: correções do agendador (22/12)', { concurrency: 1 }, () => {
   test('(b) horário antigo + fuso: modo da regra, texto neutro sem o título da missão', async () => {
     await runReminderSweep(AGORA);
     assert.equal(pushes.length, 1);
-    assert.equal(pushes[0].title, 'Um lembrete do Nexus.');
+    assert.equal(pushes[0].title, 'Lembrete do Nexus');
     assert.doesNotMatch(JSON.stringify(pushes[0]), /fumar|dia 7|registo/i);
     assert.equal(inserts[0].kind, 'main', 'o horário antigo vira a âncora do 1.º aviso');
   });

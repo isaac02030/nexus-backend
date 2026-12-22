@@ -71,7 +71,7 @@ function handle(sql, params = []) {
   }
   if (/FROM push_subscriptions/i.test(text)) {
     state.pushes += 1;
-    return { rows: [] };
+    return { rows: state.comInscricao ? [{ endpoint: 'https://push.example.test/2', p256dh: 'k', auth: 'a' }] : [] };
   }
   if (/health_consent_at/.test(text)) {
     return { rows: [{ has_column: !state.semColuna, decided_at: state.consentimento ? '2026-12-18T09:00:00Z' : null, version: 'saude-parar-1' }] };
@@ -406,6 +406,25 @@ describe('missão de parar: troca única', { concurrency: 1 }, () => {
     assert.equal(m.direction, 'menos');
     assert.equal(m.daily_minimum, '0');
     assert.equal(m.urge_plan, undefined);
+  });
+
+  test('Duo: texto final do aviso de troca (Lanterna), sem título da missão', async () => {
+    const webpush = require('web-push');
+    const payloads = [];
+    mock.method(webpush, 'sendNotification', async (_s, payload) => { payloads.push(JSON.parse(payload)); return {}; });
+    state.comInscricao = true;
+    try {
+      missao({ mode: 'parceiro', partner_id: 2, title: 'Parar de fumar' });
+      const r = await chamar('POST', '/api/missions/7/direction', 1, { direction: 'menos' });
+      assert.equal(r.status, 200);
+      assert.equal(payloads.length, 1);
+      assert.equal(payloads[0].title, 'A missão do seu Duo mudou.');
+      assert.equal(payloads[0].body, 'Veja quando puder.');
+      assert.doesNotMatch(JSON.stringify(payloads[0]), /fumar|Abra para ver/i);
+    } finally {
+      state.comInscricao = false;
+      webpush.sendNotification.mock.restore();
+    }
   });
 
   test('Duo: o parceiro é avisado pelo registro de avisos, sem título da missão', async () => {

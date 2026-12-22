@@ -9,7 +9,6 @@ const webpush = require('web-push');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
 const { isPauseReadSql, noPauseRows } = require('./helpers/reminder-pause-db');
-const { startWeekdayFor, weekdayForDay } = require('../lib/mission-days');
 
 const pushes = [];
 const inserts = [];
@@ -127,26 +126,13 @@ describe('lembrete e dias livres', { concurrency: 1 }, () => {
     assert.deepEqual(inserts.map(item => item.kind), ['main']);
   });
 
-  test('ontem livre não vira aviso de "ontem falhou"', async () => {
-    const now = new Date();
-    now.setHours(13, 10, 0, 0);
-    const started = new Date(now.getTime() - 24 * 60 * 60 * 1000 - 60 * 60 * 1000);
-    const start = startWeekdayFor(started, null);
-    const freeYesterday = [1, 2, 3, 4, 5, 6, 7].filter(day => day !== weekdayForDay(start, 1));
-    const legacy = {
-      started_at: started,
-      user_reminder_time: null,
-      user_timezone: null
-    };
-
-    currentMission = mission({ ...legacy, mission_weekdays: freeYesterday });
+  test('negado: sem fuso (nem horário), nenhum lembrete sai (o modo antigo saiu)', async () => {
+    currentMission = mission({ user_reminder_time: null, user_timezone: null, mission_weekdays: null });
     reset();
-    await runReminderSweep(now);
-    assert.deepEqual(inserts.map(item => item.kind), ['midday_nudge']);
-
-    currentMission = mission({ ...legacy, mission_weekdays: null });
-    reset();
-    await runReminderSweep(now);
-    assert.deepEqual(inserts.map(item => item.kind), ['midday_recovery']);
+    await runReminderSweep(SABADO_1005);
+    // Também ao meio-dia do servidor, a hora do antigo aviso do meio-dia.
+    await runReminderSweep(new Date('2026-11-07T12:10:00.000Z'));
+    assert.equal(pushes.length, 0);
+    assert.equal(inserts.length, 0);
   });
 });

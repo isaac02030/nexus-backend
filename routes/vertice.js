@@ -221,9 +221,14 @@ router.get('/message', auth, async (req, res) => {
 // lembretes = sim). Antes da 009: ninguém tem novidades = sim, nada sai.
 // O texto da novidade não vai para log.
 // ============================================
-const NEWS_TITLE_MAX = 80;
-const NEWS_BODY_MAX = 280;
+// Regras da Lanterna (22/12): o título aparece na tela bloqueada. Curto,
+// calmo, sem exclamação; nada de missão, saúde, sequência, urgência ou
+// promoção com prazo (o Isaac lê antes de cada envio).
+// Modelo: «Novidade no Nexus» / «Há algo novo no app. Veja quando quiser.»
+const NEWS_TITLE_MAX = 40;
+const NEWS_BODY_MAX = 90;
 const NEWS_CONTENT_MESSAGE = `Falta o texto da novidade: título (até ${NEWS_TITLE_MAX} caracteres) e texto (até ${NEWS_BODY_MAX}).`;
+const NEWS_EXCLAMATION_MESSAGE = 'A novidade não pode ter ponto de exclamação. Escreva com calma, como no modelo: «Novidade no Nexus» / «Há algo novo no app. Veja quando quiser.»';
 
 function newsText(value, max) {
   if (typeof value !== 'string') return null;
@@ -247,6 +252,9 @@ router.post('/notify-all', async (req, res) => {
   const body = newsText(req.body && req.body.body, NEWS_BODY_MAX);
   if (!title || !body) {
     return res.status(400).json({ error: NEWS_CONTENT_MESSAGE, code: 'news_content_required' });
+  }
+  if (/[!¡]/.test(title + body)) {
+    return res.status(400).json({ error: NEWS_EXCLAMATION_MESSAGE, code: 'news_exclamation' });
   }
 
   try {

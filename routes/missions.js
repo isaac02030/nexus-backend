@@ -105,8 +105,9 @@ const SWITCH_DONE_MESSAGE = 'Pronto. Agora é uma missão de parar, e seus dias 
 const SWITCH_ERROR_MESSAGE = 'Não deu para trocar a missão agora. Tente de novo daqui a pouco.';
 // Aviso ao parceiro do Duo: sem título nem detalhe (a tela bloqueada não
 // mostra do que é a missão). Mecanismo de sempre: notification_log + push.
-const SWITCH_NOTICE_TITLE = 'A missão do seu Duo mudou. Abra para ver.';
-const SWITCH_NOTICE_BODY = '';
+// Textos finais da Lanterna (22/12): sem nome da missão nem pressa.
+const SWITCH_NOTICE_TITLE = 'A missão do seu Duo mudou.';
+const SWITCH_NOTICE_BODY = 'Veja quando puder.';
 const SWITCH_NOTICE_URL = '/nexus-v2/missao.html';
 const SWITCH_NOTICE_KIND = 'direction_switch';
 

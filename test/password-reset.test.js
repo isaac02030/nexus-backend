@@ -35,6 +35,11 @@ function handle(sql, params = []) {
   }
   const t = norm(sql);
   db.queries.push(t);
+  if (t === 'DELETE FROM push_subscriptions WHERE user_id = $1') {
+    const u = db.users.find((x) => x.id === Number(params[0]));
+    if (u) u.push = 0;
+    return { rows: [], rowCount: 1 };
+  }
   if (/WHERE lower\(btrim\(email\)\) = \$1/.test(t) && /^SELECT id, email, password/.test(t) && /FROM users/.test(t) && !/WHERE id = /.test(t)) {
     if (db.travarBusca) return db.travarBusca;
     let rows = db.users.filter((u) => u.email.trim().toLowerCase() === params[0]);
@@ -114,6 +119,7 @@ describe('esqueci a senha: rotas (envio falso)', { concurrency: 1 }, () => {
   before(async () => {
     SENHA_HASH = await bcrypt.hash('senha-antiga', 4);
     mock.method(Pool.prototype, 'query', async (sql, params) => handle(sql, params));
+    mock.method(Pool.prototype, 'connect', async () => ({ query: async (sql, params) => handle(sql, params), release() {} }));
     mock.method(globalThis, 'fetch', async (url, opts) => {
       if (url === RESEND_URL) { enviados.push(JSON.parse(opts.body)); return { ok: resendStatus < 300, status: resendStatus }; }
       return fetchReal(url, opts);

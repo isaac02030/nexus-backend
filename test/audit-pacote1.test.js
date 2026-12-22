@@ -51,6 +51,8 @@ function handle(sql, params = []) {
   if (/^UPDATE checkins SET note = NULL/.test(text)) return { rows: [], rowCount: 3 };
   if (/^DELETE FROM push_subscriptions WHERE user_id = \$1 AND endpoint = \$2$/.test(text)) return { rows: [], rowCount: 1 };
   if (/^SELECT m\.\*/.test(text)) return { rows: st.missionRows };
+  // /subscribe relê a versão da senha com a linha travada (sem troca: vazio).
+  if (/AS password_changed_ms FROM users WHERE id = \$1 FOR SHARE$/.test(text)) return { rows: [{ password_changed_ms: null }], rowCount: 1 };
   return { rows: [], rowCount: 0 };
 }
 
@@ -128,7 +130,10 @@ describe('auditoria 30/11, pacote 1 (servidor)', { concurrency: 1 }, () => {
     assert.equal(res.status, 200);
     const texts = st.queries.map((q) => q.text);
     const begin = texts.indexOf('BEGIN');
+    const versao = texts.findIndex((t) => /AS password_changed_ms FROM users WHERE id = \$1 FOR SHARE$/.test(t));
+    assert.ok(begin < versao, 'a versão da senha é conferida dentro da transação');
     const lock = texts.findIndex((t) => t === 'SELECT pg_advisory_xact_lock(hashtext($1))');
+    assert.ok(versao < lock);
     const del = texts.findIndex((t) => t === 'DELETE FROM push_subscriptions WHERE endpoint = $1 AND user_id <> $2');
     const ins = texts.findIndex((t) => /^INSERT INTO push_subscriptions/.test(t));
     const commit = texts.indexOf('COMMIT');

@@ -32,6 +32,9 @@ const ASSISTANT_INFERENCE_GEO = 'us';
 const MISSION_ENDED_STATUSES = Object.freeze(['completed', 'abandoned']);
 const ASSISTANT_MISSION_ENDED_MESSAGE = 'Esta missão já terminou, então o Grande Irmão não responde mais sobre ela. Para ele te acompanhar, comece uma missão nova.';
 const ASSISTANT_CRISIS_MESSAGE = 'Sua pergunta não foi enviada ao assistente. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
+// Quando é a RESPOSTA da IA que aciona o filtro, a pergunta foi enviada:
+// frase própria (Isaac, 22/12; passa pelo profissional antes de testers reais).
+const ASSISTANT_ANSWER_CRISIS_MESSAGE = 'Não vou mostrar a resposta agora. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
 const MISSION_FREE_TEXT_FIELDS = [
   'title',
   'daily_minimum',
@@ -636,9 +639,12 @@ router.post('/mission', auth, async (req, res) => {
       const answerCrisis = classifyNote(result.text);
       if (answerCrisis) {
         devolverUso(userId);
+        // Pausa os avisos 24 h só de quem perguntou (sem motivo, sem log;
+        // falha não muda a resposta). Isaac, 22/12.
+        await pausarAvisosPorCrise(db, userId);
         return res.json({
-          answer: ASSISTANT_CRISIS_MESSAGE,
-          message: ASSISTANT_CRISIS_MESSAGE,
+          answer: ASSISTANT_ANSWER_CRISIS_MESSAGE,
+          message: ASSISTANT_ANSWER_CRISIS_MESSAGE,
           source: 'crisis',
           model: null,
           fallback_reason: null,
@@ -724,6 +730,7 @@ module.exports.ALLOWED_ASSISTANT_MODELS = ALLOWED_ASSISTANT_MODELS;
 // contador de 4 por dia (SOMANDO Solo e Duo), a mesma chamada ao modelo e
 // os mesmos textos de crise e reserva.
 module.exports.ASSISTANT_CRISIS_MESSAGE = ASSISTANT_CRISIS_MESSAGE;
+module.exports.ASSISTANT_ANSWER_CRISIS_MESSAGE = ASSISTANT_ANSWER_CRISIS_MESSAGE;
 module.exports.SYSTEM_PROMPT = SYSTEM_PROMPT;
 module.exports.MISSION_ENDED_STATUSES = MISSION_ENDED_STATUSES;
 module.exports.callModel = callModel;

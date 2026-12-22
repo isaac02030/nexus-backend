@@ -101,7 +101,7 @@ function handle(sql, params = []) {
   if (/^SELECT id, email, password FROM users WHERE id = \$1$/.test(texto)) {
     return { rows: [{ id: estado.id, email: estado.email, password: estado.hash }] };
   }
-  if (/^UPDATE users SET password = \$1/.test(texto)) {
+  if (/^(WITH troca AS \()?UPDATE users SET password = \$1/.test(texto)) {
     updates.push({ texto, params });
     const comHora = /password_changed_at = \$4/.test(texto);
     if (comHora && falha.update) throw falha.update;
@@ -205,6 +205,8 @@ describe('auth e troca de senha (banco simulado)', { concurrency: 1 }, () => {
     assert.deepEqual(r.dados, { ok: true }); // sem token: a tela pede para entrar de novo
     assert.equal(updates.length, 1);
     assert.match(updates[0].texto, /password_changed_at = \$4/);
+    // Mesma instrução apaga as inscrições de push da pessoa (commit à parte, para o sim do Isaac).
+    assert.match(updates[0].texto, /^WITH troca AS \(UPDATE users .* apagados AS \(DELETE FROM push_subscriptions WHERE user_id = \(SELECT id FROM troca\)\) SELECT id FROM troca$/);
     assert.ok(updates[0].params[3] instanceof Date);
     assert.ok(estado.trocaMs >= inicio && estado.trocaMs <= Date.now());
 
@@ -222,6 +224,7 @@ describe('auth e troca de senha (banco simulado)', { concurrency: 1 }, () => {
     assert.equal(r.status, 200);
     assert.equal(updates.length, 2);
     assert.doesNotMatch(updates[1].texto, /password_changed_at/);
+    assert.match(updates[1].texto, /DELETE FROM push_subscriptions WHERE user_id = \(SELECT id FROM troca\)/);
     assert.equal(estado.trocaMs, null);
     assert.ok(await bcrypt.compare('senha-nova-segura', estado.hash));
   });

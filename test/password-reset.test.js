@@ -196,6 +196,8 @@ describe('esqueci a senha: rotas (envio falso)', { concurrency: 1 }, () => {
     assert.deepEqual([r.status, r.dados], [200, { ok: true, message: 'Senha trocada. Entre com a nova senha.' }]);
     assert.ok(await bcrypt.compare('senha-nova-123', db.users[0].password));
     assert.ok(db.users[0].trocaMs > 0);
+    assert.equal(db.users[0].push, 0); // inscrições de push apagadas na troca
+    assert.equal(db.users[1].push, 1); // as de outra pessoa ficam
     assert.equal(await protegida(sessaoAntiga), 401);
     assert.equal(db.users[0].password.startsWith(lerChave(chaveAntiga).senha), false);
   });

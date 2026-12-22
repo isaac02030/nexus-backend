@@ -45,6 +45,7 @@ const express = require('express');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { checkCheckinNote, crisisResponseFields } = require('../lib/eating-filter');
+const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { tooLongToFilter } = require('../lib/note-limit');
 const { missionDayContext, isFreeDay } = require('../lib/mission-today');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
@@ -315,6 +316,7 @@ router.post('/:missionId/ask', auth, async (req, res) => {
 
   // Crise antes de tudo (antes até do banco): nada vai à IA nem às notas.
   const questionCheck = worstCheck([question]);
+  if (questionCheck) await pausarAvisosPorCrise(db, req.user.userId);
   if (questionCheck) return crisisReply(res, questionCheck, userId);
 
   if ([...question].length > DUO_QUESTION_MAX) {

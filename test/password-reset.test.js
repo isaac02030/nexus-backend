@@ -35,9 +35,11 @@ function handle(sql, params = []) {
   }
   const t = norm(sql);
   db.queries.push(t);
-  if (/WHERE lower\(btrim\(email\)\) = \$1 LIMIT 2$/.test(t)) {
+  if (/WHERE lower\(btrim\(email\)\) = \$1/.test(t) && /^SELECT id, email, password/.test(t) && /FROM users/.test(t) && !/WHERE id = /.test(t)) {
     if (db.travarBusca) return db.travarBusca;
-    return { rows: db.users.filter((u) => u.email.trim().toLowerCase() === params[0]).slice(0, 2).map(linha) };
+    let rows = db.users.filter((u) => u.email.trim().toLowerCase() === params[0]);
+    if (/email_verified_at'\) IS NOT NULL LIMIT/.test(t)) rows = rows.filter((u) => u.verified);
+    return { rows: rows.slice(0, 10).map(linha) };
   }
   if (/^SELECT id, email, password, \(to_jsonb\(users\) ->> 'email_verified_at'\) IS NOT NULL AS verified FROM users WHERE id = \$1$/.test(t)) {
     const u = db.users.find((x) => x.id === Number(params[0]));
@@ -143,7 +145,7 @@ describe('esqueci a senha: rotas (envio falso)', { concurrency: 1 }, () => {
   const RESPOSTA = { ok: true, message: 'Se este e-mail estiver confirmado no Nexus, enviamos um link para criar uma senha nova. Confira a caixa de entrada e o spam.' };
 
   test('mesma resposta para conta confirmada, inexistente, não confirmada e duplicada; só a confirmada recebe', async () => {
-    const casos = [[' ana@EXEMPLO.test ', 1], ['ninguem@exemplo.test', 0], ['beto@exemplo.test', 0], ['dup@exemplo.test', 0]];
+    const casos = [[' ana@EXEMPLO.test ', 1], ['ninguem@exemplo.test', 0], ['beto@exemplo.test', 0], ['Dup@exemplo.test', 0]];
     for (const [email, esperado] of casos) {
       enviados = [];
       const r = await pedir('/api/users/forgot-password', { email });
@@ -178,13 +180,77 @@ describe('esqueci a senha: rotas (envio falso)', { concurrency: 1 }, () => {
     assert.equal(ultimo.status, 429);
   });
 
-  test('negado: limite por destinatário é silencioso (mesma resposta, sem envio)', async () => {
+  test('negado: por destinatário, 1 e-mail a cada 15 min, em silêncio (mesma resposta)', async () => {
     for (let i = 0; i < 4; i += 1) {
       const r = await pedir('/api/users/forgot-password', { email: 'ana@exemplo.test' });
       assert.deepEqual(r.dados, RESPOSTA);
       await esperar();
     }
-    assert.equal(enviados.length, 3);
+    assert.equal(enviados.length, 1);
+  });
+
+  test('P1: um cadastro com outra grafia, não confirmado, não trava a recuperação da dona', async () => {
+    db.users = [
+      { id: 20, email: 'dona@exemplo.test', password: SENHA_HASH, verified: true },
+      { id: 21, email: 'Dona@exemplo.test', password: SENHA_HASH, verified: false }, // do atacante
+      { id: 22, email: 'dona@Exemplo.test', password: SENHA_HASH, verified: false } // do atacante
+    ];
+    for (const digitado of ['dona@exemplo.test', 'DONA@EXEMPLO.TEST']) {
+      limits.resetForTests();
+      enviados = [];
+      await pedir('/api/users/forgot-password', { email: digitado });
+      await esperar();
+      assert.equal(enviados.length, 1, digitado);
+      assert.deepEqual(enviados[0].to, ['dona@exemplo.test']);
+    }
+  });
+
+  test('P1: duas confirmadas com o mesmo endereço: só a de grafia idêntica; sem idêntica, nada e um motivo curto no log', async () => {
+    db.users = [
+      { id: 30, email: 'Par@exemplo.test', password: SENHA_HASH, verified: true },
+      { id: 31, email: 'par@exemplo.test', password: SENHA_HASH, verified: true }
+    ];
+    await pedir('/api/users/forgot-password', { email: 'par@exemplo.test' });
+    await esperar();
+    assert.deepEqual(enviados.map((e) => e.to[0]), ['par@exemplo.test']);
+    enviados = [];
+    const antes = logs.length;
+    await pedir('/api/users/forgot-password', { email: 'PAR@exemplo.test' });
+    await esperar();
+    assert.equal(enviados.length, 0);
+    assert.deepEqual(logs.slice(antes), ['Esqueci a senha: mais de uma conta confirmada sem grafia idêntica; nada enviado.']);
+  });
+
+  test('P2: o esqueci não gasta nenhum contador do confirmar (o 429 não revela se a conta existe)', async () => {
+    // 9 envios do confirmar a partir deste IP (o do teste), contas diferentes.
+    for (let i = 0; i < 9; i += 1) assert.equal(limits.consumeSend(500 + i, '127.0.0.1', `c${i}@exemplo.test`).ok, true);
+    await pedir('/api/users/forgot-password', { email: 'ana@exemplo.test' }); // alvo com conta confirmada
+    await esperar();
+    assert.equal(enviados.length, 1);
+    assert.equal(limits.consumeSend(600, '127.0.0.1', 'c10@exemplo.test').ok, true); // 10.º do confirmar: passa
+    // e o destinatário do confirmar também não foi gasto pelo esqueci
+    for (let i = 0; i < 3; i += 1) assert.equal(limits.consumeSend(700 + i, `ip-x${i}`, 'Ana@Exemplo.test').ok, true);
+  });
+
+  test('P3: um estranho não trava a dona: a cada 15 min sai um link novo, o dia todo', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 22, 1, 0, 0) });
+    let recebidos = 0;
+    for (let i = 0; i < 20; i += 1) {
+      enviados = [];
+      await pedir('/api/users/forgot-password', { email: 'ana@exemplo.test' }); // estranho
+      await esperar();
+      recebidos += enviados.length;
+      t.mock.timers.setTime(Date.UTC(2026, 11, 22, 1, 0, 0) + (i + 1) * 15 * 60 * 1000);
+    }
+    assert.equal(recebidos, 20); // sem teto diário por destinatário
+  });
+
+  test('P4: contas descartáveis esgotam a cota do confirmar, mas o esqueci ainda envia', async () => {
+    for (let i = 0; i < 50; i += 1) limits.consumeSend(800 + i, `ip-d${i}`, `d${i}@exemplo.test`);
+    assert.equal(limits.consumeSend(900, 'ip-d', 'd99@exemplo.test').scope, 'daily');
+    await pedir('/api/users/forgot-password', { email: 'ana@exemplo.test' });
+    await esperar();
+    assert.equal(enviados.length, 1);
   });
 
   test('troca: grava a senha e a hora, encerra a sessão antiga e mata a chave de recuperação antiga', async () => {

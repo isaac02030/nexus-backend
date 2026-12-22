@@ -158,10 +158,12 @@ describe('limites (memória)', () => {
     assert.equal(limits.consumeSend(200, 'mesmo-ip', null, t0).scope, 'ip');
   });
 
-  test('total diário 80 (abaixo dos 100 do plano grátis), zera no dia UTC seguinte', () => {
+  test('cota diária do confirmar: 50 (dos 80; 30 ficam para o esqueci), zera no dia UTC seguinte', () => {
     assert.ok(limits.DAILY_TOTAL < 100);
+    assert.deepEqual(limits.DAILY_SHARE, { confirmar: 50, esqueci: 30 });
+    assert.equal(limits.DAILY_SHARE.confirmar + limits.DAILY_SHARE.esqueci, limits.DAILY_TOTAL);
     const t0 = Date.UTC(2026, 11, 22, 10);
-    for (let i = 0; i < 80; i += 1) assert.equal(limits.consumeSend(1000 + i, `ip-${i}`, `p${i}@exemplo.test`, t0).ok, true);
+    for (let i = 0; i < 50; i += 1) assert.equal(limits.consumeSend(1000 + i, `ip-${i}`, `p${i}@exemplo.test`, t0).ok, true);
     const r = limits.consumeSend(5000, 'ip-novo', null, t0);
     assert.equal(r.scope, 'daily');
     assert.equal(r.retryAfter, 14 * 3600);

@@ -3,9 +3,11 @@
 // POST /api/users/forgot-password   Body: { email }            (sem sessão)
 // POST /api/users/reset-password    Body: { token, password }  (sem sessão)
 //
-// Só vale para e-mail CONFIRMADO (email_verified_at, migração 028) e para
-// uma conta só com esse endereço (sem diferença de maiúsculas). Quem não
-// confirmou segue com a chave de recuperação.
+// Só vale para e-mail CONFIRMADO (email_verified_at, migração 028). Contas
+// não confirmadas não contam; se houver mais de uma confirmada com o mesmo
+// endereço, só a de grafia idêntica. Quem não confirmou segue com a chave.
+// Limites do esqueci são próprios (lib/email-limits.js): nenhum contador é
+// dividido com o confirmar, então nenhum 429 diz se a conta existe.
 // forgot-password responde SEMPRE o mesmo, logo, antes de procurar a conta:
 // o resto (procurar, limites por destinatário/pessoa/total, enviar) roda
 // depois da resposta. Assim resposta e tempo não dizem se a conta existe.
@@ -20,7 +22,7 @@ const { db } = require('../lib/db');
 const { sendEmail, emailConfigured } = require('../lib/email');
 const { emitirTokenNovaSenha, lerTokenNovaSenha, tokenValePara } = require('../lib/reset-token');
 const { resetPasswordMessage } = require('../lib/email-templates');
-const { consumeSend, consumeForgot, consumeReset, clientIp } = require('../lib/email-limits');
+const { consumeForgotSend, consumeForgot, consumeReset, clientIp } = require('../lib/email-limits');
 const { gravarNovaSenha } = require('../lib/password-sessions');
 const { clearAttempts } = require('../lib/password-attempts');
 
@@ -37,13 +39,15 @@ const PASSWORD_LONG = 'A senha pode ter no máximo 200 caracteres.';
 const SAME_PASSWORD = 'Escolha uma senha diferente da atual.';
 const RESET_OK = 'Senha trocada. Entre com a nova senha.';
 
-// Linha da conta pelo e-mail, sem diferença de maiúsculas e espaços.
+// Só contas CONFIRMADAS com o endereço, sem diferença de maiúsculas e
+// espaços (achado P1 do Argos no #96: um cadastro com outra grafia, não
+// confirmado, não pode travar a recuperação da dona).
 const FIND_SQL =
-  `SELECT id, email, password,
-          (to_jsonb(users) ->> 'email_verified_at') IS NOT NULL AS verified
+  `SELECT id, email, password, true AS verified
    FROM users
    WHERE lower(btrim(email)) = $1
-   LIMIT 2`;
+     AND (to_jsonb(users) ->> 'email_verified_at') IS NOT NULL
+   LIMIT 10`;
 const BY_ID_SQL =
   `SELECT id, email, password,
           (to_jsonb(users) ->> 'email_verified_at') IS NOT NULL AS verified
@@ -62,15 +66,26 @@ function tooMany(res, retryAfter) {
   return res.status(429).json({ error: TOO_MANY, code: 'too_many_requests' });
 }
 
-// Depois da resposta. Nunca lança; log só com o código.
-async function enviarLinkSePuder(email, ip) {
+// Mais de uma conta confirmada com o mesmo endereço normalizado: só a de
+// grafia idêntica à digitada; sem idêntica, ninguém.
+function escolherConta(linhas, digitado) {
+  if (linhas.length === 1) return linhas[0];
+  const iguais = linhas.filter((u) => String(u.email).trim() === digitado);
+  return iguais.length === 1 ? iguais[0] : null;
+}
+
+// Depois da resposta. Nunca lança; log só com um motivo curto, sem dados.
+async function enviarLinkSePuder(email, digitado) {
   try {
     const r = await db.query(FIND_SQL, [email]);
-    // Nenhuma conta, mais de uma (só difere nas maiúsculas) ou não confirmada: nada.
-    if (r.rows.length !== 1) return 'sem_conta';
-    const usuario = r.rows[0];
-    if (usuario.verified !== true || !usuario.password) return 'nao_confirmado';
-    const limite = consumeSend(usuario.id, ip, usuario.email);
+    if (r.rows.length === 0) return 'sem_conta';
+    const usuario = escolherConta(r.rows, digitado);
+    if (!usuario) {
+      console.warn('Esqueci a senha: mais de uma conta confirmada sem grafia idêntica; nada enviado.');
+      return 'ambiguo';
+    }
+    if (!usuario.password) return 'sem_senha';
+    const limite = consumeForgotSend(usuario.email);
     if (!limite.ok) return 'limite';
     const enviado = await sendEmail({ to: usuario.email, ...resetPasswordMessage(emitirTokenNovaSenha(usuario)) });
     return enviado.ok ? 'enviado' : 'falhou';
@@ -85,13 +100,13 @@ let ultimoEnvio = Promise.resolve();
 router.post('/forgot-password', (req, res) => {
   const limite = consumeForgot(clientIp(req));
   if (!limite.ok) return tooMany(res, limite.retryAfter);
-  const email = normalizar(req.body && req.body.email);
+  const digitado = typeof (req.body && req.body.email) === 'string' ? req.body.email.trim() : '';
+  const email = digitado.toLowerCase();
   if (!emailValido(email)) return res.status(400).json({ error: INVALID_EMAIL, code: 'invalid_email' });
   // Sem a chave do Resend, ninguém recebe nada: dizer isso não revela contas.
   if (!emailConfigured()) return res.status(503).json({ error: UNAVAILABLE, code: 'email_unavailable' });
-  const ip = clientIp(req);
   res.json({ ok: true, message: FORGOT_OK });
-  ultimoEnvio = new Promise((resolve) => setImmediate(() => enviarLinkSePuder(email, ip).then(resolve, resolve)));
+  ultimoEnvio = new Promise((resolve) => setImmediate(() => enviarLinkSePuder(email, digitado).then(resolve, resolve)));
 });
 
 router.post('/reset-password', async (req, res) => {

@@ -41,8 +41,12 @@ function resetDb() {
   ];
   db.supports = [{ post_id: 10, user_id: 3, created_at: new Date() }];
   db.blocks = [];
-  db.pairs = []; // [a, b] em Duo/Rival ativo
+  // Duo na mesma missão: { user_id, partner_id, status }.
+  db.duoMissions = [];
+  // Par por mission_matches: { status, a: { user_id, status }, b: { user_id, status } }.
+  db.matches = [];
   db.ready = true;
+  db.regclassError = null;
   db.failInsert = null;
   db.queries = [];
   resetForTests();
@@ -61,7 +65,10 @@ function handle(sql, params = []) {
   db.queries.push({ text, params });
   if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text)) return { rows: [] };
   if (/adult_confirmed/.test(text)) return { rows: [{ adult_confirmed: true }] };
-  if (/to_regclass\('public\.user_blocks'\)/.test(text)) return { rows: [{ ready: db.ready }] };
+  if (/to_regclass\('public\.user_blocks'\)/.test(text)) {
+    if (db.regclassError) throw Object.assign(new Error('conexão caiu'), { code: db.regclassError });
+    return { rows: [{ ready: db.ready }] };
+  }
 
   // Bloqueio entre duas pessoas.
   if (/^SELECT 1 FROM user_blocks WHERE \(blocker_id = \$1 AND blocked_id = \$2\)/.test(text)) {
@@ -74,9 +81,17 @@ function handle(sql, params = []) {
     return { rows: [], rowCount: 1 };
   }
   // Par ativo (lib/community-blocks.js, activePairBetween).
+  // O simulador segue o SQL: o filtro de status das duas missões do par só
+  // vale se estiver na consulta (sem a correção, o par concluído contaria).
   if (/^SELECT 1 FROM missions m WHERE m\.status = 'active'/.test(text) && /mission_matches/.test(text)) {
     const [a, b] = params.map(Number);
-    return { rows: db.pairs.some(([x, y]) => (x === a && y === b) || (x === b && y === a)) ? [{ '?column?': 1 }] : [] };
+    const same = (x, y) => (x === a && y === b) || (x === b && y === a);
+    const duo = db.duoMissions.some((m) => m.status === 'active' && same(m.user_id, m.partner_id));
+    const exigeAtivas = /ma\.status = 'active' AND mb\.status = 'active'/.test(text);
+    const par = db.matches.some((mm) => mm.status === 'active'
+      && (!exigeAtivas || (mm.a.status === 'active' && mm.b.status === 'active'))
+      && same(mm.a.user_id, mm.b.user_id));
+    return { rows: duo || par ? [{ '?column?': 1 }] : [] };
   }
 
   // Autor do post / comentário para bloquear.
@@ -218,13 +233,55 @@ describe('Comunidade: bloquear pessoa', { concurrency: 1 }, () => {
   });
 
   test('negado: Duo/Rival ativo entre os dois: 409 active_pair, nada gravado, missão e par intactos', async () => {
-    db.pairs = [[1, 2]];
+    db.matches = [{ status: 'active', a: { user_id: 1, status: 'active' }, b: { user_id: 2, status: 'active' } }];
     const r = await call('POST', '/foco/posts/10/block');
     assert.equal(r.status, 409);
     assert.equal(r.body.code, 'active_pair');
     assert.match(r.body.error, /chat da missão/);
     assert.equal(db.blocks.length, 0);
     assert.deepEqual(writes(), []);
+  });
+
+  test('negado: Duo na mesma missão ativa: 409 active_pair', async () => {
+    db.duoMissions = [{ user_id: 2, partner_id: 1, status: 'active' }];
+    const r = await call('POST', '/foco/posts/10/block');
+    assert.equal(r.status, 409);
+    assert.equal(db.blocks.length, 0);
+  });
+
+  for (const [caso, a, b] of [
+    ['minha missão concluída', 'completed', 'active'],
+    ['missão do outro abandonada', 'active', 'abandoned'],
+    ['as duas concluídas', 'completed', 'completed']
+  ]) {
+    test(`par por mission_matches com ${caso}: deixa bloquear (o chat já não aparece no site)`, async () => {
+      db.matches = [{ status: 'active', a: { user_id: 1, status: a }, b: { user_id: 2, status: b } }];
+      const r = await call('POST', '/foco/posts/10/block');
+      assert.equal(r.status, 200);
+      assert.deepEqual(db.blocks.map((x) => [x.blocker_id, x.blocked_id]), [[1, 2]]);
+    });
+  }
+
+  test('Duo na mesma missão já concluída: deixa bloquear', async () => {
+    db.duoMissions = [{ user_id: 2, partner_id: 1, status: 'completed' }];
+    assert.equal((await call('POST', '/foco/posts/10/block')).status, 200);
+  });
+
+  test('negado (falha fechada): erro de banco ao conferir a tabela dá 500, nunca lista sem filtro', async () => {
+    db.blocks = [{ id: 1, blocker_id: 1, blocked_id: 2 }];
+    db.regclassError = '57P01';
+    const pagina = await call('GET', '/foco');
+    assert.equal(pagina.status, 500);
+    assert.equal(pagina.raw.includes('post da pessoa 2'), false);
+    const feed = await call('GET', '/foco/posts');
+    assert.equal(feed.status, 500);
+    assert.equal(feed.raw.includes('post da pessoa 2'), false);
+    assert.equal((await call('GET', '/foco/highlights')).status, 500);
+    assert.equal((await call('GET', '/foco/posts/10/comments')).status, 500);
+    assert.equal((await call('POST', '/foco/posts/10/support')).status, 500);
+    assert.equal((await call('POST', '/foco/posts/10/comments', { body: { content: 'oi' } })).status, 500);
+    assert.ok(!db.queries.some((q) => /^INSERT INTO community_(post|comment)_supports|^INSERT INTO community_comments/.test(q.text)), 'nada gravado');
+    assert.equal(logged.some((l) => l.includes('post da pessoa')), false);
   });
 
   test('bloquear nunca mexe em missões nem pares (só grava em user_blocks)', async () => {

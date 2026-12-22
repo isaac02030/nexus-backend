@@ -149,7 +149,7 @@ describe('last_login_at: hora do login e do cadastro', { concurrency: 1 }, () =>
 
   test('o token e a resposta do login seguem iguais (sem last_login_at)', async () => {
     const res = await login(SENHA);
-    assert.deepEqual(Object.keys(jwt.decode(res.body.token)).sort(), ['exp', 'iat', 'userId', 'username']);
+    assert.deepEqual(Object.keys(jwt.decode(res.body.token)).sort(), ['exp', 'iat', 'iat_ms', 'userId', 'username']);
     assert.equal(JSON.stringify(res.body).includes('last_login'), false);
   });
 

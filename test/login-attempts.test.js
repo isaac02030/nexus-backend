@@ -80,10 +80,13 @@ describe('limite de tentativas no login', { concurrency: 1 }, () => {
   });
 
   test('cadastro, login e perfil usam a mesma validade de 30 dias', () => {
+    // Desde a migração 028 as três assinam pelo mesmo lugar (assinarSessao).
     const codigo = fs.readFileSync(path.join(__dirname, '..', 'routes', 'users.js'), 'utf8');
-    const encontrados = codigo.match(/expiresIn: '\d+d'/g) || [];
-    assert.equal(encontrados.length, 3);
-    assert.deepEqual([...new Set(encontrados)], ["expiresIn: '30d'"]);
+    assert.equal((codigo.match(/assinarSessao\(user\)/g) || []).length, 3);
+    assert.equal(/jwt\.sign\(/.test(codigo), false);
+    const sessoes = fs.readFileSync(path.join(__dirname, '..', 'lib', 'password-sessions.js'), 'utf8');
+    assert.match(sessoes, /SESSION_TTL = '30d'/);
+    assert.equal((sessoes.match(/expiresIn:/g) || []).length, 1);
   });
 
   test('5 erradas travam: a 5ª já responde 429 com Retry-After', async () => {

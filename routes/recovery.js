@@ -11,6 +11,7 @@ const bcrypt = require('bcryptjs');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { emitir, ler, VALIDADE_DIAS } = require('../lib/recovery-key');
+const { gravarNovaSenha } = require('../lib/password-sessions');
 const { lockedForSeconds, recordWrong, clearAttempts } = require('../lib/password-attempts');
 
 const router = express.Router();
@@ -112,10 +113,9 @@ router.post('/recover', async (req, res) => {
 
   try {
     const hashNovo = await bcrypt.hash(senha, 10);
-    const atualiza = await db.query(
-      'UPDATE users SET password = $1, updated_at = NOW() WHERE id = $2 AND password = $3 RETURNING id',
-      [hashNovo, usuario.id, hashAtual]
-    );
+    // Grava também a hora da troca: as sessões abertas antes param de
+    // valer (migração 028). Sem a 028, grava só a senha, como antes.
+    const atualiza = await gravarNovaSenha(db, { userId: usuario.id, hashNovo, hashAtual });
     if (!atualiza.rows.length) return chaveRecusada(res, tentativa);
   } catch (err) {
     return res.status(503).json({ error: ERRO_INDISPONIVEL, code: 'recovery_unavailable' });

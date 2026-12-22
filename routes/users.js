@@ -5,7 +5,7 @@
 
 const express  = require('express');
 const bcrypt   = require('bcryptjs');
-const jwt      = require('jsonwebtoken');
+const { assinarSessao } = require('../lib/password-sessions');
 const { db } = require('../lib/db');
 const { validateReminderPayload, deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { PAUSA_HORAS } = require('../lib/reminder-pause');
@@ -127,11 +127,7 @@ router.post('/register', async (req, res) => {
     // Criar token JWT — é como um "cartão de identificação" digital.
     // Validade de 30 dias: acompanha o ciclo da missão, para o aviso e a
     // sessão não caírem no meio do caminho. Sem rota nova nem migração.
-    const token = jwt.sign(
-      { userId: user.id, username: user.username },
-      process.env.JWT_SECRET,
-      { expiresIn: '30d' }
-    );
+    const token = assinarSessao(user);
 
     res.status(201).json({ user, token });
 
@@ -237,11 +233,7 @@ router.post('/login', async (req, res) => {
     recordLogin(db, user.id).catch(() => {});
 
     // Gerar novo token
-    const token = jwt.sign(
-      { userId: user.id, username: user.username },
-      process.env.JWT_SECRET,
-      { expiresIn: '30d' }
-    );
+    const token = assinarSessao(user);
 
     // Os mesmos campos do /me. legal.needs_acceptance: o site mostra a
     // tela de reaceitação.
@@ -764,12 +756,7 @@ router.put('/profile', auth, async (req, res) => {
     const user = result.rows[0];
 
     // Gerar novo token com username atualizado
-    const jwt = require('jsonwebtoken');
-    const token = jwt.sign(
-      { userId: user.id, username: user.username },
-      process.env.JWT_SECRET,
-      { expiresIn: '30d' }
-    );
+    const token = assinarSessao(user);
 
     res.json({ user, token, message: 'Perfil atualizado!' });
 

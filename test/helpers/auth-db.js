@@ -3,7 +3,8 @@
 // função responde essa consulta ("a conta existe", ou não, para os ids de
 // `missing`) e passa o resto para o simulador do próprio teste, que não
 // vê a consulta do login (as contagens de consultas dele não mudam).
-const AUTH_SQL = /^\s*SELECT 1 FROM users WHERE id = \$1\s*$/;
+const { AUTH_USER_SQL } = require('../../lib/password-sessions');
+const AUTH_SQL = { test: (sql) => String(sql) === AUTH_USER_SQL };
 
 function withAuthDb(handler, { missing = () => false } = {}) {
   return function query(sql, params) {

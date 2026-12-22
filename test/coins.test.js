@@ -14,7 +14,7 @@ const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
 const { NOTE_CONSENT_SQL, consentRows } = require('./helpers/note-consent-db');
 const {
-  SHAPES, validDateKey, previousDateKey, awardDayCoin, coinState
+  SHAPES, PERMISSION_WARNING, validDateKey, previousDateKey, awardDayCoin, coinState
 } = require('../lib/coins');
 const { missingText } = require('../routes/coins');
 const { ACCOUNT_DELETION_STEPS } = require('../lib/account-deletion');
@@ -83,6 +83,16 @@ describe('awardDayCoin (dentro da transação)', () => {
     const c = cliente(() => { throw Object.assign(new Error('x'), { code: '42P01' }); });
     assert.equal(await awardDayCoin(c, 5, '2026-12-22'), 0);
     assert.equal(c.log[c.log.length - 1].t, 'ROLLBACK TO SAVEPOINT moeda_do_dia');
+  });
+
+  test('sem permissão (42501): desfaz só o SAVEPOINT, devolve 0 e avisa no log sem dado pessoal', async (t) => {
+    const avisos = [];
+    t.mock.method(console, 'warn', (...a) => { avisos.push(a.join(' ')); });
+    const c = cliente(() => { throw Object.assign(new Error('permission denied for table coin_ledger'), { code: '42501' }); });
+    assert.equal(await awardDayCoin(c, 5, '2026-12-22'), 0);
+    assert.equal(c.log[c.log.length - 1].t, 'ROLLBACK TO SAVEPOINT moeda_do_dia');
+    assert.deepEqual(avisos, [PERMISSION_WARNING]);
+    assert.doesNotMatch(avisos[0], /2026-12-22|\b5\b|dia:/);
   });
 
   test('negado: outro erro sobe (o registro inteiro é desfeito)', async () => {
@@ -295,6 +305,16 @@ describe('moedas: rotas e registro (banco simulado)', { concurrency: 1 }, () => 
     assert.equal(r.status, 201);
     assert.equal(r.body.coins_earned, 0);
     assert.ok(db.queries.includes('ROLLBACK TO SAVEPOINT moeda_do_dia'));
+  });
+
+  test('sem permissão na tabela de moedas (42501): o registro do dia é salvo, sem moeda', async (t) => {
+    t.mock.method(console, 'warn', () => {});
+    db.falhaMoeda = Object.assign(new Error('x'), { code: '42501' });
+    const r = await pedir('POST', '/api/checkins', { mission_id: 7 });
+    assert.equal(r.status, 201);
+    assert.equal(r.body.coins_earned, 0);
+    assert.ok(db.queries.includes('COMMIT'));
+    assert.equal(db.checkins.length, 1);
   });
 
   test('negado: outro erro na moeda desfaz o registro inteiro (500)', async () => {

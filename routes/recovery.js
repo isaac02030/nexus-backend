@@ -11,7 +11,7 @@ const bcrypt = require('bcryptjs');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { emitir, ler, VALIDADE_DIAS } = require('../lib/recovery-key');
-const { gravarNovaSenha } = require('../lib/password-sessions');
+const { gravarNovaSenha, PASSWORD_VERSION_SQL, normalizarVersao } = require('../lib/password-sessions');
 const { lockedForSeconds, recordWrong, clearAttempts } = require('../lib/password-attempts');
 
 const router = express.Router();
@@ -45,12 +45,15 @@ function chaveRecusada(res, tentativa) {
 // POST /api/users/recovery-key — com sessão. Devolve a chave uma vez.
 router.post('/recovery-key', auth, async (req, res) => {
   try {
+    // O hash e a versão da senha na MESMA consulta: se a senha mudou depois
+    // do auth deste pedido, a sessão já é antiga e não leva chave (028).
     const result = await db.query(
-      'SELECT id, email, password FROM users WHERE id = $1',
+      `SELECT id, email, password, ${PASSWORD_VERSION_SQL} AS password_changed_ms
+       FROM users WHERE id = $1`,
       [req.user.userId]
     );
     const usuario = result.rows[0];
-    if (!usuario) {
+    if (!usuario || normalizarVersao(usuario.password_changed_ms) !== req.passwordVersion) {
       return res.status(401).json({ error: 'Sessão encerrada. Entre de novo.', code: 'session_ended' });
     }
     return res.json({ key: emitir(usuario), days: VALIDADE_DIAS });

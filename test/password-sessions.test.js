@@ -15,75 +15,73 @@ const auth = require('../middleware/auth');
 const { resetAllAttempts } = require('../lib/password-attempts');
 const { emitir } = require('../lib/recovery-key');
 const {
-  AUTH_USER_SQL, assinarSessao, horaDaSessaoMs, sessaoAnteriorATroca
+  AUTH_USER_SQL, PASSWORD_VERSION_SQL, assinarSessao, normalizarVersao, sessaoAnteriorATroca
 } = require('../lib/password-sessions');
 
+const norm = (sql) => String(sql).replace(/\s+/g, ' ').trim();
 const TROCA = Date.UTC(2026, 11, 22, 12, 0, 0, 500); // 12:00:00.500 UTC
 
-describe('sessaoAnteriorATroca: o segundo do iat', () => {
-  const sessao = (ms, comMs = true) => ({ iat: Math.floor(ms / 1000), ...(comMs ? { iat_ms: ms } : {}) });
-
-  test('senha nunca trocada (vazio ou 028 ausente): nada muda', () => {
+describe('sessaoAnteriorATroca: versão da senha e o segundo do iat', () => {
+  test('senha nunca trocada (vazio ou 028 ausente): qualquer sessão válida passa', () => {
     for (const vazio of [null, undefined, '']) {
-      assert.equal(sessaoAnteriorATroca(sessao(TROCA - 86400000), vazio), false);
+      assert.equal(sessaoAnteriorATroca({ iat: 1, pv: 0 }, vazio), false);
+      assert.equal(sessaoAnteriorATroca({ iat: 1, pv: TROCA }, vazio), false); // 028 revertida
+      assert.equal(sessaoAnteriorATroca({ iat: 1 }, vazio), false);
     }
   });
 
-  test('negado: sessão de antes da troca, com ms, no mesmo segundo', () => {
-    assert.equal(sessaoAnteriorATroca(sessao(TROCA - 1), TROCA), true);
-    assert.equal(sessaoAnteriorATroca(sessao(TROCA - 400), TROCA), true);
+  test('com versão: só a versão atual passa', () => {
+    assert.equal(sessaoAnteriorATroca({ iat: 1, pv: TROCA }, TROCA), false);
+    assert.equal(sessaoAnteriorATroca({ iat: 1, pv: TROCA }, String(TROCA)), false); // bigint do pg vem texto
   });
 
-  test('sessão de depois da troca, no mesmo segundo, passa (com ms)', () => {
-    assert.equal(sessaoAnteriorATroca(sessao(TROCA), TROCA), false);
-    assert.equal(sessaoAnteriorATroca(sessao(TROCA + 1), TROCA), false);
+  test('negado: versão antiga, zero, de outra troca, ou estranha', () => {
+    const agoraS = Math.floor(TROCA / 1000) + 3600; // iat depois da troca não salva versão errada
+    for (const pv of [0, TROCA - 1, TROCA + 1, String(TROCA), null, -5, 1.5]) {
+      assert.equal(sessaoAnteriorATroca({ iat: agoraS, pv }, TROCA), true, String(pv));
+    }
   });
 
-  test('negado: sessão sem ms (antiga) no mesmo segundo da troca, antes ou depois', () => {
-    assert.equal(sessaoAnteriorATroca(sessao(TROCA - 1, false), TROCA), true);
-    assert.equal(sessaoAnteriorATroca(sessao(TROCA + 499, false), TROCA), true);
-  });
-
-  test('sessão sem ms só passa se o segundo inteiro for depois da troca', () => {
-    assert.equal(sessaoAnteriorATroca(sessao(TROCA + 500, false), TROCA), false); // 12:00:01
-    // Troca no segundo exato: iat igual = pode ter saído no mesmo ms; fecha.
+  test('negado: sessão antiga sem versão no mesmo segundo da troca, antes ou depois', () => {
+    assert.equal(sessaoAnteriorATroca({ iat: Math.floor(TROCA / 1000) }, TROCA), true);
     const redondo = Date.UTC(2026, 11, 22, 12, 0, 0, 0);
     assert.equal(sessaoAnteriorATroca({ iat: redondo / 1000 }, redondo), true);
-    assert.equal(sessaoAnteriorATroca({ iat: redondo / 1000 + 1 }, redondo), false);
   });
 
-  test('negado: iat_ms de outro segundo é ignorado e vale só o iat', () => {
-    const forjado = { iat: Math.floor((TROCA - 5000) / 1000), iat_ms: TROCA + 60000 };
-    assert.deepEqual(horaDaSessaoMs(forjado), { ms: forjado.iat * 1000, exato: false });
-    assert.equal(sessaoAnteriorATroca(forjado, TROCA), true);
+  test('sessão antiga sem versão só passa se o segundo inteiro for depois da troca', () => {
+    assert.equal(sessaoAnteriorATroca({ iat: Math.floor(TROCA / 1000) + 1 }, TROCA), false);
   });
 
   test('negado: sem iat ou com troca ilegível, fecha', () => {
     assert.equal(sessaoAnteriorATroca({ userId: 1 }, TROCA), true);
     assert.equal(sessaoAnteriorATroca({ iat: 'x' }, TROCA), true);
-    assert.equal(sessaoAnteriorATroca(sessao(TROCA + 9000), 'abc'), true);
-  });
-
-  test('o pg devolve bigint como texto: funciona igual', () => {
-    assert.equal(sessaoAnteriorATroca(sessao(TROCA - 1), String(TROCA)), true);
-    assert.equal(sessaoAnteriorATroca(sessao(TROCA + 1), String(TROCA)), false);
+    assert.equal(sessaoAnteriorATroca({ iat: 9e9, pv: 1 }, 'abc'), true);
   });
 });
 
 describe('assinarSessao', () => {
-  test('iat_ms e iat do mesmo instante, validade de 30 dias', () => {
-    const agora = TROCA + 123;
-    const dados = jwt.decode(assinarSessao({ id: 3, username: 'ana' }, agora));
-    assert.equal(dados.iat_ms, agora);
-    assert.equal(dados.iat, Math.floor(agora / 1000));
+  test('leva só id, apelido e a versão; validade de 30 dias', () => {
+    const dados = jwt.decode(assinarSessao({ id: 3, username: 'ana' }, String(TROCA)));
+    assert.equal(dados.pv, TROCA);
     assert.equal(dados.exp - dados.iat, 30 * 86400);
-    assert.deepEqual(Object.keys(dados).sort(), ['exp', 'iat', 'iat_ms', 'userId', 'username']);
+    assert.deepEqual(Object.keys(dados).sort(), ['exp', 'iat', 'pv', 'userId', 'username']);
+  });
+
+  test('versão vazia ou estranha vira 0; nada da senha nem do hash no token', () => {
+    for (const v of [undefined, null, '', 'abc', -1]) {
+      assert.equal(jwt.decode(assinarSessao({ id: 3, username: 'a' }, v)).pv, 0);
+    }
+    assert.equal(normalizarVersao('1797940800500'), 1797940800500);
+    const src = fs.readFileSync(path.join(__dirname, '..', 'lib', 'password-sessions.js'), 'utf8');
+    const assinatura = src.slice(src.indexOf('function assinarSessao'), src.indexOf('function normalizarVersao'));
+    assert.doesNotMatch(assinatura, /password|hash/i);
   });
 
   test('a consulta do login não quebra sem a 028 (to_jsonb) e não traz a senha', () => {
     assert.match(AUTH_USER_SQL, /to_jsonb\(users\) ->> 'password_changed_at'/);
     assert.match(AUTH_USER_SQL, /WHERE id = \$1/);
     assert.doesNotMatch(AUTH_USER_SQL, /password[^_]|password$/);
+    assert.equal(AUTH_USER_SQL.includes(PASSWORD_VERSION_SQL), true);
   });
 });
 
@@ -166,7 +164,7 @@ describe('auth e troca de senha (banco simulado)', { concurrency: 1 }, () => {
   });
 
   test('negado: sessão de antes da troca leva 401 session_ended', async () => {
-    const antes = assinarSessao({ id: 7, username: 'a' }, Date.now() - 60000);
+    const antes = assinarSessao({ id: 7, username: 'a' }); // versão 0
     estado.trocaMs = Date.now() - 1000;
     const r = await pedir('GET', '/protegida', null, antes);
     assert.equal(r.status, 401);
@@ -176,7 +174,7 @@ describe('auth e troca de senha (banco simulado)', { concurrency: 1 }, () => {
 
   test('sessão nova, de depois da troca, entra', async () => {
     estado.trocaMs = Date.now() - 1000;
-    const r = await pedir('GET', '/protegida', null, assinarSessao({ id: 7, username: 'a' }));
+    const r = await pedir('GET', '/protegida', null, assinarSessao({ id: 7, username: 'a' }, estado.trocaMs));
     assert.equal(r.status, 200);
   });
 
@@ -197,7 +195,7 @@ describe('auth e troca de senha (banco simulado)', { concurrency: 1 }, () => {
   });
 
   test('troca pela chave: grava a hora e encerra as sessões de antes', async () => {
-    const antes = assinarSessao({ id: 7, username: 'a' }, Date.now() - 5000);
+    const antes = assinarSessao({ id: 7, username: 'a' });
     assert.equal((await pedir('GET', '/protegida', null, antes)).status, 200);
 
     const chave = emitir({ id: 7, email: estado.email, password: estado.hash });
@@ -214,7 +212,7 @@ describe('auth e troca de senha (banco simulado)', { concurrency: 1 }, () => {
     assert.equal(depois.status, 401);
     assert.equal(depois.dados.code, 'session_ended');
     // Quem entra de novo, com a senha nova, recebe sessão que vale.
-    assert.equal((await pedir('GET', '/protegida', null, assinarSessao({ id: 7, username: 'a' }))).status, 200);
+    assert.equal((await pedir('GET', '/protegida', null, assinarSessao({ id: 7, username: 'a' }, estado.trocaMs))).status, 200);
   });
 
   test('sem a 028 (42703 no UPDATE): troca a senha como antes, sem a hora', async () => {
@@ -266,5 +264,119 @@ describe('migração 028', () => {
     assert.match(sql, /--\s+ALTER TABLE users DROP COLUMN IF EXISTS password_changed_at;/);
     assert.match(sql, /--\s+ALTER TABLE users DROP COLUMN IF EXISTS email_verified_at;/);
     assert.match(sql, /--\s+DELETE FROM schema_migrations WHERE version = '028_password_sessions';/);
+  });
+});
+
+// --- Concorrência (achado do Argos no #92): a troca acontece NO MEIO do
+// pedido. Com a hora de assinatura (código antigo), a sessão nova saía
+// viva; com a versão da senha, nasce recusada.
+describe('troca de senha no meio do pedido (banco simulado)', { concurrency: 1 }, () => {
+  const c = { hash: null, hashNovo: null, trocaMs: null, trocarApos: null };
+  const SENHA_VELHA = 'senha-velha-teste';
+  function trocar() {
+    c.hash = c.hashNovo;
+    c.trocaMs = Date.now();
+    c.trocarApos = null;
+  }
+  function handleC(sql, params = []) {
+    if (sql === AUTH_USER_SQL) {
+      const linha = { rows: [{ ok: 1, password_changed_ms: c.trocaMs === null ? null : String(c.trocaMs) }] };
+      if (c.trocarApos === 'auth') trocar(); // a troca entra logo depois do auth deste pedido
+      return linha;
+    }
+    const t = norm(sql);
+    if (/^SELECT id, username, email, password, bio/.test(t)) {
+      assert.ok(t.includes(PASSWORD_VERSION_SQL), 'o login lê a versão junto com o hash');
+      const linha = { rows: [{ id: 7, username: 'ana', email: 'a@exemplo.test', password: c.hash, password_changed_ms: c.trocaMs === null ? null : String(c.trocaMs) }] };
+      if (c.trocarApos === 'login-select') trocar(); // troca durante o bcrypt
+      return linha;
+    }
+    if (/^SELECT id, email, password/.test(t)) {
+      return { rows: [{ id: 7, email: 'a@exemplo.test', password: c.hash, password_changed_ms: c.trocaMs === null ? null : String(c.trocaMs) }] };
+    }
+    if (/^SELECT username, bio, avatar_url/.test(t)) return { rows: [{ username: 'ana', bio: null, avatar_url: null, adult_confirmed: true }] };
+    if (/^SELECT id FROM users WHERE username/.test(t)) return { rows: [] };
+    if (/^UPDATE users SET username/.test(t)) return { rows: [{ id: 7, username: 'ana', email: 'a@exemplo.test', bio: null, avatar_url: null, adult_confirmed: true }] };
+    return { rows: [], rowCount: 0 };
+  }
+  const appC = express();
+  appC.use(express.json());
+  appC.get('/protegida', auth, (req, res) => res.json({ ok: true }));
+  appC.use('/api/users', require('../routes/users'));
+  appC.use('/api/users', require('../routes/recovery'));
+  let srv;
+  let url;
+  async function ir(metodo, caminho, corpo, tk) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (tk) headers.Authorization = 'Bearer ' + tk;
+    const r = await fetch(url + caminho, { method: metodo, headers, body: corpo ? JSON.stringify(corpo) : undefined });
+    const bruto = await r.text();
+    return { status: r.status, dados: bruto ? JSON.parse(bruto) : {} };
+  }
+
+  before(async () => {
+    c.hashNovo = await bcrypt.hash('senha-nova-teste', 4);
+    mock.method(Pool.prototype, 'query', async (sql, params) => handleC(sql, params));
+    await new Promise((resolve) => { srv = http.createServer(appC).listen(0, '127.0.0.1', resolve); });
+    url = `http://127.0.0.1:${srv.address().port}`;
+  });
+  after(async () => {
+    mock.restoreAll();
+    if (srv) await new Promise((resolve) => srv.close(resolve));
+  });
+  beforeEach(async () => {
+    resetAllAttempts();
+    c.hash = await bcrypt.hash(SENHA_VELHA, 4);
+    c.trocaMs = null;
+    c.trocarApos = null;
+  });
+
+  test('negado: login com a senha velha durante a troca não deixa sessão viva', async () => {
+    c.trocarApos = 'login-select';
+    const r = await ir('POST', '/api/users/login', { email: 'a@exemplo.test', password: SENHA_VELHA });
+    assert.equal(r.status, 200); // a senha velha ainda valia quando foi lida
+    assert.notEqual(c.trocaMs, null);
+    assert.equal(JSON.stringify(r.dados).includes('password_changed'), false); // a versão não sai na resposta
+    const depois = await ir('GET', '/protegida', null, r.dados.token);
+    assert.equal(depois.status, 401);
+    assert.equal(depois.dados.code, 'session_ended');
+  });
+
+  test('negado: PUT /profile com sessão antiga durante a troca não deixa sessão viva', async () => {
+    const antiga = assinarSessao({ id: 7, username: 'ana' });
+    c.trocarApos = 'auth';
+    const r = await ir('PUT', '/api/users/profile', { username: 'ana' }, antiga);
+    assert.equal(r.status, 200);
+    assert.ok(r.dados.token);
+    assert.equal((await ir('GET', '/protegida', null, r.dados.token)).status, 401);
+    assert.equal((await ir('GET', '/protegida', null, antiga)).status, 401);
+  });
+
+  test('negado: /recovery-key com sessão antiga durante a troca não leva a chave da senha nova', async () => {
+    const antiga = assinarSessao({ id: 7, username: 'ana' });
+    c.trocarApos = 'auth';
+    const r = await ir('POST', '/api/users/recovery-key', null, antiga);
+    assert.equal(r.status, 401);
+    assert.equal(r.dados.code, 'session_ended');
+    assert.equal(r.dados.key, undefined);
+  });
+
+  test('sem troca no meio, os três seguem funcionando', async () => {
+    const login = await ir('POST', '/api/users/login', { email: 'a@exemplo.test', password: SENHA_VELHA });
+    assert.equal(login.status, 200);
+    assert.equal((await ir('GET', '/protegida', null, login.dados.token)).status, 200);
+    const perfil = await ir('PUT', '/api/users/profile', { username: 'ana' }, login.dados.token);
+    assert.equal((await ir('GET', '/protegida', null, perfil.dados.token)).status, 200);
+    const chave = await ir('POST', '/api/users/recovery-key', null, perfil.dados.token);
+    assert.equal(chave.status, 200);
+    assert.ok(chave.dados.key);
+  });
+
+  test('depois de uma troca, o login com a senha nova leva a versão atual e entra', async () => {
+    trocar();
+    const login = await ir('POST', '/api/users/login', { email: 'a@exemplo.test', password: 'senha-nova-teste' });
+    assert.equal(login.status, 200);
+    assert.equal(jwt.decode(login.dados.token).pv, c.trocaMs);
+    assert.equal((await ir('GET', '/protegida', null, login.dados.token)).status, 200);
   });
 });

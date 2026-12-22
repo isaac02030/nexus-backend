@@ -5,7 +5,7 @@
 
 const express  = require('express');
 const bcrypt   = require('bcryptjs');
-const { assinarSessao } = require('../lib/password-sessions');
+const { assinarSessao, PASSWORD_VERSION_SQL } = require('../lib/password-sessions');
 const { db } = require('../lib/db');
 const { validateReminderPayload, deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { PAUSA_HORAS } = require('../lib/reminder-pause');
@@ -202,6 +202,7 @@ router.post('/login', async (req, res) => {
     const result = await db.query(
       `SELECT id, username, email, password, bio, avatar_url, created_at, updated_at,
               (to_jsonb(users) ->> 'adult_confirmed_at') IS NOT NULL AS adult_confirmed,
+              ${PASSWORD_VERSION_SQL} AS password_changed_ms,
               ${LEGAL_SELECT}
        FROM users
        WHERE email = $1`,
@@ -233,8 +234,9 @@ router.post('/login', async (req, res) => {
     // sem tratamento (recordLogin já registra o erro e não relança).
     recordLogin(db, user.id).catch(() => {});
 
-    // Gerar novo token
-    const token = assinarSessao(user);
+    // Gerar novo token, com a versão da senha lida junto com o hash: se a
+    // senha mudou durante o bcrypt, esta sessão já nasce recusada (028).
+    const token = assinarSessao(user, user.password_changed_ms);
 
     // Os mesmos campos do /me. legal.needs_acceptance: o site mostra a
     // tela de reaceitação.
@@ -788,8 +790,9 @@ router.put('/profile', auth, async (req, res) => {
 
     const user = result.rows[0];
 
-    // Gerar novo token com username atualizado
-    const token = assinarSessao(user);
+    // Gerar novo token com username atualizado. Mantém a versão da senha
+    // que o auth conferiu neste pedido: troca no meio não deixa sessão viva.
+    const token = assinarSessao(user, req.passwordVersion);
 
     res.json({ user, token, message: 'Perfil atualizado!' });
 

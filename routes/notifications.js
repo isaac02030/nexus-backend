@@ -286,14 +286,18 @@ const TEXTO_NEUTRO_CORPO = 'Seu combinado de hoje continua aberto. Registre quan
 const TEXTO_VOLTA_TITULO = 'O Nexus continua aqui.';
 const TEXTO_VOLTA_CORPO = 'Sem culpa. Quando quiser voltar, é só abrir o app.';
 
-// Silêncio 22h-8h com a hora local conferida no envio; nenhum aviso em dia
-// difícil de HOJE; quem some recebe menos (3 dias) ou uma única volta (7 dias).
+// Silêncio 22h-8h com a hora local conferida no envio; nenhum aviso depois
+// do registro de hoje (o site promete «se você ainda não tiver registrado»);
+// nenhum aviso em dia difícil de HOJE; quem some recebe menos (3 dias) ou uma única volta (7 dias).
 // O teto de 3 por dia é por PESSOA (user_id + dia), não por missão.
-async function deliverRuleReminders(participant, mission, now, zone) {
+async function deliverRuleReminders(participant, mission, now, zone, todayDone = new Set()) {
   const dateKey = getLocalDateKey(now, zone);
   if (!dateKey) return;
   const partes = getZonedParts(now, zone);
   if (partes.hour >= 22 || partes.hour < 8) return;
+  // Já registrou o dia de hoje da missão (pelo número do dia no fuso da
+  // pessoa; o «registrar ontem» feito hoje não conta como hoje): nada sai.
+  if (todayDone.has(Number(participant.id))) return;
 
   // Dia difícil: só o dia local de hoje.
   const dificil = await db.query(
@@ -371,15 +375,26 @@ async function deliverRuleReminders(participant, mission, now, zone) {
   }
 }
 
+// N1 (21/12): ninguém escolhe mais horário. Conta antiga com horário
+// escolhido e fuso válido entra no modo da regra já no agendador, sem
+// gravar nada no banco; o horário antigo vira só a âncora do 1.º aviso
+// (buildSlotsByRule, horarioAntigo). Horário sem fuso continua inválido
+// (silêncio), como antes. Sem fuso e sem horário: legado, como antes.
+function n1ReminderSettings(reminderTime, timezone) {
+  const settings = resolveReminderSettings(reminderTime, timezone);
+  if (settings.mode === 'chosen') return { mode: 'regra', zone: settings.zone };
+  return settings;
+}
+
 async function deliverDueReminders(participant, mission, now, dayNumber, todayDone, yesterdayDone, isMissionDay = () => true) {
   // Pausa de 24 h (crise ou botão): nada sai até acabar; volta sozinho.
   // Sem conseguir ler a pausa (fora a 027 ausente): silêncio nesta rodada.
   if (await avisosEmSilencio(db, participant.id, now)) return;
-  const settings = resolveReminderSettings(participant.reminderTime, participant.timezone);
+  const settings = n1ReminderSettings(participant.reminderTime, participant.timezone);
   if (settings.mode === 'invalid') return;
 
   if (settings.mode === 'regra') {
-    await deliverRuleReminders(participant, mission, now, settings.zone);
+    await deliverRuleReminders(participant, mission, now, settings.zone, todayDone);
     return;
   }
 
@@ -425,7 +440,7 @@ async function deliverDueReminders(participant, mission, now, dayNumber, todayDo
 }
 
 function missionDayFor(participant, mission, now) {
-  const settings = resolveReminderSettings(participant.reminderTime, participant.timezone);
+  const settings = n1ReminderSettings(participant.reminderTime, participant.timezone);
   if (settings.mode === 'invalid') return null;
 
   // Sem cabeçalho nesta rotina. Fuso gravado, senão Lisboa.

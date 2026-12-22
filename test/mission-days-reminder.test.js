@@ -26,6 +26,9 @@ function handleQuery(sql, params = []) {
   const text = normalize(sql);
   // PR 86: o agendador lê a pausa antes de cada aviso (aqui, ninguém em pausa).
   if (isPauseReadSql(text)) return noPauseRows();
+  // Modo da regra (N1): perguntas da regra, aqui sem atividade nem hábito.
+  if (/last_login_at/i.test(text)) return { rows: [{ ultima: null }] };
+  if (/^SELECT created_at FROM checkins/i.test(text)) return { rows: [] };
 
   if (/^ALTER TABLE users/i.test(text) || /^CREATE TABLE IF NOT EXISTS notification_log/i.test(text)) {
     return { rows: [], rowCount: 0 };
@@ -48,8 +51,10 @@ function handleQuery(sql, params = []) {
   throw new Error(`SQL inesperada no teste: ${text}`);
 }
 
-// Dia 1: domingo, 01/11/2026 em São Paulo. 02:30 UTC de 08/11 = 23:30 de
-// sábado (Dia 7) em São Paulo, depois do lembrete das 23:00.
+// Dia 1: domingo, 01/11/2026 em São Paulo. N1 (22/12): conta com horário
+// antigo e fuso usa a regra; o horário (10:00) é a âncora do 1.º aviso.
+// 13:05 UTC de 07/11 = 10:05 de sábado (Dia 7) em São Paulo.
+const SABADO_1005 = new Date('2026-11-07T13:05:00.000Z');
 function mission(overrides) {
   return {
     id: 10,
@@ -59,7 +64,7 @@ function mission(overrides) {
     duration_days: 30,
     user_id: 1,
     partner_id: null,
-    user_reminder_time: '23:00',
+    user_reminder_time: '10:00',
     user_timezone: 'America/Sao_Paulo',
     partner_reminder_time: null,
     partner_timezone: null,
@@ -100,31 +105,26 @@ describe('lembrete e dias livres', { concurrency: 1 }, () => {
   test('sábado livre: nenhum lembrete, nem o principal', async () => {
     currentMission = mission({ mission_weekdays: [1, 2, 3, 4, 5] });
     reset();
-    await runReminderSweep(new Date('2026-11-08T02:30:00.000Z'));
+    await runReminderSweep(SABADO_1005);
     assert.equal(pushes.length, 0);
     assert.equal(inserts.length, 0);
   });
 
-  test('sábado é dia da missão: o lembrete sai', async () => {
+  test('sábado é dia da missão: o lembrete sai (texto neutro, na data local)', async () => {
     currentMission = mission({ mission_weekdays: [1, 3, 6] });
     reset();
-    await runReminderSweep(new Date('2026-11-08T02:30:00.000Z'));
+    await runReminderSweep(SABADO_1005);
     assert.equal(pushes.length, 1);
-    assert.match(pushes[0].body, /dia 7/);
+    assert.doesNotMatch(JSON.stringify(pushes[0]), /constancia|dia 7/);
+    assert.equal(inserts[0].kind, 'main');
     assert.equal(inserts[0].sentOn, '2026-11-07');
   });
 
-  test('extras também ficam de fora num dia livre', async () => {
-    // 16:05 UTC de sábado = 13:05 em São Paulo, hora do extra do meio-dia.
-    currentMission = mission({ mission_weekdays: [1, 2, 3, 4, 5] });
-    reset();
-    await runReminderSweep(new Date('2026-11-07T16:05:00.000Z'));
-    assert.equal(pushes.length, 0);
-
+  test('todos os dias (sem lista): o sábado também avisa', async () => {
     currentMission = mission({ mission_weekdays: null });
     reset();
-    await runReminderSweep(new Date('2026-11-07T16:05:00.000Z'));
-    assert.deepEqual(inserts.map(item => item.kind), ['extra_midday']);
+    await runReminderSweep(SABADO_1005);
+    assert.deepEqual(inserts.map(item => item.kind), ['main']);
   });
 
   test('ontem livre não vira aviso de "ontem falhou"', async () => {

@@ -1213,7 +1213,8 @@ router.post('/:slug/posts', auth, async (req, res) => {
   // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
   if (tooLongToFilter(content)) return res.status(400).json({ error: POST_TOO_LONG_MESSAGE });
   const crisisCheck = typeof content === 'string' ? checkCommunityText(content) : null;
-  if (crisisCheck) await pausarAvisosPorCrise(db, req.user.userId);
+  // Só crise de verdade pausa os avisos; o aviso calmo de alimentação não (Isaac, 22/12).
+  if (crisisCheck && crisisCheck.level !== 'aviso') await pausarAvisosPorCrise(db, req.user.userId);
   if (crisisCheck && crisisCheck.level === 'aviso') {
     return res.status(200).json({ posted: false, ...noticeResponseFields() });
   }
@@ -1595,7 +1596,8 @@ router.post('/:slug/posts/:postId/comments', auth, async (req, res) => {
   // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
   if (tooLongToFilter(content)) return res.status(400).json({ error: COMMENT_TOO_LONG_MESSAGE });
   const crisisCheck = typeof content === 'string' ? checkCommunityText(content) : null;
-  if (crisisCheck) await pausarAvisosPorCrise(db, req.user.userId);
+  // Só crise de verdade pausa os avisos; o aviso calmo de alimentação não (Isaac, 22/12).
+  if (crisisCheck && crisisCheck.level !== 'aviso') await pausarAvisosPorCrise(db, req.user.userId);
   if (crisisCheck && crisisCheck.level === 'aviso') {
     return res.status(200).json({ commented: false, ...noticeResponseFields() });
   }

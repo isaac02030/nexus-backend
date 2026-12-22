@@ -215,6 +215,25 @@ describe('pausa dos avisos quando o filtro de crise dispara', { concurrency: 1 }
     assert.deepEqual(db.pauses, []);
   });
 
+  // Isaac, 22/12: o aviso calmo de alimentação (crisis: false) NÃO pausa.
+  const AVISO_CALMO = 'nao posso comer doce, vou engordar';
+  for (const [onde, rota] of [['post', '/api/communities/estudo/posts'], ['comentário', '/api/communities/estudo/posts/1/comments']]) {
+    test(`negado: aviso calmo de alimentação no ${onde} não pausa os avisos`, async () => {
+      const res = await post(rota, { content: AVISO_CALMO }, { token: tokenFor(1) });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.crisis, false);
+      assert.equal(res.body.crisis_kind, 'alimentar_aviso');
+      assert.deepEqual(db.pauses, []);
+    });
+
+    test(`crise de alimentação de verdade no ${onde} continua pausando`, async () => {
+      const res = await post(rota, { content: 'vou vomitar tudo pra emagrecer' }, { token: tokenFor(1) });
+      assert.equal(res.body.crisis, true);
+      assert.ok(db.pauses.length >= 1);
+      for (const params of db.pauses) assert.deepEqual(params, [1, 24]);
+    });
+  }
+
   test('negado: sem login, crise não grava pausa nenhuma (401 antes de tudo)', async () => {
     for (const ponto of PONTOS) {
       const res = await post(ponto.path, ponto.body(CRISE), { token: null, method: ponto.method });

@@ -63,20 +63,21 @@ function handleQuery(sql, params = []) {
   throw new Error(`SQL inesperada no teste: ${text}`);
 }
 
-// Mesma dupla de test/reminder-sweep.test.js: às 02:30 UTC de 08/11 só o
-// usuário 1 (São Paulo, 23:00) está na hora do aviso; às 03:30 só o 2.
+// Dupla de teste, já no modo da regra (N1).
 function mission(overrides) {
   return {
     id: 10, title: 'constancia', mode: 'duo',
     started_at: new Date('2026-11-01T15:00:00.000Z'), duration_days: 7,
     user_id: 1, partner_id: 2,
-    user_reminder_time: '23:00', user_timezone: 'America/Sao_Paulo',
-    partner_reminder_time: '02:00', partner_timezone: 'Europe/Lisbon',
+    user_reminder_time: '10:00', user_timezone: 'America/Sao_Paulo',
+    partner_reminder_time: '13:00', partner_timezone: 'Europe/Lisbon',
     user_reminders_on: true, partner_reminders_on: true,
     ...overrides
   };
 }
-const AGORA_U1 = new Date('2026-11-08T02:30:00.000Z');
+// N1: 13:05 UTC de 07/11 = 10:05 em São Paulo e 13:05 em Lisboa: os dois
+// estão na hora da âncora (o horário antigo) pela regra.
+const AGORA_U1 = new Date('2026-11-07T13:05:00.000Z');
 const ROUTE_NOW = new Date('2026-12-22T09:00:00.000Z');
 
 const pushesFor = (userId) => pushes.filter((p) => p.userId === userId);
@@ -114,7 +115,7 @@ beforeEach(() => {
 });
 
 describe('(e) agendador de lembretes com pausa', { concurrency: 1 }, () => {
-  test('controle: sem pausa, o aviso das 23:00 sai para o usuário 1', async () => {
+  test('controle: sem pausa, o aviso sai para o usuário 1', async () => {
     await runReminderSweep(AGORA_U1);
     assert.equal(pushesFor(1).length, 1);
   });
@@ -122,23 +123,17 @@ describe('(e) agendador de lembretes com pausa', { concurrency: 1 }, () => {
   test('negado: em pausa (ex.: crise), nada sai para a pessoa', async () => {
     pausas.set(1, '2026-11-09T00:00:00.000Z'); // acaba depois de agora
     await runReminderSweep(AGORA_U1);
-    assert.deepEqual(pushes, []);
+    assert.deepEqual(pushesFor(1), []);
   });
 
   test('pausa vencida: os avisos voltam sozinhos', async () => {
-    pausas.set(1, '2026-11-08T02:29:00.000Z'); // venceu 1 min antes
+    pausas.set(1, '2026-11-07T13:04:00.000Z'); // venceu 1 min antes
     await runReminderSweep(AGORA_U1);
     assert.equal(pushesFor(1).length, 1);
   });
 
   test('a pausa de um não cala o outro da dupla', async () => {
-    // Às 03:30 UTC os dois estão na hora do aviso: o usuário 1 às 00:30 em
-    // São Paulo e o parceiro às 12:30 em Tóquio.
-    const agora = new Date('2026-11-08T03:30:00.000Z');
-    currentMission = mission({
-      user_reminder_time: '00:30', partner_reminder_time: '12:00',
-      partner_timezone: 'Asia/Tokyo', duration_days: 30
-    });
+    const agora = AGORA_U1;
     await runReminderSweep(agora);
     assert.ok(pushesFor(1).length >= 1, 'controle: sem pausa o usuário 1 recebe');
     assert.ok(pushesFor(2).length >= 1, 'controle: sem pausa o parceiro recebe');
@@ -181,11 +176,7 @@ describe('(e) agendador de lembretes com pausa', { concurrency: 1 }, () => {
   });
 
   test('falha ao ler a pausa de um não cala o outro da dupla', async () => {
-    const agora = new Date('2026-11-08T03:30:00.000Z');
-    currentMission = mission({
-      user_reminder_time: '00:30', partner_reminder_time: '12:00',
-      partner_timezone: 'Asia/Tokyo', duration_days: 30
-    });
+    const agora = AGORA_U1;
     falharLeitura = '57014';
     leiturasFalhas.add(1);
     await runReminderSweep(agora);

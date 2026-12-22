@@ -52,6 +52,16 @@ describe('sweep pela regra', { concurrency: 1 }, () => {
   const participante = { id: 5, reminderTime: null, timezone: 'Europe/Lisbon' };
   const missao = { id: 7, direction: 'mais', commitment_window: '' };
 
+  test('negado: já registrou o dia de hoje, nenhum aviso (22/12)', async () => {
+    await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon', new Set([5]));
+    assert.equal(enviados.length, 0);
+  });
+
+  test('o registro de outra pessoa não cala este aviso', async () => {
+    await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon', new Set([6]));
+    assert.equal(enviados.length, 1);
+  });
+
   test('às 9h, envia o aviso neutro uma vez', async () => {
     await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon');
     assert.equal(enviados.length, 1);

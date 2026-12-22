@@ -1,7 +1,12 @@
 // ============================================
 // NEXUS — Confirmar e-mail (senha por e-mail, PR 2 de 4; reunião 14)
 // POST /api/users/email/verify-request  (com sessão)  → envia o link
-// POST /api/users/email/verify          Body: { token } → confirma
+// POST /api/users/email/verify          (com sessão) Body: { token } → confirma
+//
+// Confirmar exige a sessão da PRÓPRIA pessoa (achado do Argos no #95): quem
+// recebeu o link por engano não tem a senha e não confirma a conta alheia.
+// Sem sessão: 401 login_to_verify (a página guarda o token, pede para
+// entrar e confirma com um toque). Sessão de outra pessoa: link inválido.
 //
 // Precisa da migração 028 (users.email_verified_at) e de RESEND_API_KEY.
 // Sem a chave: 503 (email_unavailable) e nada é enviado. Sem a 028: 503.
@@ -23,6 +28,7 @@ const UNAVAILABLE = 'Não deu para enviar o e-mail agora. Tente de novo mais tar
 const TOO_MANY = 'Muitos pedidos de e-mail. Tente de novo mais tarde.';
 const INVALID_LINK = 'Este link não vale mais. Peça um novo em Ajustes.';
 const VERIFY_UNAVAILABLE = 'Não deu para confirmar agora. Tente de novo em instantes.';
+const LOGIN_TO_VERIFY = 'Entre na sua conta para confirmar o e-mail.';
 const SESSION_ENDED = { error: 'Sessão encerrada. Entre de novo.', code: 'session_ended' };
 
 const EMAIL_STATE_SQL =
@@ -48,7 +54,7 @@ router.post('/email/verify-request', auth, async (req, res) => {
   if (usuario.has_column !== true) return res.status(503).json({ error: UNAVAILABLE, code: 'email_unavailable' });
   if (usuario.verified === true) return res.json({ sent: false, email_verified: true });
 
-  const limite = consumeSend(usuario.id, clientIp(req));
+  const limite = consumeSend(usuario.id, clientIp(req), usuario.email);
   if (!limite.ok) return tooMany(res, limite.retryAfter);
 
   const enviado = await sendEmail({ to: usuario.email, ...verifyEmailMessage(emitirToken(usuario)) });
@@ -56,12 +62,25 @@ router.post('/email/verify-request', auth, async (req, res) => {
   return res.json({ sent: true, email_verified: false });
 });
 
-router.post('/email/verify', async (req, res) => {
+// Sem cabeçalho de sessão: código próprio, para a página pedir o login.
+// Com cabeçalho: o auth de sempre (sessão vencida = session_ended).
+function sessionToVerify(req, res, next) {
+  if (!req.headers['authorization']) {
+    return res.status(401).json({ error: LOGIN_TO_VERIFY, code: 'login_to_verify' });
+  }
+  return auth(req, res, next);
+}
+
+router.post('/email/verify', (req, res, next) => {
   const limite = consumeVerify(clientIp(req));
   if (!limite.ok) return tooMany(res, limite.retryAfter);
-
+  return next();
+}, sessionToVerify, async (req, res) => {
   const dado = lerToken(req.body && req.body.token);
-  if (!dado) return res.status(400).json({ error: INVALID_LINK, code: 'invalid_token' });
+  // Token de outra pessoa que não a da sessão: a mesma resposta de link inválido.
+  if (!dado || dado.userId !== Number(req.user.userId)) {
+    return res.status(400).json({ error: INVALID_LINK, code: 'invalid_token' });
+  }
 
   try {
     const r = await db.query(EMAIL_STATE_SQL, [dado.userId]);

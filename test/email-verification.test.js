@@ -137,40 +137,64 @@ describe('limites (memória)', () => {
 
   test('por pessoa: 3 por hora; recusado não gasta', () => {
     const t0 = Date.UTC(2026, 11, 22, 10);
-    for (let i = 0; i < 3; i += 1) assert.equal(limits.consumeSend(1, `ip${i}`, t0).ok, true);
-    const r = limits.consumeSend(1, 'ip9', t0);
+    for (let i = 0; i < 3; i += 1) assert.equal(limits.consumeSend(1, `ip${i}`, null, t0).ok, true);
+    const r = limits.consumeSend(1, 'ip9', null, t0);
     assert.equal(r.ok, false);
     assert.equal(r.scope, 'person');
     assert.ok(r.retryAfter > 0);
-    assert.equal(limits.consumeSend(1, 'ip9', t0 + 60 * 60 * 1000).ok, true);
+    assert.equal(limits.consumeSend(1, 'ip9', null, t0 + 60 * 60 * 1000).ok, true);
   });
 
   test('por pessoa: 6 por dia', () => {
     const t0 = Date.UTC(2026, 11, 22, 1);
     let ok = 0;
-    for (let h = 0; h < 10; h += 1) if (limits.consumeSend(1, `ip${h}`, t0 + h * 61 * 60 * 1000).ok) ok += 1;
+    for (let h = 0; h < 10; h += 1) if (limits.consumeSend(1, `ip${h}`, null, t0 + h * 61 * 60 * 1000).ok) ok += 1;
     assert.ok(ok <= 6);
   });
 
   test('por IP: 10 por hora', () => {
     const t0 = Date.UTC(2026, 11, 22, 10);
-    for (let i = 0; i < 10; i += 1) assert.equal(limits.consumeSend(100 + i, 'mesmo-ip', t0).ok, true);
-    assert.equal(limits.consumeSend(200, 'mesmo-ip', t0).scope, 'ip');
+    for (let i = 0; i < 10; i += 1) assert.equal(limits.consumeSend(100 + i, 'mesmo-ip', null, t0).ok, true);
+    assert.equal(limits.consumeSend(200, 'mesmo-ip', null, t0).scope, 'ip');
   });
 
   test('total diário 80 (abaixo dos 100 do plano grátis), zera no dia UTC seguinte', () => {
     assert.ok(limits.DAILY_TOTAL < 100);
     const t0 = Date.UTC(2026, 11, 22, 10);
-    for (let i = 0; i < 80; i += 1) assert.equal(limits.consumeSend(1000 + i, `ip-${i}`, t0).ok, true);
-    const r = limits.consumeSend(5000, 'ip-novo', t0);
+    for (let i = 0; i < 80; i += 1) assert.equal(limits.consumeSend(1000 + i, `ip-${i}`, `p${i}@exemplo.test`, t0).ok, true);
+    const r = limits.consumeSend(5000, 'ip-novo', null, t0);
     assert.equal(r.scope, 'daily');
     assert.equal(r.retryAfter, 14 * 3600);
-    assert.equal(limits.consumeSend(5000, 'ip-novo', Date.UTC(2026, 11, 23, 0, 0, 1)).ok, true);
+    assert.equal(limits.consumeSend(5000, 'ip-novo', null, Date.UTC(2026, 11, 23, 0, 0, 1)).ok, true);
   });
 
-  test('IP: último endereço do X-Forwarded-For, senão a conexão', () => {
-    assert.equal(limits.clientIp({ headers: { 'x-forwarded-for': '1.1.1.1, 2.2.2.2' }, socket: {} }), '2.2.2.2');
-    assert.equal(limits.clientIp({ headers: {}, socket: { remoteAddress: '::1' } }), '::1');
+  test('por destinatário: o mesmo endereço em contas diferentes (maiúsculas, espaços) conta junto', () => {
+    const t0 = Date.UTC(2026, 11, 22, 10);
+    assert.equal(limits.consumeSend(1, 'a', 'vitima@exemplo.test', t0).ok, true);
+    assert.equal(limits.consumeSend(2, 'b', ' VITIMA@Exemplo.test ', t0).ok, true);
+    assert.equal(limits.consumeSend(3, 'c', 'Vitima@exemplo.TEST', t0).ok, true);
+    const r = limits.consumeSend(4, 'd', 'vitima@exemplo.test', t0);
+    assert.equal(r.ok, false);
+    assert.equal(r.scope, 'recipient');
+    assert.equal(limits.consumeSend(4, 'd', 'outra@exemplo.test', t0).ok, true);
+  });
+
+  test('o destinatário fica só como resumo, nunca em claro', () => {
+    const k = limits.recipientKey(' Vitima@Exemplo.test');
+    assert.equal(k, limits.recipientKey('vitima@exemplo.test'));
+    assert.doesNotMatch(k, /vitima|exemplo|@/);
+    const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'lib', 'email-limits.js'), 'utf8');
+    assert.match(src, /`rh:\$\{r\}`/);
+  });
+
+  test('IP: no Railway vale o X-Real-IP; fora dele, só a conexão; X-Forwarded-For forjado é sempre ignorado', () => {
+    const railway = { RAILWAY_ENVIRONMENT_ID: 'id-falso' };
+    const req = (headers) => ({ headers, socket: { remoteAddress: '10.0.0.5' } });
+    assert.equal(limits.clientIp(req({ 'x-real-ip': '198.51.100.7' }), railway), '198.51.100.7');
+    assert.equal(limits.clientIp(req({ 'x-forwarded-for': '203.0.113.1, 203.0.113.2' }), railway), '10.0.0.5');
+    assert.equal(limits.clientIp(req({ 'x-real-ip': '198.51.100.7', 'x-forwarded-for': '1.1.1.1' }), {}), '10.0.0.5');
+    assert.equal(limits.clientIp(req({ 'x-forwarded-for': '203.0.113.9' }), {}), '10.0.0.5');
+    assert.equal(limits.clientIp(req({ 'x-real-ip': 'nao é ip; drop' }), railway), '10.0.0.5');
   });
 });
 
@@ -182,6 +206,7 @@ let respostaResend = 200;
 function handle(sql, params = []) {
   const t = String(sql).replace(/\s+/g, ' ').trim();
   if (estado.falhaBanco) throw estado.falhaBanco;
+  if (estado.falhaLeitura && /^SELECT id, email,/.test(String(sql).replace(/\s+/g, ' ').trim())) throw estado.falhaLeitura;
   if (/^SELECT id, email, \(to_jsonb\(users\) \? 'email_verified_at'\) AS has_column/.test(t)) {
     if (!estado.existe || Number(params[0]) !== 7) return { rows: [] };
     return { rows: [{ id: 7, email: estado.email, has_column: estado.temColuna, verified: estado.verificado }] };
@@ -244,7 +269,7 @@ describe('rotas de confirmar e-mail (envio falso)', { concurrency: 1 }, () => {
   beforeEach(() => {
     limits.resetForTests();
     process.env.RESEND_API_KEY = CHAVE_FALSA;
-    Object.assign(estado, { email: EMAIL, verificado: false, temColuna: true, existe: true, falhaBanco: null, updates: [] });
+    Object.assign(estado, { email: EMAIL, verificado: false, temColuna: true, existe: true, falhaBanco: null, falhaLeitura: null, updates: [] });
     enviados = [];
     respostaResend = 200;
   });
@@ -272,11 +297,11 @@ describe('rotas de confirmar e-mail (envio falso)', { concurrency: 1 }, () => {
     assert.deepEqual(enviados[0].to, [EMAIL]);
     assert.equal(enviados[0].subject, FRASES.assunto);
     const tk = tokenDoEmail();
-    const c1 = await pedir('/api/users/email/verify', { token: tk });
+    const c1 = await pedir('/api/users/email/verify', { token: tk }, sessao());
     assert.equal(c1.status, 200);
     assert.deepEqual(c1.dados, { email_verified: true });
     assert.deepEqual(estado.updates[0], [7, EMAIL]);
-    const c2 = await pedir('/api/users/email/verify', { token: tk });
+    const c2 = await pedir('/api/users/email/verify', { token: tk }, sessao());
     assert.deepEqual([c2.status, c2.dados], [200, { email_verified: true }]);
   });
 
@@ -316,7 +341,7 @@ describe('rotas de confirmar e-mail (envio falso)', { concurrency: 1 }, () => {
     await pedir('/api/users/email/verify-request', {}, sessao());
     const tk = tokenDoEmail();
     estado.email = 'novo@exemplo.test';
-    const r = await pedir('/api/users/email/verify', { token: tk });
+    const r = await pedir('/api/users/email/verify', { token: tk }, sessao());
     assert.deepEqual([r.status, r.dados.code], [400, 'invalid_token']);
     assert.equal(estado.verificado, false);
     assert.equal(estado.updates.length, 0);
@@ -324,16 +349,35 @@ describe('rotas de confirmar e-mail (envio falso)', { concurrency: 1 }, () => {
 
   test('negado: vencido, adulterado, de outra finalidade, de outra pessoa, conta apagada: a mesma resposta', async () => {
     const respostas = [];
-    respostas.push(await pedir('/api/users/email/verify', { token: jwt.sign({ userId: 7, em: 'x', tipo: 'confirmar-email' }, 'outro') }));
-    respostas.push(await pedir('/api/users/email/verify', { token: emitirChaveRecuperacao({ id: 7, email: EMAIL, password: '$2a$10$abcdefghijkl' }) }));
-    respostas.push(await pedir('/api/users/email/verify', { token: sessao() }));
-    respostas.push(await pedir('/api/users/email/verify', { token: emitirToken({ id: 8, email: 'outra@exemplo.test' }) })); // outra pessoa (não existe aqui)
-    respostas.push(await pedir('/api/users/email/verify', { token: emitirToken({ id: 7, email: 'outra@exemplo.test' }) })); // pessoa 7, e-mail de outra
-    respostas.push(await pedir('/api/users/email/verify', {}));
+    respostas.push(await pedir('/api/users/email/verify', { token: jwt.sign({ userId: 7, em: 'x', tipo: 'confirmar-email' }, 'outro') }, sessao()));
+    respostas.push(await pedir('/api/users/email/verify', { token: emitirChaveRecuperacao({ id: 7, email: EMAIL, password: '$2a$10$abcdefghijkl' }) }, sessao()));
+    respostas.push(await pedir('/api/users/email/verify', { token: sessao() }, sessao()));
+    respostas.push(await pedir('/api/users/email/verify', { token: emitirToken({ id: 8, email: 'outra@exemplo.test' }) }, sessao())); // outra pessoa (não existe aqui)
+    respostas.push(await pedir('/api/users/email/verify', { token: emitirToken({ id: 7, email: 'outra@exemplo.test' }) }, sessao())); // pessoa 7, e-mail de outra
+    respostas.push(await pedir('/api/users/email/verify', {}, sessao()));
     estado.existe = false;
-    respostas.push(await pedir('/api/users/email/verify', { token: emitirToken({ id: 7, email: EMAIL }) }));
+    respostas.push(await pedir('/api/users/email/verify', { token: emitirToken({ id: 7, email: EMAIL }) }, sessao()));
     for (const r of respostas) assert.deepEqual([r.status, r.dados], [400, { error: 'Este link não vale mais. Peça um novo em Ajustes.', code: 'invalid_token' }]);
     assert.equal(estado.verificado, false);
+  });
+
+  test('negado: o estranho que recebeu o link por engano não confirma a conta alheia', async () => {
+    // A conta 7 digitou o e-mail do estranho; o link chega para ele.
+    await pedir('/api/users/email/verify-request', {}, sessao());
+    const tk = tokenDoEmail();
+    // Sem sessão: 401 com código próprio, nada gravado.
+    const semSessao = await pedir('/api/users/email/verify', { token: tk });
+    assert.deepEqual([semSessao.status, semSessao.dados], [401, { error: 'Entre na sua conta para confirmar o e-mail.', code: 'login_to_verify' }]);
+    // Com a sessão da conta dele (8): a mesma resposta de link inválido.
+    const doEstranho = await pedir('/api/users/email/verify', { token: tk }, assinarSessao({ id: 8, username: 'estranho' }));
+    assert.deepEqual([doEstranho.status, doEstranho.dados.code], [400, 'invalid_token']);
+    // Sessão estragada: o auth de sempre.
+    const estragada = await pedir('/api/users/email/verify', { token: tk }, 'nao-e-token');
+    assert.deepEqual([estragada.status, estragada.dados.code], [401, 'session_ended']);
+    assert.equal(estado.verificado, false);
+    assert.equal(estado.updates.length, 0);
+    // Só a dona da conta, com a própria sessão, confirma.
+    assert.equal((await pedir('/api/users/email/verify', { token: tk }, sessao())).status, 200);
   });
 
   test('negado: confirmar também tem limite por IP (30 por hora)', async () => {
@@ -344,8 +388,10 @@ describe('rotas de confirmar e-mail (envio falso)', { concurrency: 1 }, () => {
 
   test('banco fora ao confirmar: 503 calmo', async () => {
     const tk = emitirToken({ id: 7, email: EMAIL });
-    estado.falhaBanco = Object.assign(new Error('x'), { code: 'ECONNREFUSED' });
-    const r = await pedir('/api/users/email/verify', { token: tk });
+    const sess = sessao();
+    // O auth passa (consulta própria); o erro vem na leitura do e-mail.
+    estado.falhaLeitura = Object.assign(new Error('x'), { code: 'ECONNREFUSED' });
+    const r = await pedir('/api/users/email/verify', { token: tk }, sess);
     assert.deepEqual([r.status, r.dados.code], [503, 'verify_unavailable']);
   });
 });

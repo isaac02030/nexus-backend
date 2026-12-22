@@ -20,8 +20,6 @@ const webpush = require('web-push');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const {
-  CHECKED_IN_ON_LOCAL_DATE_SQL,
-  getDueReminders,
   getLocalDateKey,
   isMissionDayOpen,
   resolveReminderSettings,
@@ -192,55 +190,6 @@ async function sendNotification(userId, title, body, url = '/nexus/nexus-dashboa
   return attempted;
 }
 
-function buildReminderCopy(kind, mission, dayNumber, options = {}) {
-  const cleanTitle = (mission.title || 'A missao').trim();
-  const checkedInToday = options.checkedInToday === true;
-
-  if (kind === 'main') {
-    if (checkedInToday) {
-      return {
-        title: 'O lembrete do teu horario.',
-        body: `${cleanTitle}: dia ${dayNumber} ja tem registo.`
-      };
-    }
-
-    return {
-      title: 'Hora do teu lembrete.',
-      body: `${cleanTitle}: este e o horario que escolheste. Falta o registo do dia ${dayNumber}.`
-    };
-  }
-
-  if (typeof kind === 'string' && kind.startsWith('extra_')) {
-    return {
-      title: 'Hoje ainda nao existe prova.',
-      body: `${cleanTitle}: falta o teu registo no dia ${dayNumber}.`
-    };
-  }
-
-  switch (kind) {
-    case 'midday_recovery':
-      return {
-        title: 'Ontem ficou sem registro. Hoje ainda dá.',
-        body: `${cleanTitle}: ainda cabe no dia ${dayNumber}. Volta antes da quebra virar padrao.`
-      };
-    case 'evening_recovery':
-      return {
-        title: 'Dois dias seguidos fazem padrao.',
-        body: `${cleanTitle}: se hoje fechar vazio, a quebra ganha forma. Regista antes da noite fechar.`
-      };
-    case 'evening_nudge':
-      return {
-        title: 'O dia fecha sem registo.',
-        body: `${cleanTitle}: ainda vais a tempo de defender o dia ${dayNumber}. Sem prova, hoje conta contra ti.`
-      };
-    case 'midday_nudge':
-    default:
-      return {
-        title: 'Hoje ainda nao existe prova.',
-        body: `${cleanTitle}: falta o teu registo no dia ${dayNumber}. Fecha o minimo antes de te afastares do ritmo.`
-      };
-  }
-}
 
 async function markReminderSent(userId, missionId, kind, sentOn = null) {
   if (sentOn) {
@@ -279,12 +228,13 @@ async function sentReminderKinds(userId, missionId, sentOn) {
   return result.rows.map(row => row.kind);
 }
 
-// N1 (21/12): avisos escolhidos pela regra. Texto neutro PROVISÓRIO (sem saúde,
-// missão, dias ou falhas): a Lanterna aprova antes do PR 4.
-const TEXTO_NEUTRO_TITULO = 'Um lembrete do Nexus.';
-const TEXTO_NEUTRO_CORPO = 'Seu combinado de hoje continua aberto. Registre quando puder.';
+// N1 (21/12): avisos escolhidos pela regra. Textos finais da Lanterna (22/12):
+// sem saúde, missão, dias, falhas nem culpa; o título aparece na tela
+// bloqueada, então título e corpo são neutros. Um texto para todas as missões.
+const TEXTO_NEUTRO_TITULO = 'Lembrete do Nexus';
+const TEXTO_NEUTRO_CORPO = 'Hoje ainda sem registro. Quando puder.';
 const TEXTO_VOLTA_TITULO = 'O Nexus continua aqui.';
-const TEXTO_VOLTA_CORPO = 'Sem culpa. Quando quiser voltar, é só abrir o app.';
+const TEXTO_VOLTA_CORPO = 'Se quiser voltar, é só abrir. Não vamos insistir.';
 
 // Silêncio 22h-8h com a hora local conferida no envio; nenhum aviso depois
 // do registro de hoje (o site promete «se você ainda não tiver registrado»);
@@ -391,57 +341,17 @@ async function deliverDueReminders(participant, mission, now, dayNumber, todayDo
   // Sem conseguir ler a pausa (fora a 027 ausente): silêncio nesta rodada.
   if (await avisosEmSilencio(db, participant.id, now)) return;
   const settings = n1ReminderSettings(participant.reminderTime, participant.timezone);
-  if (settings.mode === 'invalid') return;
-
-  if (settings.mode === 'regra') {
-    await deliverRuleReminders(participant, mission, now, settings.zone, todayDone);
-    return;
-  }
-
-  // Ontem livre nao e falta: o aviso de recuperacao ("Ontem ficou sem registro") so sai
-  // quando ontem era dia da missao.
-  const missedYesterday = dayNumber > 1
-    && isMissionDay(dayNumber - 1)
-    && !yesterdayDone.has(Number(participant.id));
-  let checkedInToday = false;
-  let sentOn = null;
-
-  if (settings.mode === 'chosen') {
-    sentOn = getLocalDateKey(now, settings.zone);
-    if (!sentOn) return;
-
-    const checked = await db.query(CHECKED_IN_ON_LOCAL_DATE_SQL, [
-      mission.id,
-      participant.id,
-      settings.zone,
-      sentOn
-    ]);
-    checkedInToday = checked.rows.length > 0;
-  } else {
-    checkedInToday = todayDone.has(Number(participant.id));
-  }
-
-  const due = getDueReminders({
-    now,
-    reminderTime: settings.mode === 'chosen' ? settings.clock : null,
-    timezone: settings.mode === 'chosen' ? settings.zone : null,
-    hasActiveMission: true,
-    checkedInToday,
-    missedYesterday,
-    alreadySent: await sentReminderKinds(participant.id, mission.id, sentOn)
-  });
-
-  for (const item of due) {
-    const copy = buildReminderCopy(item.slot, mission, dayNumber, { checkedInToday });
-    // So push. Nao entra em messages nem no assistente, entao nao conta no limite de chat.
-    await sendNotification(participant.id, copy.title, copy.body);
-    await markReminderSent(participant.id, mission.id, item.slot, item.localDate);
-  }
+  // N1 PR 4 (22/12): só o modo da regra manda aviso. Sem fuso não há
+  // lembrete: o modo antigo (relógio do servidor, título da missão no texto,
+  // sem silêncio 22h-8h nem dia difícil) saiu. O site novo grava o fuso ao
+  // ligar os avisos (GET /api/users/me/reminder).
+  if (settings.mode !== 'regra') return;
+  await deliverRuleReminders(participant, mission, now, settings.zone, todayDone);
 }
 
 function missionDayFor(participant, mission, now) {
   const settings = n1ReminderSettings(participant.reminderTime, participant.timezone);
-  if (settings.mode === 'invalid') return null;
+  if (settings.mode !== 'regra') return null;
 
   // Sem cabeçalho nesta rotina. Fuso gravado, senão Lisboa.
   const ctx = missionDayContextFor(mission, participant.reminderTime, participant.timezone, now, null);
@@ -608,4 +518,4 @@ if (process.env.NODE_ENV !== 'test') {
   startReminderScheduler();
 }
 
-module.exports = { router, sendNotification, runReminderSweep, runMissionContextSweep, stopReminderScheduler, buildReminderCopy, deliverRuleReminders };
+module.exports = { router, sendNotification, runReminderSweep, runMissionContextSweep, stopReminderScheduler, deliverRuleReminders };

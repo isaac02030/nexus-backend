@@ -125,7 +125,7 @@ describe('dia da missao no fuso da pessoa', { concurrency: 1 }, () => {
 
     await runReminderSweep(new Date('2026-11-07T13:05:00.000Z'));
 
-    assert.deepEqual(bodiesFor(1), ['Seu combinado de hoje continua aberto. Registre quando puder.']);
+    assert.deepEqual(bodiesFor(1), ['Hoje ainda sem registro. Quando puder.']);
     assert.deepEqual(bodiesFor(2), []);
     assert.deepEqual(inserts.map((item) => item.userId), [1]);
     assert.equal(inserts[0].kind, 'main');
@@ -145,13 +145,11 @@ describe('dia da missao no fuso da pessoa', { concurrency: 1 }, () => {
     assert.deepEqual(inserts, []);
   });
 
-  test('sem horario escolhido o dia continua no relogio do servidor', async () => {
+  test('negado: sem horario e sem fuso nada sai (o modo antigo do relogio do servidor saiu)', async () => {
     const now = new Date();
     now.setHours(13, 10, 0, 0);
-    const started = new Date(now.getTime() - (60 * 60 * 1000));
-
     currentMission = mission({
-      started_at: started,
+      started_at: new Date(now.getTime() - (60 * 60 * 1000)),
       duration_days: 30,
       partner_id: null,
       user_reminder_time: null,
@@ -164,9 +162,7 @@ describe('dia da missao no fuso da pessoa', { concurrency: 1 }, () => {
 
     await runReminderSweep(now);
 
-    assert.equal(bodiesFor(1).length, 1);
-    assert.match(bodiesFor(1)[0], /dia 1/);
-    assert.equal(inserts[0].kind, 'midday_nudge');
-    assert.equal(inserts[0].sentOn, null);
+    assert.deepEqual(pushes, []);
+    assert.deepEqual(inserts, []);
   });
 });

@@ -185,21 +185,19 @@ function news(body, headers = { 'x-vertice-secret': SECRET }) {
 
 const NEWS = { title: 'Novidade de teste', body: 'Um texto de novidade, igual para todos.' };
 
-// Sem horário escolhido (relógio do servidor): às 13:10, com a missão
-// começada há 1 hora, sai o aviso do meio-dia (como em reminder-sweep.test.js).
+// N1 PR 4 (22/12): só o modo da regra manda (precisa de fuso). 13:05 UTC de
+// 07/11 = 10:05 em São Paulo, na hora da âncora 10:00.
 function sweepNow() {
-  const now = new Date();
-  now.setHours(13, 10, 0, 0);
-  return now;
+  return new Date('2026-11-07T13:05:00.000Z');
 }
 
 function missionRow(extra = {}) {
   return {
     id: 10, title: 'missao de teste', mode: 'solo',
-    started_at: new Date(sweepNow().getTime() - 60 * 60 * 1000), duration_days: 30,
+    started_at: new Date('2026-11-01T15:00:00.000Z'), duration_days: 30,
     mission_weekdays: null, user_id: 1, partner_id: null,
-    user_reminder_time: null, user_timezone: null,
-    partner_reminder_time: null, partner_timezone: null,
+    user_reminder_time: '10:00', user_timezone: 'America/Sao_Paulo',
+    partner_reminder_time: '10:00', partner_timezone: 'America/Sao_Paulo',
     ...extra
   };
 }
@@ -381,10 +379,26 @@ describe('lembretes separados das novidades', { concurrency: 1 }, () => {
   test('negado: notify-all sem o texto da novidade (ou grande demais) → 400 e nada sai', async () => {
     db.users.get(2).news_opt_in = true;
     for (const body of [undefined, {}, { title: 'só título' }, { title: ' ', body: 'x' },
-      { title: 'x'.repeat(81), body: 'x' }, { title: 'x', body: 'x'.repeat(281) }, { title: 1, body: 2 }]) {
+      { title: 'x'.repeat(41), body: 'x' }, { title: 'x', body: 'x'.repeat(91) }, { title: 1, body: 2 }]) {
       const res = await news(body);
       assert.equal(res.status, 400, JSON.stringify(body));
       assert.equal(res.body.code, 'news_content_required');
+    }
+    assert.equal(db.pushes.length, 0);
+  });
+
+  test('novidade no limite (40 e 90) e o modelo da Lanterna passam', async () => {
+    db.users.get(2).news_opt_in = true;
+    assert.equal((await news({ title: 'x'.repeat(40), body: 'y'.repeat(90) })).status, 200);
+    assert.equal((await news({ title: 'Novidade no Nexus', body: 'Há algo novo no app. Veja quando quiser.' })).status, 200);
+  });
+
+  test('negado: novidade com exclamação → 400 e nada sai', async () => {
+    db.users.get(2).news_opt_in = true;
+    for (const body of [{ title: 'Novidade!', body: 'x' }, { title: 'x', body: 'Corre ¡já' }]) {
+      const res = await news(body);
+      assert.equal(res.status, 400);
+      assert.equal(res.body.code, 'news_exclamation');
     }
     assert.equal(db.pushes.length, 0);
   });

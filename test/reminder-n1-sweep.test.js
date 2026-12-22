@@ -66,6 +66,9 @@ describe('sweep pela regra', { concurrency: 1 }, () => {
     await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon');
     assert.equal(enviados.length, 1);
     assert.doesNotMatch(JSON.stringify(enviados[0]), /saúde|cigarro|missão|dias/i);
+    // Textos finais da Lanterna (22/12).
+    assert.deepEqual([enviados[0].title, enviados[0].body], ['Lembrete do Nexus', 'Hoje ainda sem registro. Quando puder.']);
+    assert.doesNotMatch(JSON.stringify(enviados[0]), /!|culpa|prova|conta contra|padr[aã]o/i);
   });
 
   test('caso negado: silêncio às 22h ou depois', async () => {
@@ -95,7 +98,7 @@ describe('sweep pela regra', { concurrency: 1 }, () => {
     state.ultimaAtividade = '2026-12-13T09:00:00Z';
     await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon');
     assert.equal(enviados.length, 1);
-    assert.match(enviados[0].title, /continua aqui/);
+    assert.deepEqual([enviados[0].title, enviados[0].body], ['O Nexus continua aqui.', 'Se quiser voltar, é só abrir. Não vamos insistir.']);
     enviados.length = 0;
     state.jaVoltou = true;
     await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T09:05:00Z'), 'Europe/Lisbon');

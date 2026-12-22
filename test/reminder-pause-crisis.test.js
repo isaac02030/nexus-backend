@@ -92,9 +92,9 @@ let server;
 let baseUrl;
 const tokenFor = (userId) => jwt.sign({ userId }, process.env.JWT_SECRET);
 
-async function post(path, body, { token = tokenFor(1) } = {}) {
+async function post(path, body, { token = tokenFor(1), method = 'POST' } = {}) {
   const response = await fetch(`${baseUrl}${path}`, {
-    method: 'POST',
+    method,
     headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   });
@@ -128,7 +128,13 @@ const PONTOS = [
   { nome: 'assistente da dupla (routes/assistant-duo.js)', path: '/api/assistant/duo/10/ask', body: (t) => ({ question: t }), crisisStatus: 200 },
   { nome: 'maratona (routes/community-missions.js)', path: '/api/community-missions/estudo', body: (t) => ({ title: t, description: '10 minutos' }), crisisStatus: 200 },
   { nome: 'post na comunidade (routes/communities.js)', path: '/api/communities/estudo/posts', body: (t) => ({ content: t }), crisisStatus: 200 },
-  { nome: 'comentário na comunidade (routes/communities.js)', path: '/api/communities/estudo/posts/1/comments', body: (t) => ({ content: t }), crisisStatus: 200 }
+  { nome: 'comentário na comunidade (routes/communities.js)', path: '/api/communities/estudo/posts/1/comments', body: (t) => ({ content: t }), crisisStatus: 200 },
+  // Reconferência do Argos (22/12): pontos que ainda não pausavam.
+  { nome: 'contexto da missão (PATCH routes/missions.js)', method: 'PATCH', path: '/api/missions/10/context', body: (t) => ({ context: t }), crisisStatus: 200 },
+  { nome: 'quando e onde do contrato (PATCH routes/missions.js)', method: 'PATCH', path: '/api/missions/10/commitment-window', body: (t) => ({ commitment_window: t }), crisisStatus: 200 },
+  { nome: 'denúncia de mensagem (routes/messages.js)', path: '/api/messages/5/report', body: (t) => ({ reason: 'outro', details: t }), crisisStatus: 200 },
+  // Tema fica fora da porta 18+: só a rota de criar comunidade pausa aqui.
+  { nome: 'criar comunidade pelo tema (routes/communities.js)', path: '/api/communities', body: (t) => ({ name: 'Leitura', category: t, description: 'ler juntos' }), crisisStatus: 200 }
 ];
 
 describe('pausa dos avisos quando o filtro de crise dispara', { concurrency: 1 }, () => {
@@ -161,7 +167,7 @@ describe('pausa dos avisos quando o filtro de crise dispara', { concurrency: 1 }
 
   for (const ponto of PONTOS) {
     test(`(a) crise em ${ponto.nome}: pausa 24 h da própria pessoa, sem o texto`, async () => {
-      const res = await post(ponto.path, ponto.body(CRISE), { token: tokenFor(1) });
+      const res = await post(ponto.path, ponto.body(CRISE), { token: tokenFor(1), method: ponto.method });
       assert.equal(res.status, ponto.crisisStatus);
       assert.equal(res.body.crisis, true);
       assert.ok(db.pauses.length >= 1, 'a pausa não foi gravada');
@@ -172,18 +178,18 @@ describe('pausa dos avisos quando o filtro de crise dispara', { concurrency: 1 }
     });
 
     test(`(b) sem crise em ${ponto.nome}: nenhuma pausa`, async () => {
-      await post(ponto.path, ponto.body(CALMO), { token: tokenFor(1) });
+      await post(ponto.path, ponto.body(CALMO), { token: tokenFor(1), method: ponto.method });
       assert.deepEqual(db.pauses, []);
     });
 
     test(`(c) falha ao gravar a pausa em ${ponto.nome}: a ajuda sai igual, sem log`, async () => {
-      const normal = await post(ponto.path, ponto.body(CRISE), { token: tokenFor(1) });
+      const normal = await post(ponto.path, ponto.body(CRISE), { token: tokenFor(1), method: ponto.method });
       assert.equal(normal.status, ponto.crisisStatus);
       assert.equal(normal.body.crisis, true);
       resetDb();
       captureConsoleReset();
       db.failPause = true;
-      const res = await post(ponto.path, ponto.body(CRISE), { token: tokenFor(1) });
+      const res = await post(ponto.path, ponto.body(CRISE), { token: tokenFor(1), method: ponto.method });
       assert.ok(db.pauses.length >= 1, 'a pausa foi tentada');
       assert.equal(res.status, normal.status);
       assert.deepEqual(stripVolatile(res.body), stripVolatile(normal.body), 'a resposta de crise mudou com a falha');
@@ -211,7 +217,7 @@ describe('pausa dos avisos quando o filtro de crise dispara', { concurrency: 1 }
 
   test('negado: sem login, crise não grava pausa nenhuma (401 antes de tudo)', async () => {
     for (const ponto of PONTOS) {
-      const res = await post(ponto.path, ponto.body(CRISE), { token: null });
+      const res = await post(ponto.path, ponto.body(CRISE), { token: null, method: ponto.method });
       assert.equal(res.status, 401, ponto.nome);
     }
     assert.deepEqual(db.pauses, []);

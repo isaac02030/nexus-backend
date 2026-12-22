@@ -386,6 +386,8 @@ router.post('/:messageId/report', auth, async (req, res) => {
   // Texto enorme: o 400 de «longo demais» antes de qualquer filtro.
   if (tooLongToFilter(details)) return res.status(400).json({ error: MREPORT_DETAILS_TOO_LONG_MESSAGE });
   const crisisLevel = typeof details === 'string' ? classifyNote(details) : null;
+  // Crise no comentário pausa os avisos por 24 h (sem guardar o motivo; falha não quebra).
+  if (crisisLevel) await pausarAvisosPorCrise(db, userId);
   const refuse = (status, payload) => {
     if (crisisLevel) {
       return res.status(200).json({

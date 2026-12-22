@@ -1963,6 +1963,9 @@ router.post('/', auth, async (req, res) => {
   for (const field of [req.body?.name, req.body?.category, req.body?.description, icon]) {
     const level = typeof field === 'string' ? classifyNote(field) : null;
     if (level) {
+      // Crise pausa os avisos por 24 h. A porta 18+ já pausa por nome e
+      // descrição; aqui cobre também tema e ícone.
+      await pausarAvisosPorCrise(db, req.user.userId);
       return res.status(200).json({
         saved: false,
         crisis: true,

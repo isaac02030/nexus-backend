@@ -706,6 +706,8 @@ router.patch('/:id/context', auth, async (req, res) => {
   if (tooLongToFilter(raw)) return res.status(400).json({ error: CONTEXT_TOO_LONG_MESSAGE, code: 'context_too_long' });
   const crisis = typeof raw === 'string' ? classifyNote(raw) : null;
   if (crisis) {
+    // Crise pausa os avisos por 24 h (sem guardar o motivo; falha não quebra).
+    await pausarAvisosPorCrise(db, userId);
     return res.status(200).json({ saved: false, crisis: true, crisis_level: crisis, message: CONTEXT_CRISIS_MESSAGE });
   }
   if (raw === undefined) return res.status(400).json({ error: CONTEXT_NOT_TEXT_MESSAGE, code: 'invalid_context' });
@@ -778,6 +780,8 @@ router.patch('/:id/commitment-window', auth, async (req, res) => {
   if (tooLongToFilter(raw)) return res.status(400).json({ error: COMMITMENT_WINDOW_TOO_LONG_MESSAGE, code: 'commitment_window_too_long' });
   const crisis = typeof raw === 'string' ? classifyNote(raw) : null;
   if (crisis) {
+    // Crise pausa os avisos por 24 h (sem guardar o motivo; falha não quebra).
+    await pausarAvisosPorCrise(db, userId);
     return res.status(200).json({
       saved: false,
       crisis: true,

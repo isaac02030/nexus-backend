@@ -22,7 +22,8 @@ const pausas = new Map();      // id -> reminders_paused_until (ISO) ou null
 const routeUpdates = [];       // consultas de pausa/retomada vindas da rota
 let currentMission = null;
 let lastUserId = null;
-let falharLeitura = false;
+let falharLeitura = false;   // false, ou o código do erro ao ler a pausa
+const leiturasFalhas = new Set(); // ids cuja leitura falha (vazio = todos)
 
 const normalize = (sql) => String(sql).replace(/\s+/g, ' ').trim();
 
@@ -30,7 +31,9 @@ function handleQuery(sql, params = []) {
   const text = normalize(sql);
 
   if (/^SELECT to_jsonb\(users\)->>'reminders_paused_until' AS pausado_ate FROM users WHERE id = \$1$/.test(text)) {
-    if (falharLeitura) throw Object.assign(new Error('coluna ausente'), { code: '42703' });
+    if (falharLeitura && (leiturasFalhas.size === 0 || leiturasFalhas.has(Number(params[0])))) {
+      throw Object.assign(new Error('falha simulada ao ler a pausa'), { code: falharLeitura });
+    }
     return { rows: [{ pausado_ate: pausas.has(Number(params[0])) ? pausas.get(Number(params[0])) : null }] };
   }
   if (/^UPDATE users SET reminders_paused_until = NOW\(\) \+ make_interval\(hours => \$2\) WHERE id = \$1 RETURNING/.test(text)) {
@@ -99,6 +102,7 @@ beforeEach(() => {
   pausas.clear();
   routeUpdates.length = 0;
   falharLeitura = false;
+  leiturasFalhas.clear();
   currentMission = mission();
 });
 
@@ -148,9 +152,38 @@ describe('(e) agendador de lembretes com pausa', { concurrency: 1 }, () => {
   test('antes da 027 (coluna ausente): sem pausa, avisos seguem e nada quebra', async () => {
     // Comportamento conhecido e documentado no PR: sem a 027, a pausa de
     // crise não tem efeito. Este teste só garante que o agendador não cai.
-    falharLeitura = true;
+    falharLeitura = '42703';
     await runReminderSweep(AGORA_U1);
     assert.equal(pushesFor(1).length, 1);
+  });
+
+  test('negado: erro de banco ao ler a pausa (fora a 027 ausente) = silêncio, sem log', async () => {
+    const logs = [];
+    for (const m of ['log', 'info', 'warn', 'error']) mock.method(console, m, (...a) => logs.push(a.join(' ')));
+    try {
+      for (const code of ['57014', 'ECONNRESET', undefined]) {
+        pushes.length = 0;
+        falharLeitura = code === undefined ? 'sem-codigo' : code;
+        await runReminderSweep(AGORA_U1);
+        assert.deepEqual(pushes, [], `com erro ${code} nada pode sair`);
+      }
+    } finally {
+      for (const m of ['log', 'info', 'warn', 'error']) console[m].mock.restore();
+    }
+    assert.deepEqual(logs, [], 'nada vai para o log');
+  });
+
+  test('falha ao ler a pausa de um não cala o outro da dupla', async () => {
+    const agora = new Date('2026-11-08T03:30:00.000Z');
+    currentMission = mission({
+      user_reminder_time: '00:30', partner_reminder_time: '12:00',
+      partner_timezone: 'Asia/Tokyo', duration_days: 30
+    });
+    falharLeitura = '57014';
+    leiturasFalhas.add(1);
+    await runReminderSweep(agora);
+    assert.equal(pushesFor(1).length, 0);
+    assert.ok(pushesFor(2).length >= 1);
   });
 });
 

@@ -14,6 +14,7 @@ const express = require('express');
 const webpush = require('web-push');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
+const { isPauseReadSql, noPauseRows } = require('./helpers/reminder-pause-db');
 
 const usersRouter = require('../routes/users');
 const verticeRouter = require('../routes/vertice');
@@ -68,6 +69,8 @@ function prefsRow(user) {
 let tick = 0;
 function handle(sql, params = []) {
   const text = normalize(sql);
+  // PR 86: o agendador lê a pausa antes de cada aviso (aqui, ninguém em pausa).
+  if (isPauseReadSql(text)) return noPauseRows();
   db.queries.push({ text, params });
 
   if (/^SELECT to_jsonb\(users\) ->> 'reminders_opt_in' AS reminders/.test(text)) {

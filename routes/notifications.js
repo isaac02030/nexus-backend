@@ -34,7 +34,7 @@ const {
 const { missionDayContextFor, splitDoneDays } = require('../lib/mission-days');
 const { allowedSqlFor, remindersAllowedSql } = require('../lib/notification-preferences');
 const { sweepMissionContexts } = require('../lib/mission-context-cleanup');
-const { pausaAtiva, lerPausa } = require('../lib/reminder-pause');
+const { avisosEmSilencio } = require('../lib/reminder-pause');
 const { sweepFeedback } = require('./feedback');
 
 const router = express.Router();
@@ -368,7 +368,8 @@ async function deliverRuleReminders(participant, mission, now, zone) {
 
 async function deliverDueReminders(participant, mission, now, dayNumber, todayDone, yesterdayDone, isMissionDay = () => true) {
   // Pausa de 24 h (crise ou botão): nada sai até acabar; volta sozinho.
-  if (pausaAtiva(await lerPausa(db, participant.id), now)) return;
+  // Sem conseguir ler a pausa (fora a 027 ausente): silêncio nesta rodada.
+  if (await avisosEmSilencio(db, participant.id, now)) return;
   const settings = resolveReminderSettings(participant.reminderTime, participant.timezone);
   if (settings.mode === 'invalid') return;
 

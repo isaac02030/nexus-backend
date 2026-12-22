@@ -21,6 +21,7 @@ const {
 const { MERIT_RULE, meritCountSql, meritConditionSql, titleFor, nextTitle } = require('../lib/merit');
 const { ownOrDuoMissionSql } = require('../lib/mission-participation');
 const { andNotBlocked, blockedEitherWay, activePairBetween } = require('../lib/community-blocks');
+const { avatarSql, cleanAvatar } = require('../lib/avatars');
 // A regra da denúncia é lida no módulo a cada pedido (os testes trocam).
 const participationRules = require('../lib/community-participation');
 const { participationOf, participationFor, participationLockedBody } = participationRules;
@@ -699,19 +700,20 @@ async function communityRanking(communityId, userId) {
        -- Uma contagem agregada para todos os membros (não uma subconsulta
        -- por linha).
        SELECT cm.id AS member_id, cm.user_id, cm.created_at AS joined_at, u.username,
+              ${avatarSql('u')} AS avatar,
               COUNT(mm.id)::int AS missions
        FROM community_members cm
        JOIN users u ON u.id = cm.user_id
        LEFT JOIN missions mm ON ${meritConditionSql('cm.user_id')}
        WHERE cm.community_id = $1
-       GROUP BY cm.id, cm.user_id, cm.created_at, u.username
+       GROUP BY cm.id, cm.user_id, cm.created_at, u.username, ${avatarSql('u')}
      ), ordered AS (
-       SELECT member_id, user_id, joined_at, username, missions,
+       SELECT member_id, user_id, joined_at, username, avatar, missions,
               ROW_NUMBER() OVER (ORDER BY missions DESC, joined_at ASC, member_id ASC) AS position
        FROM members
        WHERE missions > 0
      )
-     SELECT position::int AS position, username, missions,
+     SELECT position::int AS position, username, avatar, missions,
             FLOOR(EXTRACT(EPOCH FROM (NOW()::timestamp - joined_at)) / 86400)::int AS days_in_community,
             (user_id = $2) AS is_me
      FROM ordered
@@ -722,6 +724,7 @@ async function communityRanking(communityId, userId) {
   const rows = result.rows.map((row) => ({
     position: Number(row.position),
     username: row.username,
+    avatar: cleanAvatar(row.avatar),
     title: titleFor(row.missions),
     missions: Number(row.missions) || 0,
     days_in_community: Math.max(0, Number(row.days_in_community) || 0),
@@ -781,7 +784,7 @@ router.get('/:slug', auth, async (req, res) => {
     if (access.can_read_forum) {
       const postsRes = await db.query(
         `SELECT cp.id, cp.community_id, cp.user_id, cp.content, cp.created_at,
-                u.username,
+                u.username, ${avatarSql('u')} AS avatar,
                 (to_jsonb(cp) ->> 'hidden_at') IS NOT NULL AS hidden,
                 CASE WHEN cp.user_id = $2 THEN to_jsonb(cp) ->> 'hidden_reason' END AS hidden_reason,
                 ${meritCountSql('cp.user_id')} AS author_missions
@@ -870,7 +873,9 @@ async function loadDayDone(userId, deviceTimezone = null) {
 // Título do autor (PR D): só o nome e o nível. O user_id fica no servidor;
 // a resposta leva is_mine no lugar dele.
 function withAuthorTitle({ author_missions: authorMissions, user_id, ...row }, userId) {
-  return { ...row, author_title: titleFor(authorMissions), is_mine: isMine(user_id, userId) };
+  const out = { ...row, author_title: titleFor(authorMissions), is_mine: isMine(user_id, userId) };
+  if (Object.prototype.hasOwnProperty.call(row, 'avatar')) out.avatar = cleanAvatar(row.avatar);
+  return out;
 }
 
 function visiblePost(post, userId) {
@@ -902,7 +907,7 @@ router.get('/:slug/posts', auth, async (req, res) => {
     const pageSize = continuous ? CONTINUOUS_PAGE_SIZE : PAGE_SIZE;
     const postsRes = await db.query(
       `SELECT cp.id, cp.community_id, cp.user_id, cp.content, cp.created_at,
-              cp.created_at::text AS cursor_time, u.username,
+              cp.created_at::text AS cursor_time, u.username, ${avatarSql('u')} AS avatar,
               (to_jsonb(cp) ->> 'hidden_at') IS NOT NULL AS hidden,
               CASE WHEN cp.user_id = $2 THEN to_jsonb(cp) ->> 'hidden_reason' END AS hidden_reason,
               (SELECT COUNT(*)::int FROM community_post_supports s WHERE s.post_id = cp.id) AS supports,
@@ -946,6 +951,7 @@ router.get('/:slug/highlights', auth, async (req, res) => {
     // Post escondido não entra, nem para o autor. Só apoios dos últimos 7 dias.
     const result = await db.query(
       `SELECT cp.id, cp.community_id, cp.user_id, cp.content, cp.created_at, u.username,
+              ${avatarSql('u')} AS avatar,
               COUNT(s.id)::int AS week_supports,
               (SELECT COUNT(*)::int FROM community_post_supports s3 WHERE s3.post_id = cp.id) AS supports,
               EXISTS (
@@ -960,7 +966,7 @@ router.get('/:slug/highlights', auth, async (req, res) => {
        WHERE cp.community_id = $1
          AND (to_jsonb(cp) ->> 'hidden_at') IS NULL
          ${await andNotBlocked(db, 'cp.user_id', '$2')}
-       GROUP BY cp.id, u.username
+       GROUP BY cp.id, u.username, ${avatarSql('u')}
        ORDER BY week_supports DESC, cp.created_at DESC, cp.id DESC
        LIMIT $4`,
       [community.id, userId, HIGHLIGHTS_DAYS, HIGHLIGHTS_MAX]
@@ -1531,6 +1537,7 @@ function commentHiddenMessage(code) {
 function visibleComment(row, userId) {
   const { user_id, hidden_reason, ...rest } = row;
   const visivel = { ...rest, is_mine: isMine(user_id, userId) };
+  if (Object.prototype.hasOwnProperty.call(rest, 'avatar')) visivel.avatar = cleanAvatar(rest.avatar);
   if (!visivel.hidden) return visivel;
   return {
     ...visivel,
@@ -1574,6 +1581,7 @@ router.get('/:slug/posts/:postId/comments', auth, async (req, res) => {
     if (!target) return;
     const result = await db.query(
       `SELECT cc.id, cc.post_id, cc.content, cc.created_at, cc.user_id, u.username,
+              ${avatarSql('u')} AS avatar,
               (to_jsonb(cc) ->> 'hidden_at') IS NOT NULL AS hidden,
               CASE WHEN cc.user_id = $2 THEN to_jsonb(cc) ->> 'hidden_reason' END AS hidden_reason,
               (SELECT COUNT(*)::int FROM community_comment_supports s WHERE s.comment_id = cc.id) AS supports,

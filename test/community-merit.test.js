@@ -146,12 +146,27 @@ describe('rotas de mérito e ranking', { concurrency: 1 }, () => {
     const res = await call('/api/communities/foco/ranking');
     assert.equal(res.status, 200);
     assert.equal(res.body.top.length, 3);
-    assert.deepEqual(res.body.me, { position: 4, username: 'eu', title: { name: 'Iniciante', level: 1, marks: 5 }, missions: 1, days_in_community: 0, is_me: true });
+    assert.deepEqual(res.body.me, { position: 4, username: 'eu', avatar: null, title: { name: 'Iniciante', level: 1, marks: 5 }, missions: 1, days_in_community: 0, is_me: true });
     for (const row of [...res.body.top, res.body.me]) {
-      assert.deepEqual(Object.keys(row).sort(), ['days_in_community', 'is_me', 'missions', 'position', 'title', 'username']);
+      assert.deepEqual(Object.keys(row).sort(), ['avatar', 'days_in_community', 'is_me', 'missions', 'position', 'title', 'username']);
     }
     assert.equal(JSON.stringify(res.body).includes('user_id'), false);
     assert.equal(res.body.rule, 'Vale o número de missões. No empate, o tempo na comunidade.');
+  });
+
+  test('ranking: o desenho sai ao lado do nome, só com chave conhecida (029)', async () => {
+    db.rankingRows = [
+      { position: 1, user_id: 11, username: 'ana', avatar: 'gato', missions: 7, days_in_community: 40, is_me: false },
+      { position: 2, user_id: 12, username: 'beto', avatar: 'https://exemplo.test/foto.png', missions: 3, days_in_community: 9, is_me: false },
+      { position: 3, user_id: 13, username: 'caio', avatar: null, missions: 3, days_in_community: 2, is_me: false }
+    ];
+    const res = await call('/api/communities/foco/ranking');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.top.map((r) => r.avatar), ['gato', null, null]);
+    assert.equal(JSON.stringify(res.body).includes('http'), false);
+    const q = db.queries.find((item) => /^WITH members AS/.test(item.text));
+    assert.match(q.text, /\(to_jsonb\(u\) ->> 'avatar_key'\) AS avatar/);
+    assert.match(q.text, /GROUP BY cm\.id, cm\.user_id, cm\.created_at, u\.username, \(to_jsonb\(u\) ->> 'avatar_key'\)/);
   });
 
   test('o SQL do ranking: só membros, só quem tem missão que conta, desempate pela entrada e pelo id', async () => {

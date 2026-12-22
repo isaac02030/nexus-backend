@@ -125,6 +125,14 @@ app.use('/api/insights', insightsRoutes);
 const feedbackRoutes = require('./routes/feedback');
 app.use('/api/feedback', feedbackRoutes);
 
+// --- MOEDAS (migração 030) --- fora do portão 18+ da Comunidade
+const coinRoutes = require('./routes/coins');
+app.use('/api/coins', coinRoutes);
+// GET  /api/coins         → saldo, formas e a forma em uso
+// GET  /api/coins/ledger  → histórico (Meus dados)
+// POST /api/coins/buy     → trocar moedas por uma forma
+// POST /api/coins/use     → usar uma forma já trocada (ou a padrão)
+
 // --- MISSÕES DAS COMUNIDADES ---
 const inviteRoutes = require('./routes/invites');
 app.use('/api/invites', inviteRoutes);

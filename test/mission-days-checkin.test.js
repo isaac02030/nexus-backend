@@ -2,6 +2,7 @@
 // conclusão no último dia e criação da missão. Banco simulado, sem Postgres.
 const { describe, test, mock, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const { isCoinSql } = require('./helpers/coins-db');
 const http = require('node:http');
 const jwt = require('jsonwebtoken');
 const express = require('express');
@@ -59,6 +60,7 @@ function handle(sql, params = []) {
 
   if (state.log) state.log.push(text);
   if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(text)) return { rows: [] };
+  if (isCoinSql(text)) return { rows: [] };
   const limit = answerMissionLimit(text, params, (id) => [...state.missions.values()]
     .filter((m) => Number(m.user_id) === id && ['active', 'waiting'].includes(m.status)).length);
   if (limit) return limit;

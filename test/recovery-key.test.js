@@ -29,7 +29,7 @@ const SESSAO = jwt.sign({ userId: estado.id }, process.env.JWT_SECRET, { expires
 
 function handle(sql, params = []) {
   const texto = String(sql).replace(/\s+/g, ' ').trim();
-  if (/^SELECT id, email, password FROM users WHERE id = \$1$/.test(texto)) {
+  if (/^SELECT id, email, password(, floor\(.* AS password_changed_ms)? FROM users WHERE id = \$1$/.test(texto)) {
     if (Number(params[0]) !== estado.id) return { rows: [] };
     return { rows: [{ id: estado.id, email: estado.email, password: estado.hash }] };
   }

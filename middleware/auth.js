@@ -8,14 +8,14 @@
 // de reiniciar o servidor. Banco fora = 503: falha fechado, nunca deixa
 // passar sem conferir.
 //
-// Senha trocada (migração 028): sessão emitida antes da troca = 401
+// Senha trocada (migração 028): sessão com versão de senha antiga = 401
 // session_ended. Sem a 028 a consulta volta vazio nesse campo e tudo segue
-// como antes (lib/password-sessions.js explica o segundo do iat).
+// como antes (lib/password-sessions.js explica a versão e o iat).
 // ============================================
 
 const jwt = require('jsonwebtoken');
 const { db } = require('../lib/db');
-const { AUTH_USER_SQL, sessaoAnteriorATroca } = require('../lib/password-sessions');
+const { AUTH_USER_SQL, sessaoAnteriorATroca, normalizarVersao } = require('../lib/password-sessions');
 
 const SESSION_ENDED_MESSAGE = 'Sessão encerrada. Entre de novo.';
 const AUTH_UNAVAILABLE_MESSAGE = 'Não foi possível conferir sua sessão agora. Tente de novo em instantes.';
@@ -68,6 +68,9 @@ async function auth(req, res, next) {
   }
 
   req.user = decoded; // Guardamos os dados do utilizador na req
+  // A versão da senha que este pedido conferiu. Rota que assina sessão nova
+  // ou lê o hash usa ESTA, nunca uma lida depois (troca no meio do pedido).
+  req.passwordVersion = normalizarVersao(row.password_changed_ms);
   next();             // Continua para a rota seguinte
 }
 

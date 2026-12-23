@@ -226,7 +226,9 @@ test('migration, rotas e check-in no fuso', {
     path: '/api/users/me/reminder',
     token: 'token-invalido'
   });
-  assert.equal(badToken.status, 403);
+  // Token inválido = sessão encerrada (401), para o site levar ao login.
+  assert.equal(badToken.status, 401);
+  assert.equal(badToken.json.code, 'session_ended');
 
   const before = await request(port, {
     method: 'GET',

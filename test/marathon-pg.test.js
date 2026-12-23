@@ -41,15 +41,21 @@ test('Postgres: 1 maratona aberta por pessoa e comunidade, com corrida; depois d
   t.after(async () => { try { await db.end(); } catch (_) { /* nada */ } });
 
   const q = (sql, p) => admin.query(sql, p);
-  for (const id of [1, 2]) {
+  // Criar e entrar pedem 7 dias cumpridos numa missão da área (decisão de
+  // 30/11, lib/community-participation.js). 1 e 2 têm os 7; a 3 tem só 6.
+  const diasCumpridos = { 1: 7, 2: 7, 3: 6 };
+  for (const id of [1, 2, 3]) {
     await q(`INSERT INTO users (id, username, email, password, adult_confirmed_at) VALUES ($1, $2, $3, 'x', NOW())`,
       [id, `u${id}`, `u${id}@exemplo.test`]);
-    await q(`INSERT INTO missions (user_id, title, category, status, area, started_at) VALUES ($1, 't', 'c', 'active', 'mente', NOW())`, [id]);
+    const missao = (await q(`INSERT INTO missions (user_id, title, category, status, area, started_at)
+      VALUES ($1, 't', 'c', 'active', 'mente', NOW() - INTERVAL '10 days') RETURNING id`, [id])).rows[0].id;
+    await q(`INSERT INTO checkins (mission_id, user_id, day_number, completed)
+      SELECT $1, $2, dia, true FROM generate_series(1, $3::int) dia`, [missao, id, diasCumpridos[id]]);
   }
   const leitura = (await q(`SELECT id FROM communities WHERE slug = 'leitura'`)).rows[0].id;
   const estudos = (await q(`SELECT id FROM communities WHERE slug = 'estudos'`)).rows[0].id;
   for (const c of [leitura, estudos]) {
-    for (const u of [1, 2]) await q('INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)', [c, u]);
+    for (const u of [1, 2, 3]) await q('INSERT INTO community_members (community_id, user_id) VALUES ($1, $2)', [c, u]);
   }
 
   const app = express();
@@ -91,6 +97,14 @@ test('Postgres: 1 maratona aberta por pessoa e comunidade, com corrida; depois d
   const of2 = (await q(`SELECT id FROM community_missions WHERE created_by = 2`)).rows[0].id;
   assert.equal((await call('POST', `/api/community-missions/leitura/${of2}/join`, 1)).status, 201);
   assert.equal((await call('POST', `/api/community-missions/leitura/${created.id}/join`, 2)).status, 201);
+
+  // Negado: com 6 dias cumpridos, nem cria nem entra, mesmo sendo membro.
+  for (const p of ['leitura', `leitura/${of2}/join`]) {
+    const locked = await call('POST', `/api/community-missions/${p}`, 3, body('H'));
+    assert.equal(locked.status, 403, p);
+    assert.equal(locked.body.code, 'participation_locked', p);
+  }
+  assert.equal(await mine(3, leitura), 0);
 
   // Depois que a anterior termina (ontem foi o último dia), cria outra.
   await q(`UPDATE community_missions SET start_day = (NOW() AT TIME ZONE 'Europe/Lisbon')::date - 7 WHERE id = $1`, [created.id]);

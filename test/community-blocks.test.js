@@ -237,6 +237,7 @@ describe('Comunidade: bloquear pessoa', { concurrency: 1 }, () => {
     const r = await call('POST', '/foco/posts/10/block');
     assert.equal(r.status, 409);
     assert.equal(r.body.code, 'active_pair');
+    assert.equal(r.body.error, 'Vocês estão numa missão juntos. Para bloquear, use “Bloquear” no chat da missão: isso encerra a dupla e o outro lado fica sabendo que acabou.');
     assert.match(r.body.error, /chat da missão/);
     assert.equal(db.blocks.length, 0);
     assert.deepEqual(writes(), []);

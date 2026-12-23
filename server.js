@@ -82,6 +82,12 @@ app.use('/api/users', emailVerificationRoutes);
 // POST /api/users/email/verify-request → enviar o link (com sessão)
 // POST /api/users/email/verify         → confirmar com o token do link
 
+// --- ESQUECI A SENHA (senha por e-mail, PR 3; só e-mail confirmado) ---
+const passwordResetRoutes = require('./routes/password-reset');
+app.use('/api/users', passwordResetRoutes);
+// POST /api/users/forgot-password → pedir o link (resposta sempre igual)
+// POST /api/users/reset-password  → trocar a senha com o token do link
+
 // --- MISSÕES ---
 const missionRoutes = require('./routes/missions');
 app.use('/api/missions', missionRoutes);

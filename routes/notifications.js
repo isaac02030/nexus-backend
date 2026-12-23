@@ -19,6 +19,7 @@ const express = require('express');
 const webpush = require('web-push');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
+const { PASSWORD_VERSION_SQL, normalizarVersao } = require('../lib/password-sessions');
 const {
   getLocalDateKey,
   isMissionDayOpen,
@@ -103,6 +104,18 @@ router.post('/subscribe', auth, async (req, res) => {
   try {
     client = await db.connect();
     await client.query('BEGIN');
+    // Sessão de antes de uma troca de senha não regrava a inscrição: a
+    // versão da senha é relida com a linha da pessoa travada (FOR SHARE).
+    // Uma troca em curso termina antes (e a versão já mudou) ou espera esta
+    // gravação e a apaga logo depois (lib/password-sessions.js).
+    const versao = await client.query(
+      `SELECT ${PASSWORD_VERSION_SQL} AS password_changed_ms FROM users WHERE id = $1 FOR SHARE`,
+      [userId]
+    );
+    if (!versao.rows[0] || normalizarVersao(versao.rows[0].password_changed_ms) !== req.passwordVersion) {
+      await client.query('ROLLBACK');
+      return res.status(401).json({ error: 'Sessão encerrada. Entre de novo.', code: 'session_ended' });
+    }
     // Trava por endpoint: duas contas no mesmo aparelho ao mesmo tempo não
     // ficam as duas com ele.
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [subscription.endpoint]);

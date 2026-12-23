@@ -29,11 +29,12 @@ const SESSAO = jwt.sign({ userId: estado.id }, process.env.JWT_SECRET, { expires
 
 function handle(sql, params = []) {
   const texto = String(sql).replace(/\s+/g, ' ').trim();
+  if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(texto) || texto === 'DELETE FROM push_subscriptions WHERE user_id = $1') return { rows: [] };
   if (/^SELECT id, email, password(, floor\(.* AS password_changed_ms)? FROM users WHERE id = \$1$/.test(texto)) {
     if (Number(params[0]) !== estado.id) return { rows: [] };
     return { rows: [{ id: estado.id, email: estado.email, password: estado.hash }] };
   }
-  if (/^UPDATE users SET password = \$1/.test(texto)) {
+  if (/^(WITH troca AS \()?UPDATE users SET password = \$1/.test(texto)) {
     // Só troca se o hash ainda for o da chave, como no UPDATE de produção.
     if (Number(params[1]) !== estado.id || params[2] !== estado.hash) return { rows: [] };
     estado.hash = params[0];
@@ -65,6 +66,7 @@ describe('recuperação de senha por chave', { concurrency: 1 }, () => {
   before(async () => {
     estado.hash = await bcrypt.hash(SENHA, 4);
     mock.method(Pool.prototype, 'query', withAuthDb(async (sql, params) => handle(sql, params)));
+    mock.method(Pool.prototype, 'connect', async () => ({ query: async (sql, params) => handle(sql, params), release() {} }));
     await new Promise((resolve) => {
       server = http.createServer(app).listen(0, '127.0.0.1', resolve);
     });

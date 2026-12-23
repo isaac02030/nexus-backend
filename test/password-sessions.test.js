@@ -87,7 +87,7 @@ describe('assinarSessao', () => {
 
 // --- middleware/auth.js e /recover com banco simulado ---
 
-const estado = { id: 7, email: 'pessoa@exemplo.test', hash: null, trocaMs: null, existe: true };
+const estado = { id: 7, email: 'pessoa@exemplo.test', hash: null, trocaMs: null, existe: true, pushApagados: [] };
 const falha = { auth: null, update: null };
 let updates = [];
 
@@ -98,10 +98,15 @@ function handle(sql, params = []) {
     return { rows: [{ ok: 1, password_changed_ms: estado.trocaMs === null ? null : String(estado.trocaMs) }] };
   }
   const texto = String(sql).replace(/\s+/g, ' ').trim();
+  if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(texto)) return { rows: [] };
+  if (texto === 'DELETE FROM push_subscriptions WHERE user_id = $1') {
+    estado.pushApagados.push(params[0]);
+    return { rows: [], rowCount: 1 };
+  }
   if (/^SELECT id, email, password FROM users WHERE id = \$1$/.test(texto)) {
     return { rows: [{ id: estado.id, email: estado.email, password: estado.hash }] };
   }
-  if (/^UPDATE users SET password = \$1/.test(texto)) {
+  if (/^(WITH troca AS \()?UPDATE users SET password = \$1/.test(texto)) {
     updates.push({ texto, params });
     const comHora = /password_changed_at = \$4/.test(texto);
     if (comHora && falha.update) throw falha.update;
@@ -138,6 +143,7 @@ function erro(code) {
 describe('auth e troca de senha (banco simulado)', { concurrency: 1 }, () => {
   before(async () => {
     mock.method(Pool.prototype, 'query', async (sql, params) => handle(sql, params));
+    mock.method(Pool.prototype, 'connect', async () => ({ query: async (sql, params) => handle(sql, params), release() {} }));
     await new Promise((resolve) => { server = http.createServer(app).listen(0, '127.0.0.1', resolve); });
     baseUrl = `http://127.0.0.1:${server.address().port}`;
   });
@@ -152,6 +158,7 @@ describe('auth e troca de senha (banco simulado)', { concurrency: 1 }, () => {
     estado.hash = await bcrypt.hash('senha-antiga', 4);
     estado.trocaMs = null;
     estado.existe = true;
+    estado.pushApagados = [];
     falha.auth = null;
     falha.update = null;
     updates = [];
@@ -205,6 +212,8 @@ describe('auth e troca de senha (banco simulado)', { concurrency: 1 }, () => {
     assert.deepEqual(r.dados, { ok: true }); // sem token: a tela pede para entrar de novo
     assert.equal(updates.length, 1);
     assert.match(updates[0].texto, /password_changed_at = \$4/);
+    // Na mesma transação, as inscrições de push da pessoa saem (commit à parte, para o sim do Isaac).
+    assert.deepEqual(estado.pushApagados, [7]);
     assert.ok(updates[0].params[3] instanceof Date);
     assert.ok(estado.trocaMs >= inicio && estado.trocaMs <= Date.now());
 
@@ -222,6 +231,7 @@ describe('auth e troca de senha (banco simulado)', { concurrency: 1 }, () => {
     assert.equal(r.status, 200);
     assert.equal(updates.length, 2);
     assert.doesNotMatch(updates[1].texto, /password_changed_at/);
+    assert.deepEqual(estado.pushApagados, [7]);
     assert.equal(estado.trocaMs, null);
     assert.ok(await bcrypt.compare('senha-nova-segura', estado.hash));
   });
@@ -271,7 +281,7 @@ describe('migração 028', () => {
 // pedido. Com a hora de assinatura (código antigo), a sessão nova saía
 // viva; com a versão da senha, nasce recusada.
 describe('troca de senha no meio do pedido (banco simulado)', { concurrency: 1 }, () => {
-  const c = { hash: null, hashNovo: null, trocaMs: null, trocarApos: null };
+  const c = { hash: null, hashNovo: null, trocaMs: null, trocarApos: null, inscricoes: 0 };
   const SENHA_VELHA = 'senha-velha-teste';
   function trocar() {
     c.hash = c.hashNovo;
@@ -294,6 +304,12 @@ describe('troca de senha no meio do pedido (banco simulado)', { concurrency: 1 }
     if (/^SELECT id, email, password/.test(t)) {
       return { rows: [{ id: 7, email: 'a@exemplo.test', password: c.hash, password_changed_ms: c.trocaMs === null ? null : String(c.trocaMs) }] };
     }
+    if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(t)) return { rows: [] };
+    if (/AS password_changed_ms FROM users WHERE id = \$1 FOR SHARE$/.test(t)) {
+      return { rows: [{ password_changed_ms: c.trocaMs === null ? null : String(c.trocaMs) }] };
+    }
+    if (/^INSERT INTO push_subscriptions/.test(t)) { c.inscricoes += 1; return { rows: [] }; }
+    if (/^SELECT pg_advisory_xact_lock|^DELETE FROM push_subscriptions WHERE endpoint/.test(t)) return { rows: [] };
     if (/^SELECT username, bio, avatar_url/.test(t)) return { rows: [{ username: 'ana', bio: null, avatar_url: null, adult_confirmed: true }] };
     if (/^SELECT id FROM users WHERE username/.test(t)) return { rows: [] };
     if (/^UPDATE users SET username/.test(t)) return { rows: [{ id: 7, username: 'ana', email: 'a@exemplo.test', bio: null, avatar_url: null, adult_confirmed: true }] };
@@ -304,6 +320,8 @@ describe('troca de senha no meio do pedido (banco simulado)', { concurrency: 1 }
   appC.get('/protegida', auth, (req, res) => res.json({ ok: true }));
   appC.use('/api/users', require('../routes/users'));
   appC.use('/api/users', require('../routes/recovery'));
+  process.env.NODE_ENV = 'test';
+  appC.use('/api/notifications', require('../routes/notifications').router);
   let srv;
   let url;
   async function ir(metodo, caminho, corpo, tk) {
@@ -317,6 +335,7 @@ describe('troca de senha no meio do pedido (banco simulado)', { concurrency: 1 }
   before(async () => {
     c.hashNovo = await bcrypt.hash('senha-nova-teste', 4);
     mock.method(Pool.prototype, 'query', async (sql, params) => handleC(sql, params));
+    mock.method(Pool.prototype, 'connect', async () => ({ query: async (sql, params) => handleC(sql, params), release() {} }));
     await new Promise((resolve) => { srv = http.createServer(appC).listen(0, '127.0.0.1', resolve); });
     url = `http://127.0.0.1:${srv.address().port}`;
   });
@@ -329,6 +348,21 @@ describe('troca de senha no meio do pedido (banco simulado)', { concurrency: 1 }
     c.hash = await bcrypt.hash(SENHA_VELHA, 4);
     c.trocaMs = null;
     c.trocarApos = null;
+    c.inscricoes = 0;
+  });
+
+  test('negado: /subscribe com sessão antiga durante a troca não regrava a inscrição', async () => {
+    const antiga = assinarSessao({ id: 7, username: 'ana' });
+    const inscricao = { subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/teste', keys: { p256dh: 'chave-p256dh-de-teste', auth: 'chave-auth-de-teste' } } };
+    c.trocarApos = 'auth';
+    const r = await ir('POST', '/api/notifications/subscribe', inscricao, antiga);
+    assert.equal(r.status, 401);
+    assert.equal(r.dados.code, 'session_ended');
+    assert.equal(c.inscricoes, 0);
+    // Sem troca no meio, a inscrição é gravada.
+    const nova = assinarSessao({ id: 7, username: 'ana' }, c.trocaMs);
+    assert.equal((await ir('POST', '/api/notifications/subscribe', inscricao, nova)).status, 200);
+    assert.equal(c.inscricoes, 1);
   });
 
   test('negado: login com a senha velha durante a troca não deixa sessão viva', async () => {

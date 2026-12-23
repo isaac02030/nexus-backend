@@ -1,4 +1,4 @@
-// Moedas (migração 030): ganho no registro do dia, saldo, troca e uso.
+// Moedas (migrações 030 e 031): ganho no registro do dia, saldo, troca e uso; cantinho.
 // Banco simulado; a hora é controlada com mock.timers. Sem segredo real.
 process.env.JWT_SECRET = 'teste-apenas-local';
 process.env.DATABASE_URL = 'postgres://127.0.0.1:5432/nexus_teste';
@@ -14,7 +14,7 @@ const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
 const { NOTE_CONSENT_SQL, consentRows } = require('./helpers/note-consent-db');
 const {
-  SHAPES, PERMISSION_WARNING, validDateKey, previousDateKey, awardDayCoin, coinState
+  SHAPES, ITEMS, ITEM_BY_KEY, PERMISSION_WARNING, validDateKey, previousDateKey, awardDayCoin, coinState, placeItem
 } = require('../lib/coins');
 const { missingText } = require('../routes/coins');
 const { ACCOUNT_DELETION_STEPS } = require('../lib/account-deletion');
@@ -24,8 +24,13 @@ const ler = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 const norm = (sql) => String(sql).replace(/\s+/g, ' ').trim();
 
 describe('datas e preços', () => {
-  test('preços no servidor: padrão 0, Bolinha 7, Folha 14, Arco 21', () => {
-    assert.deepEqual(SHAPES.map((s) => [s.key, s.price]), [['padrao', 0], ['bolinha', 7], ['folha', 14], ['arco', 21]]);
+  test('preços no servidor: padrão 0, Bolinha 7, Folha 14, Arco 21, Costura 9', () => {
+    assert.deepEqual(SHAPES.map((s) => [s.key, s.price]), [['padrao', 0], ['bolinha', 7], ['folha', 14], ['arco', 21], ['costura', 9]]);
+  });
+
+  test('itens aprovados: caneca 4 e vaso 8 no chão, gorro 14 na cabeça; sem cachecol', () => {
+    assert.deepEqual(ITEMS.map((i) => [i.key, i.price, i.place]),
+      [['caneca', 4, 'chao'], ['vaso', 8, 'chao'], ['gorro', 14, 'cabeca']]);
   });
 
   test('data válida e a anterior no calendário', () => {
@@ -47,6 +52,26 @@ describe('datas e preços', () => {
     assert.equal(st.in_use, 'bolinha');
     assert.deepEqual(st.shapes.map((s) => [s.key, s.owned, s.in_use, s.missing]),
       [['padrao', true, false, 0], ['bolinha', true, true, 0], ['folha', false, false, 5], ['arco', false, false, 12]]);
+    assert.deepEqual(st.items, []); // sem a 031: sem itens e sem a costura
+  });
+
+  test('coinState com a 031: a costura e os itens, com o que falta', () => {
+    const st = coinState(5, new Set(['padrao']), 'padrao', { owned: new Set(['vaso']), inUse: ['vaso'] });
+    assert.deepEqual(st.shapes[4], { key: 'costura', price: 9, owned: false, in_use: false, missing: 4 });
+    assert.deepEqual(st.items, [
+      { key: 'caneca', price: 4, place: 'chao', owned: false, in_use: false, missing: 0 },
+      { key: 'vaso', price: 8, place: 'chao', owned: true, in_use: true, missing: 0 },
+      { key: 'gorro', price: 14, place: 'cabeca', owned: false, in_use: false, missing: 9 }
+    ]);
+  });
+
+  test('negado: 2 na cabeça, 3 no chão e o mesmo item duas vezes', () => {
+    const catalogo = new Map([...ITEM_BY_KEY, ['bone', { place: 'cabeca' }], ['livros', { place: 'chao' }]]);
+    assert.deepEqual(placeItem([], 'gorro', catalogo), ['gorro']);
+    assert.equal(placeItem(['gorro'], 'bone', catalogo), null);
+    assert.deepEqual(placeItem(['caneca', 'gorro'], 'vaso', catalogo), ['caneca', 'gorro', 'vaso']);
+    assert.equal(placeItem(['caneca', 'vaso'], 'livros', catalogo), null);
+    assert.deepEqual(placeItem(['caneca', 'vaso'], 'caneca', catalogo), ['caneca', 'vaso']);
   });
 });
 
@@ -111,7 +136,7 @@ describe('awardDayCoin (dentro da transação)', () => {
 // ---------- banco simulado com estado ----------
 const db = {
   ledger: [], shape: {}, users: new Set([1, 2]), falhaMoeda: null, falhaCoins: null, missoes: {}, checkins: [], queries: [],
-  consentSaude: true
+  consentSaude: true, tem031: false, cantinho: {}
 };
 let proximoId = 1;
 
@@ -121,13 +146,13 @@ function handle(sql, params = []) {
   const t = norm(sql);
   db.queries.push(t);
   if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(t) || /SAVEPOINT/.test(t)) return { rows: [] };
-  if (/coin_ledger|trail_shape/.test(t) && db.falhaCoins) throw db.falhaCoins;
+  if (/coin_ledger|trail_shape|cantinho_items/.test(t) && db.falhaCoins) throw db.falhaCoins;
   // moedas
   if (/^INSERT INTO coin_ledger/.test(t)) {
     if (/'dia'/.test(t) && db.falhaMoeda) throw db.falhaMoeda;
     const uid = Number(params[0]);
     const amount = /'dia'/.test(t) ? 1 : Number(params[1]);
-    const key = /'dia'/.test(t) ? params[1] : params[2];
+    const key = /'dia'/.test(t) ? params[1] : params[3];
     if (db.ledger.some((l) => l.user_id === uid && l.source_key === key)) return { rows: [] };
     db.ledger.push({ id: proximoId++, user_id: uid, amount, reason: key.split(':')[0], source_key: key, created_at: new Date() });
     return { rows: [{ id: proximoId }] };
@@ -137,6 +162,17 @@ function handle(sql, params = []) {
   }
   if (/^SELECT source_key FROM coin_ledger WHERE user_id = \$1 AND reason = 'forma'$/.test(t)) {
     return { rows: db.ledger.filter((l) => l.user_id === Number(params[0]) && l.reason === 'forma') };
+  }
+  if (/^SELECT source_key FROM coin_ledger WHERE user_id = \$1 AND reason = 'item'$/.test(t)) {
+    return { rows: db.ledger.filter((l) => l.user_id === Number(params[0]) && l.reason === 'item') };
+  }
+  if (/^SELECT to_jsonb\(u\) \? 'cantinho_items' AS ready/.test(t)) {
+    return { rows: [db.tem031 ? { ready: true, items: db.cantinho[Number(params[0])] || null } : { ready: false, items: null }] };
+  }
+  if (/^UPDATE users SET cantinho_items = \$1, updated_at = NOW\(\) WHERE id = \$2$/.test(t)) {
+    if (!db.tem031) throw Object.assign(new Error('x'), { code: '42703' });
+    db.cantinho[Number(params[1])] = params[0];
+    return { rows: [], rowCount: 1 };
   }
   if (/^SELECT reason, source_key, amount, created_at FROM coin_ledger WHERE user_id = \$1/.test(t)) {
     return { rows: db.ledger.filter((l) => l.user_id === Number(params[0])).slice().reverse() };
@@ -216,7 +252,7 @@ describe('moedas: rotas e registro (banco simulado)', { concurrency: 1 }, () => 
   });
   beforeEach(() => {
     db.ledger = []; db.shape = {}; db.falhaMoeda = null; db.falhaCoins = null; db.checkins = []; db.queries = [];
-    db.consentSaude = true;
+    db.consentSaude = true; db.tem031 = false; db.cantinho = {};
     db.missoes = { 7: missao(7), 8: missao(8, { title: 'Correr' }), 9: missao(9, { direction: 'menos' }) };
   });
 
@@ -404,15 +440,189 @@ describe('moedas: rotas e registro (banco simulado)', { concurrency: 1 }, () => 
   });
 });
 
+describe('cantinho: itens e costura (banco simulado)', { concurrency: 1 }, () => {
+  const item = (r, key) => r.body.items.find((i) => i.key === key);
+  const comprar = (corpo, tk) => pedir('POST', '/api/coins/buy', corpo, tk);
+  const usar = (corpo, tk) => pedir('POST', '/api/coins/use', corpo, tk);
+  const emUso = (r) => r.body.items.filter((i) => i.in_use).map((i) => i.key);
+
+  before(async () => {
+    mock.method(Pool.prototype, 'query', withAuthDb(async (sql, params) => handle(sql, params)));
+    mock.method(Pool.prototype, 'connect', async () => ({ query: async (sql, params) => handle(sql, params), release() {} }));
+    await new Promise((resolve) => { server = http.createServer(app).listen(0, '127.0.0.1', resolve); });
+    baseUrl = `http://127.0.0.1:${server.address().port}`;
+  });
+  after(async () => {
+    mock.restoreAll();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  beforeEach(() => {
+    db.ledger = []; db.shape = {}; db.falhaMoeda = null; db.falhaCoins = null; db.queries = [];
+    db.tem031 = true; db.cantinho = {};
+  });
+
+  test('negado: sem sessão, trocar, pôr e tirar dão 401 e nada muda', async () => {
+    for (const [p, b] of [['buy', { item: 'caneca' }], ['use', { item: 'caneca' }], ['use', { item: 'caneca', on: false }]]) {
+      assert.equal((await pedir('POST', '/api/coins/' + p, b, null)).status, 401);
+    }
+    assert.equal(db.ledger.length, 0);
+    assert.deepEqual(db.cantinho, {});
+  });
+
+  test('GET: o que o site atual lê fica igual; items só acrescenta', async () => {
+    darMoedas(1, 5);
+    const r = await pedir('GET', '/api/coins');
+    assert.deepEqual(Object.keys(r.body), ['balance', 'in_use', 'shapes', 'items']);
+    assert.deepEqual(r.body.shapes.slice(0, 4), [
+      { key: 'padrao', price: 0, owned: true, in_use: true, missing: 0 },
+      { key: 'bolinha', price: 7, owned: false, in_use: false, missing: 2 },
+      { key: 'folha', price: 14, owned: false, in_use: false, missing: 9 },
+      { key: 'arco', price: 21, owned: false, in_use: false, missing: 16 }
+    ]);
+    assert.deepEqual(r.body.items.map((i) => i.key), ['caneca', 'vaso', 'gorro']);
+  });
+
+  test('negado: item inexistente, cachecol, ou item junto com forma = 400', async () => {
+    darMoedas(1, 30);
+    for (const corpo of [{ item: 'cachecol' }, { item: 'trono' }, { item: '' }, { item: null }, { item: 7 }, { item: ['caneca'] },
+      { item: 'CANECA' }, { item: '__proto__' }, { item: 'caneca', shape: 'bolinha' }]) {
+      for (const pedido of [comprar, usar]) {
+        const r = await pedido(corpo);
+        assert.equal(r.status, 400, JSON.stringify(corpo));
+        assert.equal(r.body.code, 'invalid_item');
+      }
+    }
+    assert.equal((await usar({ item: 'caneca', on: 'nao' })).status, 400);
+    assert.equal(saldo(1), 30);
+  });
+
+  test('negado: sem saldo = 409 com o que falta, nada gravado', async () => {
+    darMoedas(1, 3);
+    const r = await comprar({ item: 'caneca' });
+    assert.equal(r.status, 409);
+    assert.deepEqual(r.body, { error: 'Falta 1 moeda.', code: 'not_enough_coins', missing: 1 });
+    assert.equal(saldo(1), 3);
+  });
+
+  test('troca: trava antes do saldo, desconta, não põe sozinho; o mesmo item de novo = 409', async () => {
+    darMoedas(1, 10);
+    const r = await comprar({ item: 'caneca' });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.balance, 6);
+    assert.deepEqual(item(r, 'caneca'), { key: 'caneca', price: 4, place: 'chao', owned: true, in_use: false, missing: 0 });
+    const trava = db.queries.findIndex((q) => / FOR UPDATE$/.test(q));
+    const leSaldo = db.queries.findIndex((q) => /SUM\(amount\)/.test(q));
+    assert.ok(trava >= 0 && trava < leSaldo);
+    const de2 = await comprar({ item: 'caneca' });
+    assert.equal(de2.status, 409);
+    assert.equal(de2.body.code, 'already_owned');
+    assert.equal(saldo(1), 6);
+  });
+
+  test('pôr e tirar: grátis; pôr duas vezes não duplica; tirar o que não está não falha', async () => {
+    darMoedas(1, 30);
+    for (const k of ['caneca', 'vaso', 'gorro']) await comprar({ item: k });
+    for (const k of ['caneca', 'caneca', 'gorro', 'vaso']) assert.equal((await usar({ item: k })).status, 200);
+    assert.deepEqual(db.cantinho[1], ['caneca', 'gorro', 'vaso']);
+    let r = await usar({ item: 'caneca', on: false });
+    assert.deepEqual(emUso(r), ['vaso', 'gorro']);
+    assert.equal(item(r, 'caneca').owned, true);
+    r = await usar({ item: 'caneca', on: false });
+    assert.equal(r.status, 200);
+    await usar({ item: 'vaso', on: false });
+    await usar({ item: 'gorro', on: false });
+    assert.equal(db.cantinho[1], null);
+    assert.equal(saldo(1), 4);
+  });
+
+  test('negado: usar sem ter = 403', async () => {
+    const r = await usar({ item: 'gorro' });
+    assert.equal(r.status, 403);
+    assert.equal(r.body.code, 'not_owned');
+    assert.deepEqual(db.cantinho, {});
+  });
+
+  test('negado: 2.º na cabeça e 3.º no chão = 409 e o cantinho fica como estava', async () => {
+    ITEM_BY_KEY.set('bone', { key: 'bone', price: 1, place: 'cabeca' });
+    ITEM_BY_KEY.set('livros', { key: 'livros', price: 1, place: 'chao' });
+    try {
+      darMoedas(1, 30);
+      for (const k of ['caneca', 'vaso', 'gorro', 'bone', 'livros']) assert.equal((await comprar({ item: k })).status, 200);
+      for (const k of ['caneca', 'vaso', 'gorro']) await usar({ item: k });
+      for (const [k, texto] of [['bone', /cabeça/], ['livros', /chão/]]) {
+        const r = await usar({ item: k });
+        assert.equal(r.status, 409);
+        assert.equal(r.body.code, 'place_full');
+        assert.match(r.body.error, texto);
+      }
+      assert.deepEqual(db.cantinho[1], ['caneca', 'vaso', 'gorro']);
+      await usar({ item: 'gorro', on: false });
+      assert.equal((await usar({ item: 'bone' })).status, 200);
+    } finally { ITEM_BY_KEY.delete('bone'); ITEM_BY_KEY.delete('livros'); }
+  });
+
+  test('negado: o cantinho é sempre o do token; id no corpo não vale', async () => {
+    darMoedas(2, 10);
+    await comprar({ item: 'caneca' }, token(2));
+    await usar({ item: 'caneca' }, token(2));
+    for (const b of [{ item: 'caneca', user_id: 2, userId: 2 }, { item: 'caneca', on: false, user_id: 2, userId: 2 }]) await usar(b);
+    assert.equal((await comprar({ item: 'vaso', user_id: 2 })).status, 409);
+    assert.deepEqual(db.cantinho[2], ['caneca']);
+    assert.equal(saldo(2), 6);
+    assert.deepEqual(emUso(await pedir('GET', '/api/coins')), []);
+  });
+
+  test('costura: troca por 9 e uso, como as outras formas', async () => {
+    darMoedas(1, 9);
+    assert.equal((await comprar({ shape: 'costura' })).body.balance, 0);
+    assert.equal((await usar({ shape: 'costura' })).body.in_use, 'costura');
+    assert.equal(db.shape[1], 'costura');
+  });
+
+  test('trocar ou usar uma forma não mexe no cantinho', async () => {
+    darMoedas(1, 20);
+    await comprar({ item: 'caneca' });
+    await usar({ item: 'caneca' });
+    assert.deepEqual(emUso(await comprar({ shape: 'bolinha' })), ['caneca']);
+    assert.deepEqual(emUso(await usar({ shape: 'bolinha' })), ['caneca']);
+    assert.deepEqual(db.cantinho[1], ['caneca']);
+  });
+
+  test('Meus dados: item sai como item, não como dia', async () => {
+    darMoedas(1, 5);
+    await comprar({ item: 'caneca' });
+    const { entries } = (await pedir('GET', '/api/coins/ledger')).body;
+    assert.deepEqual(entries[0], { kind: 'item', item: 'caneca', amount: -4, created_at: entries[0].created_at });
+    assert.equal(entries.filter((e) => e.kind === 'dia').length, 5);
+  });
+
+  test('sem a 031: saldo e formas seguem; item e costura = 503 calmo, nada gravado', async () => {
+    db.tem031 = false;
+    darMoedas(1, 30);
+    const g = await pedir('GET', '/api/coins');
+    assert.equal(g.status, 200);
+    assert.deepEqual(g.body.items, []);
+    assert.deepEqual(g.body.shapes.map((s) => s.key), ['padrao', 'bolinha', 'folha', 'arco']);
+    assert.equal((await comprar({ shape: 'bolinha' })).status, 200);
+    assert.equal((await usar({ shape: 'bolinha' })).status, 200);
+    for (const r of [await comprar({ item: 'caneca' }), await usar({ item: 'caneca' }), await usar({ item: 'caneca', on: false }),
+      await comprar({ shape: 'costura' }), await usar({ shape: 'costura' })]) {
+      assert.equal(r.status, 503);
+      assert.equal(r.body.code, 'items_unavailable');
+    }
+    assert.equal(saldo(1), 23);
+  });
+});
+
 describe('fora do portão 18+, fora do ranking e na exclusão da conta', () => {
   test('/api/coins é montada no server.js, fora de /api/communities, sem o portão', () => {
     assert.match(ler('server.js'), /app\.use\('\/api\/coins', coinRoutes\)/);
     assert.doesNotMatch(ler('routes/coins.js'), /adult/i);
   });
 
-  test('negado: nenhuma consulta de comunidade, ranking ou par lê coin_ledger ou trail_shape', () => {
+  test('negado: nenhuma consulta de comunidade, ranking ou par lê coin_ledger, trail_shape ou cantinho_items', () => {
     for (const f of ['routes/communities.js', 'routes/missions.js', 'routes/messages.js', 'lib/merit.js', 'routes/vertice.js', 'routes/community-missions.js']) {
-      assert.doesNotMatch(ler(f), /coin_ledger|trail_shape/, f);
+      assert.doesNotMatch(ler(f), /coin_ledger|trail_shape|cantinho_items/, f);
     }
   });
 
@@ -443,5 +653,27 @@ describe('migração 030', () => {
     assert.match(sql, /--\s+DROP TABLE IF EXISTS coin_ledger;/);
     assert.match(sql, /--\s+ALTER TABLE users DROP COLUMN IF EXISTS trail_shape;/);
     assert.match(sql, /--\s+DELETE FROM schema_migrations WHERE version = '030_coins';/);
+  });
+});
+
+describe('migração 031', () => {
+  const sql = ler('migrations/031_cantinho.sql');
+  const corpo = sql.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n');
+
+  test('só acrescenta: coluna vazia e regras mais largas; nenhuma linha muda', () => {
+    assert.match(corpo, /ADD COLUMN IF NOT EXISTS cantinho_items TEXT\[\]/);
+    assert.doesNotMatch(corpo, /NOT NULL|DEFAULT/);
+    assert.doesNotMatch(corpo.replace(/DROP CONSTRAINT/g, ''), /\b(DROP|UPDATE|DELETE|TRUNCATE)\b/i);
+    // Cada regra tirada volta na mesma transação, com o mesmo nome.
+    const tiradas = [...corpo.matchAll(/DROP CONSTRAINT (\w+);/g)].map((m) => m[1]).sort();
+    assert.deepEqual(tiradas, ['coin_ledger_check', 'coin_ledger_reason_check', 'users_trail_shape_check']);
+    for (const nome of tiradas) assert.match(corpo, new RegExp(`ADD CONSTRAINT ${nome}\\s`));
+  });
+
+  test('lock_timeout, schema_migrations e caminho de volta', () => {
+    assert.match(corpo, /BEGIN;\s*SET LOCAL lock_timeout = '3s';/);
+    assert.match(corpo, /VALUES \('031_cantinho'\)\s*ON CONFLICT \(version\) DO NOTHING;\s*COMMIT;/);
+    assert.match(sql, /--\s+ALTER TABLE users DROP COLUMN IF EXISTS cantinho_items;/);
+    assert.match(sql, /--\s+DELETE FROM schema_migrations WHERE version = '031_cantinho';/);
   });
 });

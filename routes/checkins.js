@@ -75,6 +75,7 @@ const { POINTS_PER_DAY, rivalPoints } = require('../lib/rival-points');
 const { missionDayContext } = require('../lib/mission-today');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { clearEndedMissionContext } = require('../lib/mission-context-cleanup');
+const { awardDayCoin, previousDateKey } = require('../lib/coins');
 
 // Recaída na missão de parar (Parte 5, 18/12; migração 026): a pessoa
 // registra o dia dizendo que passou do limite. O dia conta e a sequência não
@@ -587,6 +588,8 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, wantsRelap
       }
       if (!tardio.rows[0]) return recusar('O dia de ontem já foi registrado.');
       await updateScore(locked, userId, client);
+      // Moeda da data de ontem (só a data; 0 se já tinha ou sem a 030).
+      const moedaOntem = await awardDayCoin(client, userId, previousDateKey(dayCtx.localDate));
       const concluiu = await checkMissionCompletion({ ...mission, ...locked }, userId, client, isMissionDay);
       await client.query('COMMIT');
       if (concluiu) {
@@ -600,6 +603,7 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, wantsRelap
           local_date: dayCtx.localDate || null,
           already_done: false,
           logged_late: true,
+          coins_earned: moedaOntem,
           note_saved: storedNote !== null,
           message: 'Ontem registrado. Obrigado por voltar.'
         }
@@ -680,6 +684,10 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, wantsRelap
     if (!alreadyDone) {
       await updateScore(locked, userId, client);
     }
+    // Moeda do dia (migração 030): 1 por pessoa por data, qualquer que seja o
+    // registro (comum, difícil, «passei do limite») e a missão. Mesma
+    // transação; repetir o dia não paga de novo.
+    const coinsEarned = await awardDayCoin(client, userId, dayCtx.localDate);
     const completedNow = await checkMissionCompletion({ ...mission, ...locked }, userId, client, isMissionDay);
     await client.query('COMMIT');
     // Missão concluída: o contexto e o resumo do assistente saem (decisão de
@@ -697,6 +705,7 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, wantsRelap
         local_date: dayCtx.localDate || null,
         already_done: alreadyDone,
         relapse: checkinRes.rows[0] && checkinRes.rows[0].relapse === true,
+        coins_earned: coinsEarned,
         // Para o site: a nota DESTE pedido foi guardada? (só com o "sim")
         note_saved: storedNote !== null,
         message: wantsRelapse ? RELAPSE_SAVED_MESSAGE : checkinMessage(dayNumber, alreadyDone)

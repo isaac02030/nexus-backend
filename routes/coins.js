@@ -3,7 +3,7 @@
 // GET  /api/coins          → { balance, in_use, shapes: [...], items: [...] }
 // GET  /api/coins/ledger   → { entries: [...] } (Meus dados)
 // POST /api/coins/buy      Body: { shape: "bolinha" | "folha" | "arco" | "costura" }
-//                             ou { item: "caneca" | "vaso" | "gorro" }
+//                             ou { item: "caneca" | "vaso" | "gorro" | "cachecol" }
 // POST /api/coins/use      Body: { shape: "padrao" | ... } ou { item, on: true | false }
 //                             (sem «on» = pôr; on: false = tirar, grátis)
 //
@@ -33,6 +33,7 @@ const ITEM_ALREADY_OWNED = 'Você já tem esse item.';
 const ITEM_NOT_OWNED = 'Troque as moedas por esse item antes de usar.';
 const PLACE_FULL = {
   cabeca: 'Só cabe 1 item na cabeça. Tire o outro antes.',
+  pescoco: 'Só cabe 1 item no pescoço. Tire o outro antes.',
   chao: 'Só cabem 2 itens no chão. Tire um antes.'
 };
 const NOT_READY = {

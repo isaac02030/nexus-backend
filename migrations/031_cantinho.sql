@@ -10,8 +10,10 @@
 --   pede outra migração. Quem decide o que existe e o preço é lib/coins.js.
 --   A forma 'forma:costura' também entra na lista.
 -- users.trail_shape: aceita também 'costura'.
--- users.cantinho_items: o que está no cantinho agora. NULL = nada. No máximo 3;
---   1 na cabeça e 2 no chão é regra do servidor (lib/coins.js).
+-- users.cantinho_items: o que está no cantinho agora. NULL = nada. Quantos
+--   cabem em cada lugar (cabeça, pescoço, chão) é regra do servidor
+--   (PLACE_LIMITS em lib/coins.js). O limite de 8 aqui é só uma folga de
+--   segurança: lugar novo ou peça nova não pede outra migração.
 --
 -- As regras antigas são trocadas pelo nome, sem IF EXISTS de propósito: se um
 -- nome for outro, a migração para e nada muda (é tudo uma transação).
@@ -22,6 +24,7 @@
 -- itens e da costura, e as moedas delas voltam ao saldo; perde a escolha do
 -- cantinho), numa transação:
 --   BEGIN;
+--   SET LOCAL lock_timeout = '3s';
 --   DELETE FROM coin_ledger WHERE reason = 'item' OR source_key = 'forma:costura';
 --   UPDATE users SET trail_shape = NULL WHERE trail_shape = 'costura';
 --   ALTER TABLE users DROP COLUMN IF EXISTS cantinho_items;
@@ -50,10 +53,10 @@ ALTER TABLE users ADD CONSTRAINT users_trail_shape_check
 
 ALTER TABLE users
   ADD COLUMN IF NOT EXISTS cantinho_items TEXT[]
-    CONSTRAINT users_cantinho_items_check CHECK (cardinality(cantinho_items) <= 3);
+    CONSTRAINT users_cantinho_items_check CHECK (cardinality(cantinho_items) <= 8);
 
 COMMENT ON COLUMN users.cantinho_items IS
-  'Itens no cantinho do urso agora. NULL = nada. 1 na cabeça e 2 no chão: regra do servidor.';
+  'Itens no cantinho do urso agora. NULL = nada. O limite por lugar é regra do servidor.';
 
 ALTER TABLE coin_ledger DROP CONSTRAINT coin_ledger_reason_check;
 ALTER TABLE coin_ledger ADD CONSTRAINT coin_ledger_reason_check

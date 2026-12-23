@@ -57,7 +57,7 @@ test('Postgres: cantinho antes e depois da 031', {
   }
   const dar = (uid, n) => q(`INSERT INTO coin_ledger (user_id, amount, reason, source_key)
     SELECT $1, 1, 'dia', 'dia:' || to_char(DATE '2026-01-01' + g, 'YYYY-MM-DD') FROM generate_series(1, $2::int) g`, [uid, n]);
-  await dar(1, 40);
+  await dar(1, 60);
   await dar(2, 12);
 
   const app = express();
@@ -103,34 +103,36 @@ test('Postgres: cantinho antes e depois da 031', {
   r = await pedir('GET', '/api/coins');
   assert.equal(r.body.in_use, 'bolinha');
   assert.deepEqual(r.body.items.map((i) => [i.key, i.owned, i.in_use]),
-    [['caneca', true, false], ['vaso', false, false], ['gorro', false, false]]);
+    [['caneca', true, false], ['vaso', false, false], ['gorro', false, false], ['cachecol', false, false]]);
   await assert.rejects(db.query('ALTER TABLE users DROP COLUMN cantinho_items'), { code: '42501' });
 
   // ---------- corrida: o mesmo item e dois itens com saldo para um ----------
   let par = await Promise.all([1, 2, 3, 4].map(() => comprar({ item: 'vaso' })));
   assert.deepEqual(par.map((x) => x.status).sort(), [200, 409, 409, 409]);
-  assert.equal(await saldo(1), 40 - 7 - 4 - 8);
+  assert.equal(await saldo(1), 60 - 7 - 4 - 8);
   await comprar({ item: 'caneca' }, 2); // sobra 8
   par = await Promise.all([comprar({ item: 'vaso' }, 2), comprar({ shape: 'bolinha' }, 2)]);
   assert.deepEqual(par.map((x) => x.status).sort(), [200, 409]);
   assert.ok(await saldo(2) >= 0);
   assert.equal((await comprar({ item: 'gorro' }, 2)).body.code, 'not_enough_coins');
   assert.equal((await usar({ item: 'gorro' }, 2)).body.code, 'not_owned');
-  assert.equal((await comprar({ item: 'cachecol' })).status, 400);
+  assert.equal((await comprar({ item: 'trono' })).status, 400);
 
   // ---------- pôr e tirar ----------
   assert.equal((await comprar({ item: 'gorro' })).status, 200);
-  par = await Promise.all(['caneca', 'vaso', 'gorro', 'caneca'].map((item) => usar({ item })));
-  assert.deepEqual(par.map((x) => x.status), [200, 200, 200, 200]);
+  assert.equal((await comprar({ item: 'cachecol' })).status, 200);
+  par = await Promise.all(['caneca', 'vaso', 'gorro', 'cachecol', 'caneca'].map((item) => usar({ item })));
+  assert.deepEqual(par.map((x) => x.status), [200, 200, 200, 200, 200]);
   const cantinho = async (id) => (await q('SELECT cantinho_items FROM users WHERE id = $1', [id]))[0].cantinho_items;
-  assert.deepEqual((await cantinho(1)).sort(), ['caneca', 'gorro', 'vaso']);
+  assert.deepEqual((await cantinho(1)).sort(), ['cachecol', 'caneca', 'gorro', 'vaso']);
 
-  // 3.º no chão e 2.º na cabeça, ao mesmo tempo que outro tenta: peças só do teste.
+  // 3.º no chão, 2.º na cabeça e 2.º no pescoço, ao mesmo tempo que outro tenta: peças só do teste.
   const { ITEM_BY_KEY } = require('../lib/coins');
   ITEM_BY_KEY.set('bone', { key: 'bone', price: 1, place: 'cabeca' });
+  ITEM_BY_KEY.set('lenco', { key: 'lenco', price: 1, place: 'pescoco' });
   ITEM_BY_KEY.set('livros', { key: 'livros', price: 1, place: 'chao' });
   try {
-    for (const item of ['bone', 'livros']) {
+    for (const item of ['bone', 'lenco', 'livros']) {
       assert.equal((await comprar({ item })).status, 200);
       assert.equal((await usar({ item })).body.code, 'place_full');
     }
@@ -141,19 +143,20 @@ test('Postgres: cantinho antes e depois da 031', {
     assert.equal((await usar({ item: 'gorro' })).status, 200);
   } finally {
     ITEM_BY_KEY.delete('bone');
+    ITEM_BY_KEY.delete('lenco');
     ITEM_BY_KEY.delete('livros');
-    await q(`DELETE FROM coin_ledger WHERE source_key IN ('item:bone', 'item:livros')`);
+    await q(`DELETE FROM coin_ledger WHERE source_key IN ('item:bone', 'item:lenco', 'item:livros')`);
   }
   assert.equal((await usar({ item: 'caneca', on: false, user_id: 1 }, 2)).status, 200);
-  assert.equal((await cantinho(1)).length, 3); // a conta 2 não mexe na 1
-  assert.equal(await saldo(1), 40 - 7 - 4 - 8 - 14);
+  assert.equal((await cantinho(1)).length, 4); // a conta 2 não mexe na 1
+  assert.equal(await saldo(1), 60 - 7 - 4 - 8 - 14 - 12);
 
   // ---------- costura e histórico ----------
   await dar(3, 9);
   assert.equal((await comprar({ shape: 'costura' }, 3)).body.balance, 0);
   assert.equal((await usar({ shape: 'costura' }, 3)).body.in_use, 'costura');
   r = await pedir('GET', '/api/coins/ledger');
-  assert.deepEqual(r.body.entries.filter((e) => e.kind === 'item').map((e) => e.item), ['gorro', 'vaso', 'caneca']);
+  assert.deepEqual(r.body.entries.filter((e) => e.kind === 'item').map((e) => e.item), ['cachecol', 'gorro', 'vaso', 'caneca']);
 
   // ---------- o banco recusa o que está fora da regra ----------
   for (const [amount, reason, key] of [[1, 'item', 'item:trono'], [-4, 'item', 'item:Caneca'], [-4, 'item', 'forma:arco'],
@@ -161,7 +164,7 @@ test('Postgres: cantinho antes e depois da 031', {
     await assert.rejects(q('INSERT INTO coin_ledger (user_id, amount, reason, source_key) VALUES (1, $1, $2, $3)', [amount, reason, key]),
       { code: '23514' }, key);
   }
-  await assert.rejects(q(`UPDATE users SET cantinho_items = '{a,b,c,d}' WHERE id = 1`), { code: '23514' });
+  await assert.rejects(q(`UPDATE users SET cantinho_items = '{a,b,c,d,e,f,g,h,i}' WHERE id = 1`), { code: '23514' });
 
   // ---------- cópia e restauração (as mesmas opções de scripts/db-*.js) ----------
   const foto = async () => JSON.stringify([await linhas(), await q('SELECT id, trail_shape, cantinho_items FROM users ORDER BY id')]);
@@ -194,7 +197,7 @@ test('Postgres: cantinho antes e depois da 031', {
   fs.writeFileSync(arquivo, volta);
   psqlFile(arquivo);
   r = await pedir('GET', '/api/coins');
-  assert.equal(r.body.balance, 33); // as moedas dos itens voltaram
+  assert.equal(r.body.balance, 53); // as moedas dos itens voltaram
   assert.equal(r.body.in_use, 'bolinha');
   assert.deepEqual(r.body.items, []);
   assert.equal(await saldo(3), 9);

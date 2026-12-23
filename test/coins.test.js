@@ -14,7 +14,7 @@ const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
 const { NOTE_CONSENT_SQL, consentRows } = require('./helpers/note-consent-db');
 const {
-  SHAPES, ITEMS, ITEM_BY_KEY, PERMISSION_WARNING, validDateKey, previousDateKey, awardDayCoin, coinState, placeItem
+  SHAPES, ITEMS, ITEM_BY_KEY, PLACE_LIMITS, PERMISSION_WARNING, validDateKey, previousDateKey, awardDayCoin, coinState, placeItem
 } = require('../lib/coins');
 const { missingText } = require('../routes/coins');
 const { ACCOUNT_DELETION_STEPS } = require('../lib/account-deletion');
@@ -28,9 +28,28 @@ describe('datas e preços', () => {
     assert.deepEqual(SHAPES.map((s) => [s.key, s.price]), [['padrao', 0], ['bolinha', 7], ['folha', 14], ['arco', 21], ['costura', 9]]);
   });
 
-  test('itens aprovados: caneca 4 e vaso 8 no chão, gorro 14 na cabeça; sem cachecol', () => {
+  test('itens aprovados: caneca 4 e vaso 8 no chão, gorro 14 na cabeça, cachecol 12 no pescoço', () => {
     assert.deepEqual(ITEMS.map((i) => [i.key, i.price, i.place]),
-      [['caneca', 4, 'chao'], ['vaso', 8, 'chao'], ['gorro', 14, 'cabeca']]);
+      [['caneca', 4, 'chao'], ['vaso', 8, 'chao'], ['gorro', 14, 'cabeca'], ['cachecol', 12, 'pescoco']]);
+  });
+
+  // Peça publicada nunca sai nem muda de nome: quem trocou moedas por ela a
+  // perderia. Peça nova: ACRESCENTE aqui. Nunca tire nem renomeie uma linha.
+  test('negado: tirar ou renomear item ou forma que já pode ter sido trocado', () => {
+    const ITENS_PUBLICADOS = ['caneca', 'vaso', 'gorro', 'cachecol'];
+    const FORMAS_PUBLICADAS = ['bolinha', 'folha', 'arco', 'costura'];
+    assert.deepEqual(ITEMS.map((i) => i.key).sort(), [...ITENS_PUBLICADOS].sort());
+    assert.deepEqual(SHAPES.filter((s) => s.price > 0).map((s) => s.key).sort(), [...FORMAS_PUBLICADAS].sort());
+  });
+
+  test('o banco aceita toda peça da lista e o cantinho cheio sem outra migração', () => {
+    const sql = ler('migrations/031_cantinho.sql');
+    const teto = Number(/CHECK \(cardinality\(cantinho_items\) <= (\d+)\)/.exec(sql)[1]);
+    assert.ok(Object.values(PLACE_LIMITS).reduce((a, n) => a + n, 0) <= teto);
+    for (const i of ITEMS) {
+      assert.match('item:' + i.key, /^item:[a-z]{3,20}$/);
+      assert.ok(PLACE_LIMITS[i.place] >= 1, i.key);
+    }
   });
 
   test('data válida e a anterior no calendário', () => {
@@ -61,14 +80,17 @@ describe('datas e preços', () => {
     assert.deepEqual(st.items, [
       { key: 'caneca', price: 4, place: 'chao', owned: false, in_use: false, missing: 0 },
       { key: 'vaso', price: 8, place: 'chao', owned: true, in_use: true, missing: 0 },
-      { key: 'gorro', price: 14, place: 'cabeca', owned: false, in_use: false, missing: 9 }
+      { key: 'gorro', price: 14, place: 'cabeca', owned: false, in_use: false, missing: 9 },
+      { key: 'cachecol', price: 12, place: 'pescoco', owned: false, in_use: false, missing: 7 }
     ]);
   });
 
-  test('negado: 2 na cabeça, 3 no chão e o mesmo item duas vezes', () => {
-    const catalogo = new Map([...ITEM_BY_KEY, ['bone', { place: 'cabeca' }], ['livros', { place: 'chao' }]]);
+  test('negado: 2 na cabeça, 2 no pescoço, 3 no chão e o mesmo item duas vezes', () => {
+    const catalogo = new Map([...ITEM_BY_KEY, ['bone', { place: 'cabeca' }], ['lenco', { place: 'pescoco' }], ['livros', { place: 'chao' }]]);
     assert.deepEqual(placeItem([], 'gorro', catalogo), ['gorro']);
     assert.equal(placeItem(['gorro'], 'bone', catalogo), null);
+    assert.deepEqual(placeItem(['gorro'], 'cachecol', catalogo), ['gorro', 'cachecol']);
+    assert.equal(placeItem(['cachecol'], 'lenco', catalogo), null);
     assert.deepEqual(placeItem(['caneca', 'gorro'], 'vaso', catalogo), ['caneca', 'gorro', 'vaso']);
     assert.equal(placeItem(['caneca', 'vaso'], 'livros', catalogo), null);
     assert.deepEqual(placeItem(['caneca', 'vaso'], 'caneca', catalogo), ['caneca', 'vaso']);
@@ -479,12 +501,12 @@ describe('cantinho: itens e costura (banco simulado)', { concurrency: 1 }, () =>
       { key: 'folha', price: 14, owned: false, in_use: false, missing: 9 },
       { key: 'arco', price: 21, owned: false, in_use: false, missing: 16 }
     ]);
-    assert.deepEqual(r.body.items.map((i) => i.key), ['caneca', 'vaso', 'gorro']);
+    assert.deepEqual(r.body.items.map((i) => i.key), ['caneca', 'vaso', 'gorro', 'cachecol']);
   });
 
-  test('negado: item inexistente, cachecol, ou item junto com forma = 400', async () => {
+  test('negado: item inexistente ou item junto com forma = 400', async () => {
     darMoedas(1, 30);
-    for (const corpo of [{ item: 'cachecol' }, { item: 'trono' }, { item: '' }, { item: null }, { item: 7 }, { item: ['caneca'] },
+    for (const corpo of [{ item: 'trono' }, { item: '' }, { item: null }, { item: 7 }, { item: ['caneca'] },
       { item: 'CANECA' }, { item: '__proto__' }, { item: 'caneca', shape: 'bolinha' }]) {
       for (const pedido of [comprar, usar]) {
         const r = await pedido(corpo);
@@ -542,23 +564,24 @@ describe('cantinho: itens e costura (banco simulado)', { concurrency: 1 }, () =>
     assert.deepEqual(db.cantinho, {});
   });
 
-  test('negado: 2.º na cabeça e 3.º no chão = 409 e o cantinho fica como estava', async () => {
+  test('negado: 2.º na cabeça, 2.º no pescoço e 3.º no chão = 409 e o cantinho fica como estava', async () => {
     ITEM_BY_KEY.set('bone', { key: 'bone', price: 1, place: 'cabeca' });
+    ITEM_BY_KEY.set('lenco', { key: 'lenco', price: 1, place: 'pescoco' });
     ITEM_BY_KEY.set('livros', { key: 'livros', price: 1, place: 'chao' });
     try {
-      darMoedas(1, 30);
-      for (const k of ['caneca', 'vaso', 'gorro', 'bone', 'livros']) assert.equal((await comprar({ item: k })).status, 200);
-      for (const k of ['caneca', 'vaso', 'gorro']) await usar({ item: k });
-      for (const [k, texto] of [['bone', /cabeça/], ['livros', /chão/]]) {
+      darMoedas(1, 45);
+      for (const k of ['caneca', 'vaso', 'gorro', 'cachecol', 'bone', 'lenco', 'livros']) assert.equal((await comprar({ item: k })).status, 200);
+      for (const k of ['caneca', 'vaso', 'gorro', 'cachecol']) assert.equal((await usar({ item: k })).status, 200);
+      for (const [k, texto] of [['bone', /cabeça/], ['lenco', /pescoço/], ['livros', /chão/]]) {
         const r = await usar({ item: k });
         assert.equal(r.status, 409);
         assert.equal(r.body.code, 'place_full');
         assert.match(r.body.error, texto);
       }
-      assert.deepEqual(db.cantinho[1], ['caneca', 'vaso', 'gorro']);
+      assert.deepEqual(db.cantinho[1], ['caneca', 'vaso', 'gorro', 'cachecol']);
       await usar({ item: 'gorro', on: false });
       assert.equal((await usar({ item: 'bone' })).status, 200);
-    } finally { ITEM_BY_KEY.delete('bone'); ITEM_BY_KEY.delete('livros'); }
+    } finally { ITEM_BY_KEY.delete('bone'); ITEM_BY_KEY.delete('lenco'); ITEM_BY_KEY.delete('livros'); }
   });
 
   test('negado: o cantinho é sempre o do token; id no corpo não vale', async () => {
@@ -673,6 +696,7 @@ describe('migração 031', () => {
   test('lock_timeout, schema_migrations e caminho de volta', () => {
     assert.match(corpo, /BEGIN;\s*SET LOCAL lock_timeout = '3s';/);
     assert.match(corpo, /VALUES \('031_cantinho'\)\s*ON CONFLICT \(version\) DO NOTHING;\s*COMMIT;/);
+    assert.match(sql, /--\s+BEGIN;\n--\s+SET LOCAL lock_timeout = '3s';/);
     assert.match(sql, /--\s+ALTER TABLE users DROP COLUMN IF EXISTS cantinho_items;/);
     assert.match(sql, /--\s+DELETE FROM schema_migrations WHERE version = '031_cantinho';/);
   });

@@ -50,7 +50,7 @@ const POST_MAX_CHARS = NOTE_MAX_CHARS;
 const BLOCK_DONE_MESSAGE = 'Pronto. Você não vai mais ver o que essa pessoa publica, e ela não vai ver o que você publica. Para desfazer, vá em Ajustes, Pessoas bloqueadas.';
 const BLOCK_OWN_MESSAGE = 'Este conteúdo é seu. Não dá para bloquear a si mesmo.';
 const BLOCK_NOT_FOUND_MESSAGE = 'Não encontramos este conteúdo. Ele pode ter sido removido.';
-const BLOCK_ACTIVE_PAIR_MESSAGE = 'Vocês estão numa missão juntos. Para bloquear, use «Bloquear» no chat da missão: isso encerra a dupla e o outro lado fica sabendo que acabou.';
+const BLOCK_ACTIVE_PAIR_MESSAGE = 'Vocês estão numa missão juntos. Para bloquear, use “Bloquear” no chat da missão: isso encerra a dupla e o outro lado fica sabendo que acabou.';
 const BLOCK_UNAVAILABLE_MESSAGE = 'Ainda não dá para bloquear pessoas. Tente de novo mais tarde.';
 const BLOCK_ERROR_MESSAGE = 'Não foi possível bloquear agora. Tente de novo daqui a pouco.';
 const POSTS_PER_DAY = 3;
@@ -694,7 +694,15 @@ router.get('/merit/me', auth, async (req, res) => {
 
 // Os 3 primeiros + quem pede. Ordem: missões desc, entrada na comunidade
 // asc, id do membro asc (determinística).
+// Bloqueio (user_blocks, nos dois sentidos): quem está bloqueado com quem
+// pede sai da lista ANTES da numeração. A posição é contada só entre as
+// pessoas que quem pede pode ver: o top 3 é completado pelo seguinte e não
+// fica buraco na numeração que denuncie o bloqueio. Por isso a posição de
+// cada um é «a sua posição entre quem você vê», e pode mudar de pessoa para
+// pessoa. Falha fechada, como posts e comentários: erro ao conferir a
+// tabela sobe (500); só «a tabela não existe» vale como sem bloqueio.
 async function communityRanking(communityId, userId) {
+  const semBloqueio = await andNotBlocked(db, 'cm.user_id', '$2');
   const result = await db.query(
     `WITH members AS (
        -- Uma contagem agregada para todos os membros (não uma subconsulta
@@ -706,6 +714,7 @@ async function communityRanking(communityId, userId) {
        JOIN users u ON u.id = cm.user_id
        LEFT JOIN missions mm ON ${meritConditionSql('cm.user_id')}
        WHERE cm.community_id = $1
+         ${semBloqueio}
        GROUP BY cm.id, cm.user_id, cm.created_at, u.username, ${avatarSql('u')}
      ), ordered AS (
        SELECT member_id, user_id, joined_at, username, avatar, missions,

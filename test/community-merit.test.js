@@ -15,6 +15,7 @@ process.env.DATABASE_URL = 'postgres://127.0.0.1:5432/nexus_teste';
 
 const merit = require('../lib/merit');
 const communitiesRouter = require('../routes/communities');
+const communityBlocks = require('../lib/community-blocks');
 
 function normalize(sql) {
   return String(sql).replace(/\s+/g, ' ').trim();
@@ -65,6 +66,9 @@ function resetDb() {
   db.rankingRows = [];
   db.communities = [{ id: 3, slug: 'foco' }];
   db.postRows = [];
+  db.blocksTable = false;
+  db.blocksError = false;
+  communityBlocks.resetForTests();
 }
 
 function handle(sql, params = []) {
@@ -78,6 +82,10 @@ function handle(sql, params = []) {
   }
   if (/^SELECT id FROM communities WHERE slug = \$1$/.test(text)) {
     return { rows: db.communities.filter((c) => c.slug === params[0]) };
+  }
+  if (/to_regclass\('public\.user_blocks'\)/.test(text)) {
+    if (db.blocksError) throw Object.assign(new Error('caiu'), { code: '57P01' });
+    return { rows: [{ ready: db.blocksTable }] };
   }
   if (/^WITH members AS/.test(text)) return { rows: db.rankingRows };
   if (/^SELECT c\.\*, CASE WHEN cm\.user_id IS NOT NULL/.test(text) && /WHERE c\.slug = \$2$/.test(text)) {
@@ -225,6 +233,38 @@ describe('rotas de mérito e ranking', { concurrency: 1 }, () => {
     const q = db.queries.find((item) => /FROM community_posts cp JOIN users u/.test(item.text));
     assert.match(q.text, /\(mm\.user_id = cp\.user_id OR \(mm\.partner_id = cp\.user_id AND COALESCE\(mm\.mode, ''\) <> 'rival'/);
     assert.match(q.text, /AND mm\.status = 'completed' AND mm\.duration_days >= 30\) AS author_missions/);
+  });
+
+  test('bloqueio: quem está bloqueado (nos dois sentidos) sai do ranking ANTES da numeração', async () => {
+    db.blocksTable = true;
+    for (const p of ['/api/communities/foco/ranking', '/api/communities/foco']) {
+      db.queries = [];
+      assert.equal((await call(p)).status, 200, p);
+      const q = db.queries.find((item) => /^WITH members AS/.test(item.text));
+      const members = q.text.slice(0, q.text.indexOf('), ordered AS'));
+      // O filtro fica no CTE dos membros, antes do ROW_NUMBER: sem buraco.
+      assert.match(members, /WHERE cm\.community_id = \$1 AND NOT EXISTS \( SELECT 1 FROM user_blocks ub WHERE \(ub\.blocker_id = \$2 AND ub\.blocked_id = cm\.user_id\) OR \(ub\.blocker_id = cm\.user_id AND ub\.blocked_id = \$2\) \) GROUP BY/, p);
+      assert.deepEqual(q.params, [3, 5, 3]);
+    }
+  });
+
+  test('bloqueio: antes da 011 (sem a tabela) o ranking sai como antes, sem quebrar', async () => {
+    const res = await call('/api/communities/foco/ranking');
+    assert.equal(res.status, 200);
+    const q = db.queries.find((item) => /^WITH members AS/.test(item.text));
+    assert.doesNotMatch(q.text, /user_blocks/);
+  });
+
+  test('negado: erro ao conferir o bloqueio falha fechado (500), nunca vira ranking sem filtro', async () => {
+    db.blocksError = true;
+    db.rankingRows = [{ position: 1, username: 'ana', missions: 7, days_in_community: 40, is_me: false }];
+    for (const p of ['/api/communities/foco/ranking', '/api/communities/foco']) {
+      db.queries = [];
+      const res = await call(p);
+      assert.equal(res.status, 500, p);
+      assert.equal(JSON.stringify(res.body).includes('ana'), false, p);
+      assert.equal(db.queries.some((item) => /^WITH members AS/.test(item.text)), false, p);
+    }
   });
 
   test('/merit/me vem antes de /:slug; "merit" é nome reservado', () => {

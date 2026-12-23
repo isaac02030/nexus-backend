@@ -41,6 +41,9 @@ function reset() {
   st.before017 = false;
   st.dayAtInsert = null;
   st.openByMe = 0;
+  st.coins = new Set();                  // `${user}|${source_key}` em coin_ledger
+  st.coinError = null;                   // código de erro do INSERT em coin_ledger
+  st.today = '2026-11-27';               // data de Lisboa do registro
   st.personal = { id: 11, user_id: 1, partner_id: null, status: 'active', mode: 'solo', proof_mode: 'self_report', started_at: new Date().toISOString(), duration_days: 30 };
 }
 
@@ -51,6 +54,14 @@ function handle(sql, params = []) {
     return { rows: [{ adult_confirmed: !st.notAdult.has(Number(params[0])) }] };
   }
   if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text)) return { rows: [] };
+  if (/^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT) moeda_do_dia$/.test(text)) return { rows: [] };
+  if (/^INSERT INTO coin_ledger/.test(text)) {
+    if (st.coinError) throw Object.assign(new Error('moeda'), { code: st.coinError });
+    const key = `${params[0]}|${params[1]}`;
+    if (st.coins.has(key)) return { rows: [], rowCount: 0 };
+    st.coins.add(key);
+    return { rows: [{ id: st.coins.size }], rowCount: 1 };
+  }
   if (/^SELECT c\.id, c\.slug, c\.name, to_jsonb\(c\) ->> 'area' AS area/.test(text)) {
     if (params[0] !== 'foco') return { rows: [] };
     return { rows: [{ id: 3, slug: 'foco', name: 'Foco', area: 'mente', is_member: st.members.has(Number(params[1])) }] };
@@ -80,7 +91,7 @@ function handle(sql, params = []) {
     if (day < 1 || day > st.marathon.duration_days) return { rows: [], rowCount: 0 };
     if (st.checkins.has(key)) return { rows: [], rowCount: 0 };
     st.checkins.add(key);
-    return { rows: [{ day_number: day }], rowCount: 1 };
+    return { rows: [{ day_number: day, day_date: st.today }], rowCount: 1 };
   }
   if (/^SELECT id FROM users WHERE id = \$1 FOR UPDATE$/.test(text)) return { rows: [{ id: Number(params[0]) }] };
   if (/^SELECT COUNT\(\*\)::int AS total FROM community_missions WHERE community_id = \$1 AND created_by = \$2/.test(text)) {
@@ -265,14 +276,14 @@ describe('Maratona da comunidade', { concurrency: 1 }, () => {
   test('registrar o dia: grava na tabela da Maratona, NUNCA em checkins', async () => {
     const res = await call('POST', '/api/community-missions/foco/40/checkin');
     assert.equal(res.status, 201);
-    assert.deepEqual(res.body, { done: true, day: 2, message: 'Dia registrado na maratona.' });
+    assert.deepEqual(res.body, { done: true, day: 2, coins_earned: 1, message: 'Dia registrado na maratona.' });
     assert.ok(wrote('community_marathon_checkins'));
     assert.equal(wrote('checkins'), false);
     const q = st.queries.find((item) => /^INSERT INTO community_marathon_checkins/.test(item.text));
     // Data e número do dia no MESMO SQL (não divergem na meia-noite de Lisboa).
     assert.match(q.text, /SELECT cm\.id, \$2, t\.today, \(t\.today - cm\.start_day \+ 1\) FROM community_missions cm CROSS JOIN \(SELECT \(NOW\(\) AT TIME ZONE 'Europe\/Lisbon'\)::date AS today\) t/);
     assert.match(q.text, /AND t\.today BETWEEN cm\.start_day AND cm\.start_day \+ cm\.duration_days - 1/);
-    assert.match(q.text, /ON CONFLICT \(community_mission_id, user_id, day_date\) DO NOTHING RETURNING day_number$/);
+    assert.match(q.text, /ON CONFLICT \(community_mission_id, user_id, day_date\) DO NOTHING RETURNING day_number, to_char\(day_date, 'YYYY-MM-DD'\) AS day_date$/);
     assert.deepEqual(q.params, [40, 1]);
   });
 
@@ -399,9 +410,77 @@ describe('Maratona da comunidade', { concurrency: 1 }, () => {
     assert.doesNotMatch(meritCountSql('u.id'), /community_missions|community_marathon_checkins/);
   });
 
-  test('gancho dos pontos (PR F): existe e não faz nada', async () => {
+  // ---------- Moeda do dia (030; sim do Isaac em 23/12) ----------
+
+  const coinInserts = () => st.queries.filter((q) => /^INSERT INTO coin_ledger/.test(q.text));
+
+  test('moeda: registrar o dia dá 1 moeda com a MESMA chave do check-in (dia:<data de Lisboa>), na mesma transação', async () => {
+    const res = await call('POST', '/api/community-missions/foco/40/checkin');
+    assert.equal(res.status, 201);
+    assert.equal(res.body.coins_earned, 1);
+    const [q] = coinInserts();
+    assert.deepEqual(q.params, [1, 'dia:2026-11-27']);
+    assert.match(q.text, /ON CONFLICT \(user_id, source_key\) DO NOTHING/);
+    const order = st.queries.map((item) => item.text).filter((t) => /^(BEGIN|COMMIT|INSERT INTO (community_marathon_checkins|coin_ledger))/.test(t)).map((t) => t.split(' ').slice(0, 3).join(' '));
+    assert.deepEqual(order, ['BEGIN', 'INSERT INTO community_marathon_checkins', 'INSERT INTO coin_ledger', 'COMMIT']);
+  });
+
+  test('moeda: quem já ganhou a moeda da data (check-in comum) registra o dia e ganha 0', async () => {
+    st.coins.add('1|dia:2026-11-27');
+    const res = await call('POST', '/api/community-missions/foco/40/checkin');
+    assert.equal(res.status, 201);
+    assert.equal(res.body.coins_earned, 0);
+    assert.equal(st.coins.size, 1);
+  });
+
+  test('moeda: outra pessoa no mesmo dia ganha a sua; repetir o dia (409) não paga', async () => {
+    st.marathon.participants.add(2);
+    assert.equal((await call('POST', '/api/community-missions/foco/40/checkin', { token: tokenFor(2) })).body.coins_earned, 1);
+    assert.equal((await call('POST', '/api/community-missions/foco/40/checkin')).body.coins_earned, 1);
+    const again = await call('POST', '/api/community-missions/foco/40/checkin');
+    assert.equal(again.status, 409);
+    assert.equal(again.body.coins_earned, undefined);
+    assert.equal(st.coins.size, 2);
+    assert.equal(coinInserts().length, 2);
+  });
+
+  test('moeda: sem a 030 (42P01) ou sem permissão (42501) o dia é registrado, sem moeda', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    for (const code of ['42P01', '42501']) {
+      reset();
+      st.coinError = code;
+      const res = await call('POST', '/api/community-missions/foco/40/checkin');
+      assert.equal(res.status, 201, code);
+      assert.equal(res.body.coins_earned, 0, code);
+      assert.ok(st.queries.some((q) => q.text === 'ROLLBACK TO SAVEPOINT moeda_do_dia'), code);
+      assert.ok(st.queries.some((q) => q.text === 'COMMIT'), code);
+    }
+    assert.equal(warn.mock.callCount(), 1);
+  });
+
+  test('negado: outro erro na moeda desfaz o registro do dia (500, sem COMMIT)', async () => {
+    st.coinError = '57P01';
+    const res = await call('POST', '/api/community-missions/foco/40/checkin');
+    assert.equal(res.status, 500);
+    assert.equal(st.queries.some((q) => q.text === 'COMMIT'), false);
+    assert.ok(st.queries.some((q) => q.text === 'ROLLBACK'));
+  });
+
+  test('negado: quem não participa, saiu da comunidade ou está fora do período não ganha moeda', async () => {
+    assert.equal((await call('POST', '/api/community-missions/foco/40/checkin', { token: tokenFor(2) })).status, 403);
+    st.members.delete(1);
+    assert.equal((await call('POST', '/api/community-missions/foco/40/checkin')).status, 403);
+    st.members.add(1);
+    st.marathon.day_number = 0;
+    assert.equal((await call('POST', '/api/community-missions/foco/40/checkin')).status, 409);
+    assert.equal(coinInserts().length, 0);
+  });
+
+  test('gancho onMarathonDayDone: usa a moeda do dia (data inválida: 0, nada gravado)', async () => {
     assert.equal(typeof marathonRouter.onMarathonDayDone, 'function');
-    assert.equal(await marathonRouter.onMarathonDayDone(null, {}), null);
+    const client = { query: async (sql, params) => handle(sql, params) };
+    assert.equal(await marathonRouter.onMarathonDayDone(client, { userId: 1, dayDate: 'ontem' }), 0);
+    assert.equal(coinInserts().length, 0);
   });
 
   test('o check-in pessoal (/api/checkins) não depende do 18+ da comunidade', async () => {

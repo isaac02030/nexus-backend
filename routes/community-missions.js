@@ -11,7 +11,11 @@
 // - Check-ins na tabela própria (migração 017), nunca em checkins (essa é a
 //   das missões pessoais; o código antigo gravava lá: bug corrigido).
 // - A Maratona não conta para o título (lib/merit só lê missions).
-// - Pontos e moedas: só no PR F (gancho onMarathonDayDone, sem efeito).
+// - Moeda (migração 030, sim do Isaac em 23/12): registrar o dia dá a moeda
+//   do dia com a MESMA chave do check-in (dia:AAAA-MM-DD, aqui a data de
+//   Lisboa do registro). No máximo 1 moeda por data no total, somando
+//   check-in e Maratona, na mesma transação e com a mesma tolerância à
+//   tabela ausente (lib/coins.js, awardDayCoin).
 // - Filtro de crise no título e no mínimo do dia; 18+ em tudo.
 //
 // Os modos antigos (solo e duo dentro da comunidade) saíram: só a Maratona.
@@ -29,6 +33,7 @@ const { tooLongToFilter } = require('../lib/note-limit');
 const { isReadOnlyCommunity, READ_ONLY_MESSAGE } = require('../lib/community-access');
 const { participationOf, participationLockedBody } = require('../lib/community-participation');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
+const { awardDayCoin } = require('../lib/coins');
 const router   = express.Router();
 
 // Portão 18+ (lib/adult-gate.js): todas as rotas deste arquivo exigem login
@@ -103,11 +108,13 @@ function cleanText(value) {
 // "Hoje" e o dia da maratona sempre pelo relógio do banco, em Lisboa.
 const TODAY_SQL = `(NOW() AT TIME ZONE '${TIME_ZONE}')::date`;
 
-// Gancho do PR F (pontos e moedas): de propósito, não faz nada agora.
-// Quando o PR F entrar, ele grava aqui um lançamento no ledger (uma linha
-// por pessoa, maratona e dia, com UNIQUE), dentro da mesma transação.
-async function onMarathonDayDone(_client, _event) {
-  return null;
+// Dia registrado na Maratona: a moeda do dia, dentro da mesma transação.
+// A chave é só a data (dia:AAAA-MM-DD), a mesma do check-in: se a pessoa
+// já ganhou a moeda desta data (check-in ou outra Maratona), não ganha de
+// novo. Devolve 1 ou 0; sem a 030 (42P01) ou sem permissão (42501), 0 e o
+// registro segue. Outro erro sobe e desfaz o registro.
+async function onMarathonDayDone(client, event) {
+  return awardDayCoin(client, event.userId, event.dayDate);
 }
 
 async function findCommunity(slug, userId) {
@@ -482,7 +489,7 @@ router.post('/:slug/:missionId/checkin', auth, async (req, res) => {
        WHERE cm.id = $1
          AND t.today BETWEEN cm.start_day AND cm.start_day + cm.duration_days - 1
        ON CONFLICT (community_mission_id, user_id, day_date) DO NOTHING
-       RETURNING day_number`,
+       RETURNING day_number, to_char(day_date, 'YYYY-MM-DD') AS day_date`,
       [m.id, userId]
     );
     if (inserted.rowCount !== 1) {
@@ -495,9 +502,11 @@ router.post('/:slug/:missionId/checkin', auth, async (req, res) => {
       return res.status(409).json({ error: T.alreadyDone, code: 'already_done', day: Number(again.day_number) });
     }
     const day = Number(inserted.rows[0].day_number);
-    await onMarathonDayDone(client, { userId, marathonId: m.id, day });
+    const coinsEarned = await onMarathonDayDone(client, {
+      userId, marathonId: m.id, day, dayDate: inserted.rows[0].day_date
+    });
     await client.query('COMMIT');
-    res.status(201).json({ done: true, day, message: T.done });
+    res.status(201).json({ done: true, day, coins_earned: coinsEarned, message: T.done });
   } catch (err) {
     if (client) {
       try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }

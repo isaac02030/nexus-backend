@@ -76,6 +76,12 @@ app.use('/api/users', recoveryRoutes);
 // POST /api/users/recovery-key → baixar a chave (com sessão)
 // POST /api/users/recover      → trocar a senha com a chave
 
+// --- CONFIRMAR E-MAIL (senha por e-mail, PR 2; precisa da 028 e de RESEND_API_KEY) ---
+const emailVerificationRoutes = require('./routes/email-verification');
+app.use('/api/users', emailVerificationRoutes);
+// POST /api/users/email/verify-request → enviar o link (com sessão)
+// POST /api/users/email/verify         → confirmar com o token do link
+
 // --- MISSÕES ---
 const missionRoutes = require('./routes/missions');
 app.use('/api/missions', missionRoutes);

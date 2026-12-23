@@ -262,6 +262,7 @@ router.get('/me', auth, async (req, res) => {
       `SELECT id, username, email, bio, avatar_url, created_at, updated_at,
               (to_jsonb(users) ->> 'adult_confirmed_at') IS NOT NULL AS adult_confirmed,
               ${avatarSql('users')} AS avatar,
+              (to_jsonb(users) ->> 'email_verified_at') IS NOT NULL AS email_verified,
               ${LEGAL_SELECT}
        FROM users
        WHERE id = $1`,
@@ -281,6 +282,8 @@ router.get('/me', auth, async (req, res) => {
     } = row;
     user.legal = legalStatus(row);
     user.avatar = cleanAvatar(row.avatar);
+    // Só sim ou não; a hora da confirmação não sai (028; sem ela, false).
+    user.email_verified = row.email_verified === true;
     res.json({ user });
   } catch (err) {
     res.status(500).json({ error: 'Erro ao carregar sessao.' });

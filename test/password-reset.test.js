@@ -238,17 +238,32 @@ describe('esqueci a senha: rotas (envio falso)', { concurrency: 1 }, () => {
     for (let i = 0; i < 3; i += 1) assert.equal(limits.consumeSend(700 + i, `ip-x${i}`, 'Ana@Exemplo.test').ok, true);
   });
 
-  test('P3: um estranho não trava a dona: a cada 15 min sai um link novo, o dia todo', async (t) => {
-    t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 22, 1, 0, 0) });
-    let recebidos = 0;
-    for (let i = 0; i < 20; i += 1) {
-      enviados = [];
-      await pedir('/api/users/forgot-password', { email: 'ana@exemplo.test' }); // estranho
+  test('P3: 24 h de pedidos de um estranho para um só endereço: a dona sempre tem um link recente e sobra cota para os outros', async (t) => {
+    const inicio = Date.UTC(2026, 11, 22, 0, 0, 0);
+    t.mock.timers.enable({ apis: ['Date'], now: inicio });
+    const horas = [];
+    let respostasDiferentes = 0;
+    // Um pedido a cada 6 min (10 por hora, dentro do limite por IP) durante 24 h.
+    for (let i = 0; i < 240; i += 1) {
+      t.mock.timers.setTime(inicio + i * 6 * 60 * 1000);
+      const antes = enviados.length;
+      const r = await pedir('/api/users/forgot-password', { email: 'ana@exemplo.test' });
+      if (r.status !== 200 || r.dados.message !== RESPOSTA.message) respostasDiferentes += 1;
       await esperar();
-      recebidos += enviados.length;
-      t.mock.timers.setTime(Date.UTC(2026, 11, 22, 1, 0, 0) + (i + 1) * 15 * 60 * 1000);
+      if (enviados.length > antes) horas.push(i * 6);
     }
-    assert.equal(recebidos, 20); // sem teto diário por destinatário
+    assert.equal(respostasDiferentes, 0);
+    // 3 com 15 min entre eles (aqui 18, pelo passo de 6 min), depois 1 a cada 3 h.
+    assert.deepEqual(horas.slice(0, 4), [0, 18, 36, 216]);
+    for (let k = 3; k < horas.length; k += 1) assert.ok(horas[k] - horas[k - 1] >= 180);
+    for (let k = 1; k < horas.length; k += 1) assert.ok(horas[k] - horas[k - 1] <= 180); // nunca fica mais de 3 h sem link novo
+    assert.equal(horas.length, 10); // o máximo que um endereço gasta em 24 h
+    assert.ok(horas.length < limits.DAILY_SHARE.esqueci);
+    // Sobra cota do dia (mesmo dia UTC): outros 20 endereços ainda recebem.
+    // (Direto no limite: o IP deste teste já gastou os 10 pedidos da hora.)
+    let outros = 0;
+    for (let k = 0; k < 25; k += 1) if (limits.consumeForgotSend(`outro${k}@exemplo.test`).ok) outros += 1;
+    assert.equal(outros, limits.DAILY_SHARE.esqueci - horas.length);
   });
 
   test('P4: contas descartáveis esgotam a cota do confirmar, mas o esqueci ainda envia', async () => {

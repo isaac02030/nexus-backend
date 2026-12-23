@@ -9,8 +9,9 @@
 // Limites do esqueci são próprios (lib/email-limits.js): nenhum contador é
 // dividido com o confirmar, então nenhum 429 diz se a conta existe.
 // forgot-password responde SEMPRE o mesmo, logo, antes de procurar a conta:
-// o resto (procurar, limites por destinatário/pessoa/total, enviar) roda
-// depois da resposta. Assim resposta e tempo não dizem se a conta existe.
+// o resto (procurar, limite por destinatário e cota diária do esqueci,
+// enviar) roda depois da resposta. Assim resposta e tempo não dizem se a
+// conta existe.
 // A troca usa o mesmo caminho do #92: grava password_changed_at (sessões
 // abertas param de valer). Token: lib/reset-token.js. Nada de e-mail,
 // token ou link no log.

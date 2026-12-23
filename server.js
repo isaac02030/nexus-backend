@@ -27,6 +27,12 @@ const PORT = process.env.PORT || 3000;
 // Em producao, so o site publicado. Fora dela, entram as origens locais.
 const ALLOWED_ORIGINS = buildAllowedOrigins(process.env.NODE_ENV);
 
+// --- /health: o servidor e o banco respondem? (aviso de queda) ---
+// Antes dos middlewares: não lê corpo nem depende da lista de origens.
+const { db } = require('./lib/db');
+const { createHealthCheck, healthHandler } = require('./lib/health');
+app.get('/health', healthHandler(createHealthCheck({ query: (q) => db.query(q) })));
+
 // ============================================
 // MIDDLEWARES
 // São funções que correm em cada pedido

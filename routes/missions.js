@@ -6,6 +6,7 @@
 const express = require('express');
 const { RIVAL_NO_STOP_MESSAGE, RIVAL_NO_STOP_CODE, isStopMission } = require('../lib/stop-mission');
 const { db } = require('../lib/db');
+const { avatarSql, cleanAvatar } = require('../lib/avatars');
 const auth = require('../middleware/auth');
 const { validateMissionWeekdays, missionDayContextFor } = require('../lib/mission-days');
 const { reminderClock } = require('../lib/mission-today');
@@ -604,7 +605,9 @@ router.get('/:id', auth, async (req, res) => {
     const result = await db.query(
       `SELECT m.*,
               u1.username AS user_name,
-              u2.username AS partner_name
+              u2.username AS partner_name,
+              ${avatarSql('u1')} AS user_avatar,
+              ${avatarSql('u2')} AS partner_avatar
        FROM missions m
        LEFT JOIN users u1 ON m.user_id = u1.id
        LEFT JOIN users u2 ON m.partner_id = u2.id
@@ -618,7 +621,10 @@ router.get('/:id', auth, async (req, res) => {
     }
 
     const clock = await reminderClock(req.user.userId);
-    res.json(withMissionDay(result.rows[0], clock, deviceTimezoneFromRequest(req), new Date(), req.user.userId));
+    const row = result.rows[0];
+    row.user_avatar = cleanAvatar(row.user_avatar);
+    row.partner_avatar = cleanAvatar(row.partner_avatar);
+    res.json(withMissionDay(row, clock, deviceTimezoneFromRequest(req), new Date(), req.user.userId));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao obter missao.' });
   }
@@ -632,6 +638,7 @@ router.get('/', auth, async (req, res) => {
     const result = await db.query(
       `SELECT m.*,
         u2.username AS partner_name,
+        ${avatarSql('u2')} AS partner_avatar,
         COALESCE(counterpart.user_id, m.partner_id) AS counterpart_user_id,
         counterpart.id AS partner_mission_id,
         pair.started_at AS match_started_at,
@@ -686,6 +693,7 @@ router.get('/', auth, async (req, res) => {
     const deviceTimezone = deviceTimezoneFromRequest(req);
     res.json(result.rows.map(mission => withMissionDay({
       ...mission,
+      partner_avatar: cleanAvatar(mission.partner_avatar),
       matching_enabled: isMatchingEnabled()
     }, clock, deviceTimezone, now, req.user.userId)));
   } catch (err) {

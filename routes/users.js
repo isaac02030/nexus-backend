@@ -9,6 +9,7 @@ const { assinarSessao, PASSWORD_VERSION_SQL } = require('../lib/password-session
 const { db } = require('../lib/db');
 const { validateReminderPayload, deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { PAUSA_HORAS } = require('../lib/reminder-pause');
+const { avatarSql, cleanAvatar, parseAvatarBody } = require('../lib/avatars');
 const PAUSA_UNAVAILABLE_MESSAGE = 'Ainda não dá para pausar os avisos. Tente de novo mais tarde.';
 const { checkAdult } = require('../lib/adult-age');
 const { deleteAccountData } = require('../lib/account-deletion');
@@ -260,6 +261,7 @@ router.get('/me', auth, async (req, res) => {
       // cadastro) e também antes da migração 006 (to_jsonb não quebra).
       `SELECT id, username, email, bio, avatar_url, created_at, updated_at,
               (to_jsonb(users) ->> 'adult_confirmed_at') IS NOT NULL AS adult_confirmed,
+              ${avatarSql('users')} AS avatar,
               ${LEGAL_SELECT}
        FROM users
        WHERE id = $1`,
@@ -278,6 +280,7 @@ router.get('/me', auth, async (req, res) => {
       ...user
     } = row;
     user.legal = legalStatus(row);
+    user.avatar = cleanAvatar(row.avatar);
     res.json({ user });
   } catch (err) {
     res.status(500).json({ error: 'Erro ao carregar sessao.' });
@@ -344,6 +347,36 @@ router.put('/me/reminder', auth, async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: 'Erro ao guardar o lembrete.' });
+  }
+});
+
+// ============================================
+// DESENHO DO PERFIL (migração 029; moedas e perfil, PR A, 22/12)
+// PUT /api/users/me/avatar   Body: { avatar: "gato" } ou { avatar: null }
+// Só uma das 8 chaves de lib/avatars.js, ou null/"" (sem desenho). URL,
+// número, chave desconhecida ou corpo sem «avatar»: 400 e nada muda.
+// A pessoa é sempre a do token. Sem a 029: 503 calmo.
+// Não usa nem devolve avatar_url.
+// ============================================
+const AVATAR_INVALID_MESSAGE = 'Escolha um dos desenhos da lista.';
+const AVATAR_SAVE_ERROR = 'Não deu para salvar. O desenho anterior continua.';
+
+router.put('/me/avatar', auth, async (req, res) => {
+  const parsed = parseAvatarBody(req.body);
+  if (!parsed.ok) return res.status(400).json({ error: AVATAR_INVALID_MESSAGE, code: 'invalid_avatar' });
+  try {
+    const r = await db.query(
+      `UPDATE users SET avatar_key = $1, updated_at = NOW()
+       WHERE id = $2
+       RETURNING avatar_key`,
+      [parsed.avatar, req.user.userId]
+    );
+    if (!r.rows[0]) return res.status(401).json({ error: 'Sessão encerrada. Entre de novo.', code: 'session_ended' });
+    res.json({ avatar: cleanAvatar(r.rows[0].avatar_key) });
+  } catch (err) {
+    if (err && err.code === '42703') return res.status(503).json({ error: AVATAR_SAVE_ERROR, code: 'avatar_unavailable' });
+    if (err && err.code === '23514') return res.status(400).json({ error: AVATAR_INVALID_MESSAGE, code: 'invalid_avatar' });
+    res.status(500).json({ error: AVATAR_SAVE_ERROR });
   }
 });
 

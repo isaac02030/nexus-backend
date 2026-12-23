@@ -11,6 +11,7 @@ const bcrypt = require('bcryptjs');
 const { db } = require('../lib/db');
 const auth = require('../middleware/auth');
 const { emitir, ler, VALIDADE_DIAS } = require('../lib/recovery-key');
+const { gravarNovaSenha, PASSWORD_VERSION_SQL, normalizarVersao } = require('../lib/password-sessions');
 const { lockedForSeconds, recordWrong, clearAttempts } = require('../lib/password-attempts');
 
 const router = express.Router();
@@ -44,12 +45,15 @@ function chaveRecusada(res, tentativa) {
 // POST /api/users/recovery-key — com sessão. Devolve a chave uma vez.
 router.post('/recovery-key', auth, async (req, res) => {
   try {
+    // O hash e a versão da senha na MESMA consulta: se a senha mudou depois
+    // do auth deste pedido, a sessão já é antiga e não leva chave (028).
     const result = await db.query(
-      'SELECT id, email, password FROM users WHERE id = $1',
+      `SELECT id, email, password, ${PASSWORD_VERSION_SQL} AS password_changed_ms
+       FROM users WHERE id = $1`,
       [req.user.userId]
     );
     const usuario = result.rows[0];
-    if (!usuario) {
+    if (!usuario || normalizarVersao(usuario.password_changed_ms) !== req.passwordVersion) {
       return res.status(401).json({ error: 'Sessão encerrada. Entre de novo.', code: 'session_ended' });
     }
     return res.json({ key: emitir(usuario), days: VALIDADE_DIAS });
@@ -112,10 +116,9 @@ router.post('/recover', async (req, res) => {
 
   try {
     const hashNovo = await bcrypt.hash(senha, 10);
-    const atualiza = await db.query(
-      'UPDATE users SET password = $1, updated_at = NOW() WHERE id = $2 AND password = $3 RETURNING id',
-      [hashNovo, usuario.id, hashAtual]
-    );
+    // Grava também a hora da troca: as sessões abertas antes param de
+    // valer (migração 028). Sem a 028, grava só a senha, como antes.
+    const atualiza = await gravarNovaSenha(db, { userId: usuario.id, hashNovo, hashAtual });
     if (!atualiza.rows.length) return chaveRecusada(res, tentativa);
   } catch (err) {
     return res.status(503).json({ error: ERRO_INDISPONIVEL, code: 'recovery_unavailable' });

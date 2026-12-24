@@ -115,7 +115,7 @@ function handle(sql, params = []) {
     }
     return { rows: [], rowCount: 1 };
   }
-  if (/^UPDATE missions SET mode = 'solo', partner_id = NULL, match_preference = NULL, pair_started_at = NULL WHERE id = \$1$/.test(text)) {
+  if (/^UPDATE missions SET mode = 'solo', partner_id = NULL, partner_contact = NULL, match_preference = NULL, pair_started_at = NULL WHERE id = \$1$/.test(text)) {
     Object.assign(mission(params[0]), { mode: 'solo', partner_id: null, match_preference: null });
     return { rows: [], rowCount: 1 };
   }
@@ -362,6 +362,10 @@ describe('chat do Duo/Rival: bloquear e denunciar', { concurrency: 1 }, () => {
     assert.equal(mission(200).user_id, 20);
     assert.equal(mission(200).mode, 'solo');
     assert.equal(mission(200).partner_id, null);
+    // A descrição (os dois podem escrever) sai antes do COMMIT (lib/duo-exit.js).
+    const textos = db.queries.map((q) => q.text);
+    const limpa = textos.findIndex((x) => /^UPDATE missions SET context = NULL WHERE id = \$1/.test(x));
+    assert.ok(limpa >= 0 && limpa < textos.indexOf('COMMIT'));
     const owner = await call('GET', '/api/messages/200', 20);
     assert.deepEqual(owner.body.messages, [], 'a conversa some também para o dono');
   });

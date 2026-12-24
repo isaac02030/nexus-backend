@@ -154,7 +154,7 @@ test('Grande Irmão do Duo no Postgres: aceite, notas, limpezas e fim pelo ends_
   await sweepMissionContexts(db);
   assert.deepEqual(await counts(A), { notes: 22, consents: 2 });
 
-  // 7. Sair do Duo (clearDuoPair): tudo some para os dois.
+  // 7. Sair do Duo (lib/duo-exit.js): tudo some para os dois.
   assert.equal((await call('POST', `/api/missions/${A}/abandon`, 2)).status, 200);
   assert.deepEqual(await counts(A), { notes: 0, consents: 0 });
   assert.equal((await call('GET', `/api/assistant/duo/${A}/notes`, 2)).status, 404);

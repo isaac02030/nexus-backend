@@ -35,7 +35,8 @@ function withMissionDay(row, clock, deviceTimezone, now, viewerId) {
 }
 const { canOpenMission, missionLimitBody } = require('../lib/mission-limit');
 const { reserveContextSave, releaseContextSave, markContextSaved } = require('../lib/context-gate');
-const { clearEndedMissionContext, clearLeftDuoMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
+const { endSameMissionDuo } = require('../lib/duo-exit');
+const { clearEndedMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
 const { turnOnMessageNoticeForPair } = require('../lib/message-notice-default');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
@@ -1057,28 +1058,11 @@ router.post('/:id/abandon', auth, async (req, res) => {
       });
     }
 
-    if (mission.partner_id === userId) {
-      await db.query(
-        `UPDATE missions
-         SET partner_id = NULL,
-             mode = 'solo'
-         WHERE id = $1`,
-        [missionId]
-      );
-    } else {
-      await db.query(
-        `UPDATE missions
-         SET user_id = partner_id,
-             partner_id = NULL,
-             mode = 'solo'
-         WHERE id = $1`,
-        [missionId]
-      );
+    // Duo na mesma missão: quem fica continua, sem o texto privado de quem
+    // saiu, tudo numa transação (lib/duo-exit.js).
+    if (!(await endSameMissionDuo(missionId, userId))) {
+      return res.status(404).json({ error: 'Missao ativa nao encontrada.' });
     }
-
-    // Duo antigo: quem fica continua a missão, sem a descrição (contexto)
-    // nem o resumo do assistente (decisão de 01/12, item 2).
-    await clearLeftDuoMissionContext(db, missionId);
 
     res.json({
       success: true,
@@ -1121,28 +1105,11 @@ router.post('/:id/continue-solo', auth, async (req, res) => {
       return res.status(400).json({ error: 'Esta missao ja esta em solo.' });
     }
 
-    if (mission.user_id === userId) {
-      await db.query(
-        `UPDATE missions
-         SET partner_id = NULL,
-             mode = 'solo'
-         WHERE id = $1`,
-        [missionId]
-      );
-    } else {
-      await db.query(
-        `UPDATE missions
-         SET user_id = $2,
-             partner_id = NULL,
-             mode = 'solo'
-         WHERE id = $1`,
-        [missionId, userId]
-      );
+    // Duo na mesma missão: a outra pessoa sai, com o texto privado dela, tudo
+    // numa transação (lib/duo-exit.js).
+    if (!(await endSameMissionDuo(missionId, userId, { stay: true }))) {
+      return res.status(404).json({ error: 'Missao ativa nao encontrada.' });
     }
-
-    // Duo antigo: a outra pessoa sai da missão; a descrição (contexto) e o
-    // resumo do assistente saem com ela (decisão de 01/12, item 2).
-    await clearLeftDuoMissionContext(db, missionId);
 
     res.json({
       success: true,

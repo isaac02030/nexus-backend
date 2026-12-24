@@ -212,7 +212,7 @@ async function query(sql, params = []) {
   }
 
   // ---- sair do Duo (routes/missions.js) e bloquear (routes/messages.js) ----
-  if (/^SELECT \* FROM missions WHERE id = \$1 AND status = 'active' AND \(user_id = \$2 OR partner_id = \$2\) LIMIT 1$/.test(text)) {
+  if (/^SELECT \* FROM missions WHERE id = \$1 AND status = 'active' AND \(user_id = \$2 OR partner_id = \$2\) (LIMIT 1|FOR UPDATE)$/.test(text)) {
     const m = mission(params[0]);
     const uid = Number(params[1]);
     return { rows: m && m.status === 'active' && (m.user_id === uid || m.partner_id === uid) ? [{ ...m }] : [] };
@@ -225,20 +225,16 @@ async function query(sql, params = []) {
   if (/^SELECT mm\.\*, ma\.user_id AS user_a/.test(text) || /^SELECT mm\.id, ma\.user_id AS user_a/.test(text)) {
     return { rows: [] };
   }
-  if (/^UPDATE missions SET partner_id = NULL, mode = 'solo' WHERE id = \$1$/.test(text)) {
+  if (/^UPDATE missions SET partner_id = NULL, mode = 'solo', partner_contact = NULL WHERE id = \$1$/.test(text)) {
     Object.assign(mission(params[0]), { partner_id: null, mode: 'solo' });
     return { rows: [], rowCount: 1 };
   }
-  if (/^UPDATE missions SET user_id = partner_id, partner_id = NULL, mode = 'solo' WHERE id = \$1$/.test(text)) {
+  if (/^UPDATE missions SET user_id = partner_id, partner_id = NULL, mode = 'solo', commitment_window = NULL, user_contact = partner_contact, partner_contact = NULL WHERE id = \$1$/.test(text)) {
     const m = mission(params[0]);
     Object.assign(m, { user_id: m.partner_id, partner_id: null, mode: 'solo' });
     return { rows: [], rowCount: 1 };
   }
-  if (/^UPDATE missions SET user_id = \$2, partner_id = NULL, mode = 'solo' WHERE id = \$1$/.test(text)) {
-    Object.assign(mission(params[0]), { user_id: Number(params[1]), partner_id: null, mode: 'solo' });
-    return { rows: [], rowCount: 1 };
-  }
-  if (/^UPDATE missions SET mode = 'solo', partner_id = NULL, match_preference = NULL, pair_started_at = NULL WHERE id = \$1$/.test(text)) {
+  if (/^UPDATE missions SET mode = 'solo', partner_id = NULL, partner_contact = NULL, match_preference = NULL, pair_started_at = NULL WHERE id = \$1$/.test(text)) {
     Object.assign(mission(params[0]), { mode: 'solo', partner_id: null, match_preference: null, pair_started_at: null });
     return { rows: [], rowCount: 1 };
   }

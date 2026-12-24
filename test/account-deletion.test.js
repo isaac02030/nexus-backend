@@ -407,8 +407,9 @@ describe('lista de exclusão cobre o banco', () => {
     assert.ok(transfer.includes(`title = '${TRANSFERRED_MISSION_TITLE}'`));
     assert.doesNotMatch(transfer, /started_at = (?!NULL)/);
     assert.match(transfer, /WHERE user_id = \$1 AND partner_id IS NOT NULL/);
-    // Missão em par por mission_matches (ativo ou encerrado) não passa ao outro.
-    assert.match(transfer, /AND NOT EXISTS \( SELECT 1 FROM mission_matches mm WHERE mm\.mission_a_id = missions\.id OR mm\.mission_b_id = missions\.id \)/);
+    // Par ativo por mission_matches impede; o encerrado, só se o parceiro é
+    // resto dele (as combinações estão em account-deletion-pares-pg.test.js).
+    assert.match(transfer, /AND NOT EXISTS \( SELECT 1 FROM mission_matches mm WHERE \(mm\.mission_a_id = missions\.id OR mm\.mission_b_id = missions\.id\) AND \(mm\.status = 'active' OR /);
   });
 
   test('assunto (013): vira NULL só nas missões que passam ao parceiro, antes da troca', () => {

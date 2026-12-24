@@ -76,16 +76,16 @@ test('Postgres: o que é só do dono da missão', {
       [u, `falso${u}`, `falso${u}@exemplo.test`]);
   }
   // Título curto e sem foco de estudo: sem descrição, o Grande Irmão a pediria.
-  async function missao(id, { par = null, mode = 'solo', dono = DONO, context = 'descricao-privada' } = {}) {
-    await q(`INSERT INTO missions (id, user_id, partner_id, title, category, daily_minimum, commitment_window, context,
+  async function missao(id, { par = null, mode = 'solo', dono = DONO, context = 'descricao-privada', antiga = 'antiga-privada' } = {}) {
+    await q(`INSERT INTO missions (id, user_id, partner_id, title, category, description, daily_minimum, commitment_window, context,
                urge_plan, direction, user_contact, partner_contact, mode, status, started_at, pair_started_at, ends_at)
-             VALUES ($1, $2, $3, 'Meu app', 'habito', 'minimo-visto', 'janela-privada', $5, 'vontade-privada', 'menos',
+             VALUES ($1, $2, $3, 'Meu app', 'habito', $6, 'minimo-visto', 'janela-privada', $5, 'vontade-privada', 'menos',
                'contato-privado', NULL, $4, 'active', NOW() - INTERVAL '3 days', NOW() - INTERVAL '1 day', NOW() + INTERVAL '27 days')`,
-    [id, dono, par, mode, context]);
+    [id, dono, par, mode, context, antiga]);
     await q(`INSERT INTO checkins (mission_id, user_id, day_number, completed, note, relapse) VALUES ($1, $2, 1, TRUE, 'nota-privada', TRUE)`, [id, dono]);
   }
   const contexto = async (id) => (await q('SELECT context FROM missions WHERE id = $1', [id]))[0].context;
-  const PRIVADOS = ['descricao-privada', 'janela-privada', 'vontade-privada', 'nota-privada', 'contato-privado'];
+  const PRIVADOS = ['descricao-privada', 'antiga-privada', 'janela-privada', 'vontade-privada', 'nota-privada', 'contato-privado'];
   // Tudo o que a pessoa consegue ler sobre a missão.
   async function tudo(id, quem) {
     const partes = [];
@@ -102,12 +102,12 @@ test('Postgres: o que é só do dono da missão', {
 
   await t.test('Duo: o dono lê o que é dele; o parceiro lê a missão, sem nada do dono', async () => {
     const doDono = await tudo(10, DONO);
-    assert.deepEqual(vazou(doDono), PRIVADOS.slice(0, 4));
+    assert.deepEqual(vazou(doDono), PRIVADOS.slice(0, 5));
     const doPar = await tudo(10, PAR);
     assert.deepEqual(vazou(doPar), []);
     const detalhe = doPar.find(([p]) => p === '/api/missions/10')[1];
     assert.equal(detalhe.status, 200);
-    for (const campo of ['context', 'commitment_window', 'urge_plan', 'user_contact']) assert.ok(!(campo in detalhe.body), campo);
+    for (const campo of ['context', 'description', 'commitment_window', 'urge_plan', 'user_contact']) assert.ok(!(campo in detalhe.body), campo);
     assert.equal(detalhe.body.daily_minimum, 'minimo-visto');
     assert.equal(doPar.find(([p]) => p === '/api/missions')[1].body.length, 1);
     assert.ok(!/"relapse":true|"relapse_days":\[1/.test(JSON.stringify(doPar)));
@@ -168,7 +168,8 @@ test('Postgres: o que é só do dono da missão', {
   });
 
   await t.test('Solo: o dono é perguntado e a descrição dele vai; quem não é dono não a recebe nem fica preso', async () => {
-    await missao(14);
+    // Sem o campo antigo: com ele, o Grande Irmão não pede a descrição ao dono.
+    await missao(14, { antiga: null });
     sent.length = 0;
     assert.equal((await call('POST', '/api/assistant/mission', DONO, { mission_id: 14, question: 'E agora?' })).body.source, 'ai');
     assert.deepEqual(vazou(sent), ['descricao-privada', 'janela-privada', 'nota-privada']);
@@ -189,7 +190,7 @@ test('Postgres: o que é só do dono da missão', {
     await missao(20, { par: RIVAL, mode: 'rival' });
     await missao(21, { par: DONO, mode: 'rival', dono: RIVAL, context: 'descricao-do-rival' });
     await q("INSERT INTO mission_matches (mission_a_id, mission_b_id, mode, started_at) VALUES (20, 21, 'rival', NOW())");
-    await q("UPDATE missions SET commitment_window = NULL, urge_plan = NULL, user_contact = NULL WHERE id = 21");
+    await q("UPDATE missions SET commitment_window = NULL, urge_plan = NULL, description = NULL, user_contact = NULL WHERE id = 21");
     await q("UPDATE checkins SET note = NULL WHERE mission_id = 21");
     for (const id of [20, 21]) assert.deepEqual(vazou(await tudo(id, RIVAL)), [], String(id));
     assert.ok(!JSON.stringify([await call('GET', '/api/missions/21', DONO), await call('GET', '/api/missions', DONO)]).includes('descricao-do-rival'));

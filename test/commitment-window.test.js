@@ -152,7 +152,7 @@ describe('quando e onde do contrato', { concurrency: 1 }, () => {
     assert.equal(hideCommitmentWindow(missao, 6).commitment_window, undefined);
     assert.equal(hideCommitmentWindow(null, 5), null);
     // A descrição e o plano seguem a mesma regra; sem saber quem lê, não sai.
-    const cheia = { id: 1, user_id: 5, title: 'Ler', context: 'descricao', urge_plan: 'plano', commitment_window: 'onde' };
+    const cheia = { id: 1, user_id: 5, title: 'Ler', context: 'descricao', description: 'antiga', urge_plan: 'plano', commitment_window: 'onde' };
     assert.deepEqual(hideCommitmentWindow(cheia, 5), cheia);
     assert.deepEqual(hideCommitmentWindow(cheia, 6), { id: 1, user_id: 5, title: 'Ler' });
     assert.deepEqual(hideCommitmentWindow(cheia, undefined), { id: 1, user_id: 5, title: 'Ler' });

@@ -89,7 +89,7 @@ test('Postgres: fim do Duo na mesma missão', {
     await q(`INSERT INTO missions (id, user_id, partner_id, title, category, description, daily_minimum, commitment_window,
                why_it_matters, fallback_plan, study_focus, study_current_stage, study_target_outcome, subject, area,
                context, urge_plan, direction, user_contact, partner_contact, mode, status, started_at, pair_started_at, ends_at)
-             VALUES ($1, $2, $3, 'titulo-visto', 'habito', 'descricao-vista', 'minimo-visto', 'janela-do-dono',
+             VALUES ($1, $2, $3, 'titulo-visto', 'habito', 'antiga-do-dono', 'minimo-visto', 'janela-do-dono',
                'porque-visto', 'plano-visto', 'foco-visto', 'etapa-vista', 'objetivo-visto', 'assunto-visto', 'mente',
                'contexto-do-dono', 'vontade-do-dono', 'menos', 'contato-do-dono', 'contato-do-parceiro', $4, 'active',
                NOW() - INTERVAL '3 days', $5, NOW() + INTERVAL '27 days')`,
@@ -127,8 +127,8 @@ test('Postgres: fim do Duo na mesma missão', {
     }
     return JSON.stringify(partes);
   }
-  const PRIVADOS = (de) => ['janela', 'vontade', 'contexto', 'nota', 'contato', 'memoria', 'pergunta'].map((c) => `${c}-do-${de}`);
-  const VISTOS = ['titulo-visto', 'descricao-vista', 'minimo-visto', 'porque-visto', 'plano-visto', 'foco-visto', 'etapa-vista',
+  const PRIVADOS = (de) => ['janela', 'vontade', 'contexto', 'antiga', 'nota', 'contato', 'memoria', 'pergunta'].map((c) => `${c}-do-${de}`);
+  const VISTOS = ['titulo-visto', 'minimo-visto', 'porque-visto', 'plano-visto', 'foco-visto', 'etapa-vista',
     'objetivo-visto', 'assunto-visto'];
 
   // ---------- reprodução: o que sobra de quem saiu, por caminho ----------
@@ -163,6 +163,7 @@ test('Postgres: fim do Duo na mesma missão', {
     if (fica === 'dono') {
       assert.equal(depois.commitment_window, 'janela-do-dono', nome);
       assert.equal(depois.urge_plan, 'vontade-do-dono', nome);
+      assert.equal(depois.description, 'antiga-do-dono', nome);
     }
     // O que o par já via no Duo continua (na exclusão de conta, a regra é outra).
     if (!nome.includes('exclui')) for (const v of VISTOS) assert.ok(tudo.includes(v), `${nome}: ${v}`);
@@ -193,7 +194,7 @@ test('Postgres: fim do Duo na mesma missão', {
 
   // ---------- durante o Duo, e quando o prazo passa: nada muda de mãos ----------
   let m = await duo();
-  const soDoDono = ['janela-do-dono', 'vontade-do-dono', 'nota-do-dono', 'contato-do-dono'];
+  const soDoDono = ['janela-do-dono', 'antiga-do-dono', 'vontade-do-dono', 'nota-do-dono', 'contato-do-dono'];
   const vistoPeloPar = async () => JSON.stringify([
     (await call('GET', `/api/missions/${m.id}`, m.parceiro)).body, (await call('GET', '/api/missions', m.parceiro)).body,
     (await call('GET', `/api/checkins/${m.id}`, m.parceiro)).body

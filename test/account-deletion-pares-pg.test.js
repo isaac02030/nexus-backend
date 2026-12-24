@@ -50,7 +50,7 @@ test('Postgres: excluir a conta do dono, por combinação de par', {
   const jwt = require('jsonwebtoken');
   const express = require('express');
   const { db } = require('../lib/db');
-  const { TRANSFERRED_MISSION_TITLE } = require('../lib/account-deletion');
+  const { ACCOUNT_DELETION_LOCK_SQL, TRANSFERRED_MISSION_TITLE } = require('../lib/account-deletion');
   t.after(async () => { try { await db.end(); } catch (_) { /* nada */ } });
   const app = express();
   app.use(express.json());
@@ -430,6 +430,62 @@ test('Postgres: excluir a conta do dono, por combinação de par', {
       assert.deepEqual(await missoesDe(c.novo), []);
       await nadaDe(c);
     }
+  });
+
+  // Tudo o que o banco guarda, para provar que nada mudou.
+  const retrato = async () => {
+    const tudo = {};
+    for (const { t: tabela } of await q("SELECT table_name AS t FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY 1")) {
+      tudo[tabela] = await q(`SELECT to_jsonb(${tabela})::text AS l FROM ${tabela} ORDER BY 1`);
+    }
+    return tudo;
+  };
+  const ocupado = (r) => {
+    assert.equal(r.status, 503);
+    assert.deepEqual(r.body, { error: 'Não foi possível excluir agora. Nada foi apagado. Espere alguns segundos e tente de novo.', code: 'deletion_busy' });
+  };
+
+  await t.test('negado: exclusão parada e fila cheia: 503 calmo, nada apagado e as outras rotas respondem', async () => {
+    const c = await soCena({ duo: 'novo' });
+    const fila = [c.dono, c.novo, c.ex, await pessoa('fila'), await pessoa('fila'), await pessoa('fila'), await pessoa('fila')];
+    const antes = await retrato();
+    await q('BEGIN');
+    await q(ACCOUNT_DELETION_LOCK_SQL);
+    const comeco = Date.now();
+    const pedidos = Promise.all(fila.map((u) => excluir(u)));
+    try {
+      await new Promise((r) => setTimeout(r, 700));
+      for (let i = 0; i < 5; i += 1) {
+        const inicio = Date.now();
+        ok(await call('GET', `/api/missions/${c.m}`, c.novo));
+        assert.ok(Date.now() - inicio < 1000, 'outra rota esperou pela fila das exclusões');
+      }
+      (await pedidos).forEach(ocupado);
+      assert.ok(Date.now() - comeco < 8000, 'a espera tem limite');
+    } finally {
+      await q('ROLLBACK');
+      await pedidos.catch(() => {});
+    }
+    assert.deepEqual(await retrato(), antes);
+    // O limite não fica nas conexões do Pool.
+    const limites = await Promise.all(Array.from({ length: 5 }, () => db.query('SELECT pg_sleep(0.05), current_setting(\'lock_timeout\') AS v')));
+    assert.deepEqual(limites.map((r) => r.rows[0].v), ['0', '0', '0', '0', '0']);
+    // Solta a trava, tentar de novo funciona, e a vaga na fila foi devolvida.
+    ok(await excluir(c.dono));
+    await passou(c);
+    for (const u of fila.slice(1)) ok(await excluir(u));
+  });
+
+  await t.test('negado: linha presa no meio da exclusão: 503 e o que já tinha saído volta', async () => {
+    const c = await soCena({ duo: 'novo' });
+    await q("INSERT INTO duo_assistant_consents (mission_id, user_id, pair_started_at, version) VALUES ($1, $2, NOW(), 'teste')", [c.m, c.dono]);
+    const antes = await retrato();
+    await q('BEGIN');
+    await q('SELECT 1 FROM missions WHERE id = $1 FOR UPDATE', [c.m]);
+    try { ocupado(await excluir(c.dono)); } finally { await q('ROLLBACK'); }
+    assert.deepEqual(await retrato(), antes);
+    ok(await excluir(c.dono));
+    await passou(c);
   });
 
   await t.test('sair e excluir ao mesmo tempo: o contrato sai em qualquer ordem', async () => {

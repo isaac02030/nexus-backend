@@ -383,6 +383,55 @@ test('Postgres: excluir a conta do dono, por combinação de par', {
     await semAutor(c.m, 'limite-de-quem-ficou');
   });
 
+  await t.test('negado: várias trocas de mãos: convite antigo à mesma pessoa não prova que o limite é de quem saiu', async () => {
+    const c = await soCena({ duo: 'novo' });
+    await sair(c.novo, c.m);
+    await convidar('duo', c.dono, c.m, c.ex);
+    await sair(c.dono, c.m);
+    await convidar('duo', c.ex, c.m, c.novo);
+    await trocar(c.ex, c.m, { daily_minimum: 'limite-do-dono-de-hoje' });
+    ok(await excluir(c.dono));
+    assert.equal((await semAutor(c.m, 'limite-do-dono-de-hoje')).user_id, c.ex);
+    // Sem o aviso também não: na dúvida, fica.
+    const d = await soCena({ duo: 'novo' });
+    await sair(d.dono, d.m);
+    await trocar(d.novo, d.m, { daily_minimum: 'limite-do-dono-de-hoje' });
+    await convidar('duo', d.novo, d.m, d.ex);
+    ok(await excluir(d.dono));
+    await semAutor(d.m, 'limite-do-dono-de-hoje');
+  });
+
+  await t.test('várias trocas de mãos: a missão voltou a quem escreveu, que trocou o limite e saiu: o limite sai', async () => {
+    const c = await soCena({ duo: 'novo' });
+    await sair(c.dono, c.m);
+    await convidar('duo', c.novo, c.m, c.dono);
+    await sair(c.novo, c.m);
+    await convidar('duo', c.dono, c.m, c.ex);
+    await trocar(c.dono, c.m, { daily_minimum: 'limite-de-quem-saiu' });
+    await sair(c.dono, c.m);
+    ok(await excluir(c.dono));
+    await semAutor(c.m);
+    // Trocou no Duo, saiu, e quem ficou convidou outra pessoa depois.
+    const d = await soCena({ duo: 'novo' });
+    await trocar(d.dono, d.m, { daily_minimum: 'limite-de-quem-saiu' });
+    await sair(d.dono, d.m);
+    await convidar('duo', d.novo, d.m, d.ex);
+    ok(await excluir(d.dono));
+    await semAutor(d.m);
+  });
+
+  await t.test('corrida: as duas pessoas excluem a conta juntas, sem erro para nenhuma', async () => {
+    for (let i = 0; i < 40; i += 1) {
+      const c = await soCena({ duo: 'novo' });
+      if (i % 2) await sair(c.dono, c.m);
+      const r = await Promise.all((i % 4 < 2 ? [c.dono, c.novo] : [c.novo, c.dono]).map((u) => excluir(u)));
+      assert.deepEqual(r.map((x) => x.status), [200, 200], `rodada ${i}`);
+      assert.equal(await linha(c.m), undefined);
+      assert.deepEqual(await missoesDe(c.novo), []);
+      await nadaDe(c);
+    }
+  });
+
   await t.test('sair e excluir ao mesmo tempo: o contrato sai em qualquer ordem', async () => {
     for (let i = 0; i < 12; i += 1) {
       const c = await soCena({ duo: 'novo' });

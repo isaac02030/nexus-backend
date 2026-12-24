@@ -12,7 +12,7 @@ const { PAUSA_HORAS } = require('../lib/reminder-pause');
 const { avatarSql, cleanAvatar, parseAvatarBody } = require('../lib/avatars');
 const PAUSA_UNAVAILABLE_MESSAGE = 'Ainda não dá para pausar os avisos. Tente de novo mais tarde.';
 const { checkAdult } = require('../lib/adult-age');
-const { deleteAccountData } = require('../lib/account-deletion');
+const { ACCOUNT_DELETION_LOCK_SQL, deleteAccountData } = require('../lib/account-deletion');
 const { isAdmin } = require('../lib/admin');
 const { recordLogin } = require('../lib/last-login');
 const { lockedForSeconds, recordWrong, clearAttempts } = require('../lib/password-attempts');
@@ -957,6 +957,7 @@ router.delete('/me', auth, async (req, res) => {
   try {
     client = await db.connect();
     await client.query('BEGIN');
+    await client.query(ACCOUNT_DELETION_LOCK_SQL);
     // Trava a linha da pessoa: um check-in, post ou mensagem ao mesmo tempo
     // espera e depois falha pela chave estrangeira, sem deixar resto.
     const userRes = await client.query(

@@ -187,6 +187,9 @@ describe('excluir a conta', { concurrency: 1 }, () => {
 
     const texts = state.queries.filter(item => !item.pool).map(item => item.text);
     assert.equal(texts[0], 'BEGIN');
+    // Uma exclusão por vez: a trava vem antes da linha da pessoa.
+    assert.match(texts[1], /^SELECT pg_advisory_xact_lock\(/);
+    assert.match(texts[2], /^SELECT id, password FROM users .* FOR UPDATE$/);
     assert.equal(texts[texts.length - 1], 'COMMIT');
     const steps = state.queries.filter(item => /^(DELETE|UPDATE)/.test(item.text));
     assert.deepEqual(steps.map(item => item.text), ACCOUNT_DELETION_STEPS.map(step => normalize(step.sql)));

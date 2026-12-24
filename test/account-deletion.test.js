@@ -393,6 +393,44 @@ describe('lista de exclusão cobre o banco', () => {
     }
   });
 
+  test('quem já tinha saído do Duo: o contrato sai depois da troca de dono e antes de sumir a prova', () => {
+    const at = name => ACCOUNT_DELETION_STEPS.findIndex(step => step.name === name);
+    for (const name of ['minimo', 'assunto', 'contrato'].map(n => `${n}_de_quem_ja_tinha_saido`)) {
+      assert.ok(at(name) > at('missoes_passadas_ao_parceiro'), name);
+      for (const prova of ['checkins', 'registro_de_avisos', 'convites_que_ainda_dizem_quem_escreveu', 'convites_de_missao', 'missoes']) {
+        assert.ok(at(name) < at(prova), `${prova} antes de ${name}`);
+      }
+      const step = ACCOUNT_DELETION_STEPS[at(name)];
+      assert.equal(step.optional, true);
+      assert.match(normalize(step.sql), /missions\.user_id <> \$1 AND EXISTS \( SELECT 1 FROM mission_invites i /);
+    }
+    assert.ok(at('convites_que_ainda_dizem_quem_escreveu') < at('convites_de_missao'));
+  });
+
+  // A regra «é de quem criou» só vale enquanto nenhuma rota editar esses
+  // campos. Se este teste falhar, reveja escritaPorQuemSaiu antes de mudá-lo.
+  test('só a criação escreve o contrato; o mínimo muda só na troca para «de parar»', () => {
+    const root = path.join(__dirname, '..');
+    const files = ['routes', 'lib', 'queries', 'scripts', 'middleware'].flatMap(dir => fs.readdirSync(path.join(root, dir))
+      .filter(name => name.endsWith('.js')).map(name => path.join(root, dir, name)));
+    files.push(path.join(root, 'server.js'), path.join(root, 'vertice.js'));
+    const achados = [];
+    for (const file of files) {
+      if (file.endsWith('account-deletion.js')) continue;
+      const codigo = fs.readFileSync(file, 'utf8');
+      for (const [, set] of codigo.matchAll(/UPDATE\s+missions\b([\s\S]*?)(?:\bWHERE\b|`|;)/gi)) {
+        for (const campo of ['title', 'daily_minimum', 'why_it_matters', 'fallback_plan', 'study_\\w+', 'subject']) {
+          if (new RegExp(`\\b${campo}\\s*=`).test(set)) achados.push(`${path.basename(file)}:${campo}`);
+        }
+        if (/\$\{/.test(set)) achados.push(`${path.basename(file)}:coluna variável`);
+      }
+    }
+    assert.deepEqual(achados.sort(), ['checkins.js:coluna variável', 'missions.js:daily_minimum', 'porta-aberta.js:coluna variável']);
+    // As duas colunas variáveis são o placar e o contato, nunca o contrato.
+    assert.match(fs.readFileSync(path.join(root, 'routes/checkins.js'), 'utf8'), /field += [^;]*'user_score' : 'partner_score'/);
+    assert.match(fs.readFileSync(path.join(root, 'routes/porta-aberta.js'), 'utf8'), /field += [^;]*'user_contact' : 'partner_contact'/);
+  });
+
   test('troca de dono: contrato de quem saiu vira NULL, título neutro, parceiro zerado, started_at fica', () => {
     const transfer = normalize(ACCOUNT_DELETION_STEPS.find(step => step.name === 'missoes_passadas_ao_parceiro').sql);
     for (const field of ['description', 'daily_minimum', 'commitment_window', 'why_it_matters', 'fallback_plan',

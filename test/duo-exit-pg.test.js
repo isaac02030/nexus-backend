@@ -183,10 +183,10 @@ test('Postgres: fim do Duo na mesma missão', {
   }
   assert.deepEqual(sobrou, Object.fromEntries(CAMINHOS.map(([nome]) => [nome, []])));
 
-  // ---------- a descrição escrita por quem sai também não fica ----------
+  // ---------- a descrição que quem sai escreveu quando podia também não fica ----------
   for (const agir of [sair('abandon', 'parceiro'), bloquear('dono'), bloquear('parceiro')]) {
     const m = await duo();
-    assert.equal((await call('PATCH', `/api/missions/${m.id}/context`, m.parceiro, { context: 'contexto-do-parceiro' })).status, 200);
+    await q("UPDATE missions SET context = 'contexto-do-parceiro' WHERE id = $1", [m.id]);
     assert.equal((await agir(m)).status, 200);
     assert.ok(!(await tudoDe(m, m.dono)).includes('contexto-do-parceiro'));
   }

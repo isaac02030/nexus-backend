@@ -37,7 +37,8 @@
 // contador de routes/assistant.js). Cada um vê só o seu.
 //
 // O que vai à IA: só o contrato da missão (os mesmos campos que os dois já
-// veem na missão) e a pergunta atual. Nada de notas da dupla, nada do
+// veem na missão; nunca a descrição nem o «quando e onde», que são só do
+// dono) e a pergunta atual. Nada de notas da dupla, nada do
 // parceiro, nada da memória do Solo, nenhuma nota do check-in.
 // ============================================
 
@@ -49,6 +50,7 @@ const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { tooLongToFilter } = require('../lib/note-limit');
 const { missionDayContext, isFreeDay } = require('../lib/mission-today');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
+const { hideCommitmentWindow } = require('../lib/mission-public');
 const {
   DUO_ASSISTANT_CONSENT_VERSION,
   DUO_NOTES_PAGE_SIZE,
@@ -188,8 +190,10 @@ const DUO_INTRO = 'Você é o Grande Irmão do Nexus numa missão em dupla. Duas
 
 function buildDuoMissionContext(mission, question, { freeDay = false } = {}) {
   // O «onde» do contrato é dado pessoal do dono: no Duo, o contexto não leva a
-  // janela, senão a resposta poderia contá-la ao parceiro (Orfeu, 13/12).
-  const prompt = assistant.buildMissionContext(mission, question, '', [], { freeDay, semJanela: true });
+  // janela, senão a resposta poderia contá-la ao parceiro (Orfeu, 13/12). A
+  // descrição segue a mesma regra, inclusive quando é o dono quem pergunta: a
+  // resposta fica nas notas que os dois leem.
+  const prompt = assistant.buildMissionContext(mission, question, '', [], { freeDay, semJanela: true, semDescricao: true });
   if (!prompt.includes(SOLO_INTRO)) throw new Error('O começo do prompt do Solo mudou: ajuste o do Duo.');
   return prompt.replace(SOLO_INTRO, DUO_INTRO);
 }
@@ -325,10 +329,12 @@ router.post('/:missionId/ask', auth, async (req, res) => {
   if (!missionId) return res.status(404).json({ error: NOT_FOUND_MESSAGE });
 
   try {
-    const mission = await loadMission(missionId, userId);
+    // Sem o que é só do dono: o alerta num texto privado dele não aparece para
+    // o parceiro. Para o dono, o filtro continua olhando todos os campos.
+    const mission = hideCommitmentWindow(await loadMission(missionId, userId), userId);
     if (!mission) return res.status(404).json({ error: NOT_FOUND_MESSAGE });
 
-    // Os campos livres do contrato também vão ao prompt: passam pelo filtro.
+    // Os campos livres do contrato passam pelo filtro.
     const fieldsCheck = worstCheck(MISSION_FREE_TEXT_FIELDS.map((f) => mission[f]));
     if (fieldsCheck) return crisisReply(res, fieldsCheck, userId);
 

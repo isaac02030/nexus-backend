@@ -326,7 +326,9 @@ async function deliverRuleReminders(participant, mission, now, zone, todayDone =
     quantos: regra.quantos,
     horarioAntigo: participant.reminderTime,
     horarioHabitual,
-    janelaDoContrato: mission.commitment_window || ''
+    // «Quando e onde» é só do dono: o aviso do parceiro não segue essa hora,
+    // senão o horário do aviso a contaria.
+    janelaDoContrato: Number(participant.id) === Number(mission.user_id) ? mission.commitment_window || '' : ''
   });
   const minutosAgora = partes.hour * 60 + partes.minute;
   for (const slot of slots) {

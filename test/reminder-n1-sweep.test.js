@@ -71,6 +71,18 @@ describe('sweep pela regra', { concurrency: 1 }, () => {
     assert.doesNotMatch(JSON.stringify(enviados[0]), /!|culpa|prova|conta contra|padr[aã]o/i);
   });
 
+  test('«quando e onde» só move o aviso do dono; o do parceiro sai às 9h', async () => {
+    const comJanela = { id: 9, user_id: 5, partner_id: 6, direction: 'menos', commitment_window: 'às 16:00, no café' };
+    const parceiro = { ...participante, id: 6 };
+    const as = async (quem, hora) => {
+      enviados.length = 0;
+      await notifications.deliverRuleReminders(quem, comJanela, new Date(`2026-12-21T${hora}:05Z`), 'Europe/Lisbon');
+      return enviados.length;
+    };
+    assert.deepEqual([await as(participante, '16:05'), await as(participante, '09:05')], [1, 0]);
+    assert.deepEqual([await as(parceiro, '16:05'), await as(parceiro, '09:05')], [0, 1]);
+  });
+
   test('caso negado: silêncio às 22h ou depois', async () => {
     await notifications.deliverRuleReminders(participante, missao, new Date('2026-12-21T22:10:00Z'), 'Europe/Lisbon');
     assert.equal(enviados.length, 0);

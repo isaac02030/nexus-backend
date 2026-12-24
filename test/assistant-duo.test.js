@@ -229,7 +229,7 @@ async function query(sql, params = []) {
     Object.assign(mission(params[0]), { partner_id: null, mode: 'solo' });
     return { rows: [], rowCount: 1 };
   }
-  if (/^UPDATE missions SET user_id = partner_id, partner_id = NULL, mode = 'solo', commitment_window = NULL, user_contact = partner_contact, partner_contact = NULL WHERE id = \$1$/.test(text)) {
+  if (/^UPDATE missions SET user_id = partner_id, partner_id = NULL, mode = 'solo', commitment_window = NULL, description = NULL, user_contact = partner_contact, partner_contact = NULL WHERE id = \$1$/.test(text)) {
     const m = mission(params[0]);
     Object.assign(m, { user_id: m.partner_id, partner_id: null, mode: 'solo' });
     return { rows: [], rowCount: 1 };

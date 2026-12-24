@@ -232,7 +232,7 @@ describe('rotas: fim da missão e o PATCH do contexto', { concurrency: 1 }, () =
     if (/^SELECT 1 FROM missions m WHERE m\.id = \$1/.test(text)) {
       return { rows: own && FINAL_MISSION_STATUSES.includes(st.mission.status) ? [{ '?column?': 1 }] : [] };
     }
-    if (/^UPDATE missions SET user_id = partner_id, partner_id = NULL, mode = 'solo', commitment_window = NULL, user_contact = partner_contact, partner_contact = NULL WHERE id = \$1$/.test(text)
+    if (/^UPDATE missions SET user_id = partner_id, partner_id = NULL, mode = 'solo', commitment_window = NULL, description = NULL, user_contact = partner_contact, partner_contact = NULL WHERE id = \$1$/.test(text)
       || /^UPDATE missions SET partner_id = NULL, mode = 'solo', partner_contact = NULL WHERE id = \$1$/.test(text)) {
       if (/user_id = partner_id/.test(text)) st.mission.user_id = st.mission.partner_id;
       st.mission.partner_id = null;

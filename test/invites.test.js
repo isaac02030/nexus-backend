@@ -503,7 +503,7 @@ describe('convite por link (Duo e Rival)', { concurrency: 1 }, () => {
     assert.equal((await accept(2, body.token, { mission_id: 200 })).status, 200);
     assert.equal(db.queries.some((q) => /m\.match_preference = \$1/.test(q.text)), false);
     const missions = fs.readFileSync(path.join(__dirname, '..', 'routes', 'missions.js'), 'utf8');
-    assert.match(missions, /if \(!isMatchingEnabled\(\)\) \{\s*return res\.json\(\{ matched: false, matchingEnabled: false, mission \}\);/);
+    assert.match(missions, /if \(!isMatchingEnabled\(\)\) \{\s*return res\.json\(\{ matched: false, matchingEnabled: false, mission: publicMission\(mission\) \}\);/);
   });
 
   test('antes da 012: 503 calmo e nada muda', async () => {

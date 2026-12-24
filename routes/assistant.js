@@ -8,6 +8,7 @@ const { checkCheckinNote } = require('../lib/eating-filter');
 const { missionDayContext, isFreeDay } = require('../lib/mission-today');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { dayKey, consumeContextSaved } = require('../lib/context-gate');
+const { hideCommitmentWindow } = require('../lib/mission-public');
 
 const router = express.Router();
 // Provedor: Claude, da Anthropic (decisão de 01/12, «IA Claude Haiku»), pelo
@@ -225,7 +226,7 @@ function ehMissaoDeParar(mission) {
 // CAMINHO (o que pesquisar, onde procurar, os passos); termina com o que
 // fazer hoje. Sem pesquisa na internet (fica para depois). O texto não cita
 // nenhum provedor: serve para qualquer modelo.
-function buildMissionContext(mission, question, summary = '', checkins = [], { freeDay = false, semJanela = false } = {}) {
+function buildMissionContext(mission, question, summary = '', checkins = [], { freeDay = false, semJanela = false, semDescricao = false } = {}) {
   const m = mission || {};
   const parar = ehMissaoDeParar(m);
   const passo3 = freeDay
@@ -272,7 +273,7 @@ ${linhaDoMinimo}
 - estudo foco: ${dadoDoPrompt(m.study_focus, 'nao se aplica')}
 - estudo etapa atual: ${dadoDoPrompt(m.study_current_stage, 'nao se aplica')}
 - estudo objetivo de 30 dias: ${dadoDoPrompt(m.study_target_outcome, 'nao se aplica')}
-- contexto escrito pela pessoa: ${dadoDoPrompt(m.context, 'nao informado')}
+- contexto escrito pela pessoa: ${semDescricao ? 'nao se aplica' : dadoDoPrompt(m.context, 'nao informado')}
 - hoje: ${freeDay ? 'dia livre (sem tarefa)' : 'dia da missão'}
 </dados>
 
@@ -505,7 +506,8 @@ router.post('/mission', auth, async (req, res) => {
       [missionId, userId]
     );
 
-    const mission = missionRes.rows[0];
+    // O que é só do dono não entra na conversa de outra pessoa.
+    const mission = hideCommitmentWindow(missionRes.rows[0], userId);
     if (!mission) {
       return res.status(404).json({ error: 'Missão não encontrada.' });
     }
@@ -590,9 +592,11 @@ router.post('/mission', auth, async (req, res) => {
 
     // Falta contexto: pergunta antes de chutar. Não chama a IA e não gasta.
     // Se a pessoa acabou de gravar o contexto desta missão, não pergunta de
-    // novo (sem loop), mesmo que ela tenha gravado vazio.
+    // novo (sem loop), mesmo que ela tenha gravado vazio. Só o dono pode
+    // escrever a descrição: a outra pessoa não fica presa nesse pedido.
+    const ehDono = Number(mission.user_id) === Number(userId);
     const acabouDeGravar = consumeContextSaved(userId, missionId);
-    if (!acabouDeGravar && needsContext(mission)) {
+    if (ehDono && !acabouDeGravar && needsContext(mission)) {
       const ask = needsContextQuestion(mission);
       return res.json({
         answer: ask,

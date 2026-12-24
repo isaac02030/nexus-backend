@@ -41,21 +41,21 @@ describe('sair do Duo na mesma missão', { concurrency: 1 }, () => {
     test(`${nome}: a missão muda de mãos sem o que era só do dono`, async () => {
       assert.equal(await endSameMissionDuo(7, quem, opcoes), true);
       const [troca] = achar(/^UPDATE missions SET user_id = partner_id/);
-      for (const c of ['commitment_window = NULL', 'user_contact = partner_contact', 'partner_contact = NULL']) assert.ok(troca.text.includes(c), c);
+      for (const c of ['commitment_window = NULL', 'description = NULL', 'user_contact = partner_contact', 'partner_contact = NULL']) assert.ok(troca.text.includes(c), c);
       assert.equal(achar(/^UPDATE missions SET urge_plan = NULL/).length, 1);
       // Só as notas de quem saiu, só desta missão.
       const [notas] = achar(/^UPDATE checkins SET note = NULL/);
       assert.match(notas.text, /WHERE mission_id = \$1 AND user_id = \$2/);
       assert.deepEqual(notas.params, [7, DONO]);
       // O que o par já via no Duo não é tocado.
-      assert.doesNotMatch(textos().join(' '), /(title|description|why_it_matters|fallback_plan|daily_minimum|subject|study_\w+) =/);
+      assert.doesNotMatch(textos().join(' '), /(title|why_it_matters|fallback_plan|daily_minimum|subject|study_\w+) =/);
     });
   }
 
   for (const [nome, quem, opcoes] of [['o parceiro sai', PARCEIRO, {}], ['o dono continua', DONO, { stay: true }]]) {
     test(`negado: ${nome}: nada do dono, que fica, é apagado`, async () => {
       assert.equal(await endSameMissionDuo(7, quem, opcoes), true);
-      assert.doesNotMatch(textos().join(' '), /commitment_window|urge_plan|user_contact|user_id = partner_id|UPDATE checkins/);
+      assert.doesNotMatch(textos().join(' '), /commitment_window|urge_plan|description|user_contact|user_id = partner_id|UPDATE checkins/);
       assert.equal(achar(/^UPDATE missions SET partner_id = NULL, mode = 'solo', partner_contact = NULL/).length, 1);
     });
   }
@@ -101,8 +101,8 @@ describe('sair do Duo na mesma missão', { concurrency: 1 }, () => {
 });
 
 test('toda coluna da missão tem destino decidido quando ela muda de mãos', () => {
-  const APAGADAS = ['commitment_window', 'urge_plan', 'context', 'user_contact', 'partner_contact'];
-  const O_PAR_JA_VIA = ['title', 'category', 'description', 'daily_minimum', 'why_it_matters', 'fallback_plan', 'study_focus',
+  const APAGADAS = ['commitment_window', 'urge_plan', 'context', 'description', 'user_contact', 'partner_contact'];
+  const O_PAR_JA_VIA = ['title', 'category', 'daily_minimum', 'why_it_matters', 'fallback_plan', 'study_focus',
     'study_current_stage', 'study_target_outcome', 'subject', 'area', 'level', 'proof_mode', 'mission_weekdays', 'direction',
     'direction_switched_at'];
   const SEM_TEXTO = ['id', 'user_id', 'partner_id', 'mode', 'match_preference', 'duration_days', 'user_score', 'partner_score', 'status',

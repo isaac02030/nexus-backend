@@ -705,7 +705,8 @@ router.get('/', auth, async (req, res) => {
 // ============================================
 // CONTEXTO DA MISSÃO (decisão de 01/12)
 // PATCH /api/missions/:id/context   Body: { context }  (vazio apaga)
-// Só quem participa (dono ou parceiro do Duo). Filtro de crise antes de tudo:
+// Só o dono da missão (parceiro e estranho: 404, sem revelar): quem não pode
+// ler a descrição também não a troca nem a apaga. Filtro de crise antes de tudo:
 // com alerta, nada é gravado. Gravar o contexto não gasta as 4 respostas do
 // Grande Irmão (é outra rota). Antes da 021: 503 calmo.
 // ============================================
@@ -739,7 +740,7 @@ router.patch('/:id/context', auth, async (req, res) => {
     const clearing = choice.value === null;
     const result = await db.query(
       `UPDATE missions m SET context = $3
-       WHERE m.id = $1 AND ${missionParticipantWhere('m', '$2')}
+       WHERE m.id = $1 AND m.user_id = $2
          AND ($4::boolean OR m.status NOT IN (${FINAL_STATUS_SQL}))
        RETURNING m.id, m.context`,
       [missionId, userId, choice.value, clearing]
@@ -748,7 +749,7 @@ router.patch('/:id/context', auth, async (req, res) => {
       if (!clearing) {
         const ended = await db.query(
           `SELECT 1 FROM missions m
-           WHERE m.id = $1 AND ${missionParticipantWhere('m', '$2')}
+           WHERE m.id = $1 AND m.user_id = $2
              AND m.status IN (${FINAL_STATUS_SQL})
            LIMIT 1`,
           [missionId, userId]
@@ -976,13 +977,13 @@ router.post('/:id/match', auth, async (req, res) => {
     const mission = missionRes.rows[0];
     if (!mission) return res.status(404).json({ error: 'Missão ativa não encontrada.' });
     if (!isMatchingEnabled()) {
-      return res.json({ matched: false, matchingEnabled: false, mission });
+      return res.json({ matched: false, matchingEnabled: false, mission: publicMission(mission) });
     }
-    if (!mission.match_preference) return res.json({ matched: false, mission });
+    if (!mission.match_preference) return res.json({ matched: false, mission: publicMission(mission) });
 
     const match = await tryMatchMission(mission, req.user.userId, db);
-    if (!match) return res.json({ matched: false, mission });
-    res.json({ matched: true, matchingEnabled: true, mission: match.currentMission, matchedWith: match.partnerMission.user_id });
+    if (!match) return res.json({ matched: false, mission: publicMission(mission) });
+    res.json({ matched: true, matchingEnabled: true, mission: publicMission(match.currentMission), matchedWith: match.partnerMission.user_id });
   } catch (err) {
     res.status(500).json({ error: 'Erro ao procurar um par compatível.' });
   }

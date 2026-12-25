@@ -12,7 +12,7 @@ const { PAUSA_HORAS } = require('../lib/reminder-pause');
 const { avatarSql, cleanAvatar, parseAvatarBody } = require('../lib/avatars');
 const PAUSA_UNAVAILABLE_MESSAGE = 'Ainda não dá para pausar os avisos. Tente de novo mais tarde.';
 const { checkAdult } = require('../lib/adult-age');
-const { deleteAccountData } = require('../lib/account-deletion');
+const { ACCOUNT_DELETION_LOCK_SQL, ACCOUNT_DELETION_TIMEOUT_SQL, deleteAccountData } = require('../lib/account-deletion');
 const { isAdmin } = require('../lib/admin');
 const { recordLogin } = require('../lib/last-login');
 const { lockedForSeconds, recordWrong, clearAttempts } = require('../lib/password-attempts');
@@ -930,8 +930,18 @@ router.delete('/me/blocks/:blockId', auth, async (req, res) => {
 const ACCOUNT_DELETE_PASSWORD_MESSAGE = 'Digite sua senha para confirmar.';
 const ACCOUNT_DELETE_WRONG_PASSWORD_MESSAGE = 'Senha incorreta. Sua conta não foi excluída.';
 const ACCOUNT_DELETE_FAILED_MESSAGE = 'Não foi possível excluir agora. Tente de novo.';
+const ACCOUNT_DELETE_BUSY_MESSAGE = 'Não foi possível excluir agora. Nada foi apagado. Espere alguns segundos e tente de novo.';
+// Exclusões ao mesmo tempo neste servidor. Cada uma segura uma conexão enquanto
+// espera a vez; com este teto, o Pool (padrão 5) sempre sobra para o resto.
+const ACCOUNT_DELETE_MAX_OPEN = 3;
+let openDeletions = 0;
 const ACCOUNT_DELETE_ADMIN_MESSAGE = 'A conta de administração não pode ser excluída por aqui.';
 const ACCOUNT_DELETE_TOO_MANY_MESSAGE = 'Muitas tentativas com a senha errada. Sua conta não foi excluída. Tente de novo em 15 minutos.';
+
+function deletionBusy(res) {
+  res.set('Retry-After', '5');
+  return res.status(503).json({ error: ACCOUNT_DELETE_BUSY_MESSAGE, code: 'deletion_busy' });
+}
 
 function tooMany(res, seconds) {
   res.set('Retry-After', String(seconds));
@@ -953,10 +963,14 @@ router.delete('/me', auth, async (req, res) => {
     return res.status(400).json({ error: ACCOUNT_DELETE_PASSWORD_MESSAGE, code: 'password_required' });
   }
 
+  if (openDeletions >= ACCOUNT_DELETE_MAX_OPEN) return deletionBusy(res);
+  openDeletions += 1;
   let client;
   try {
     client = await db.connect();
     await client.query('BEGIN');
+    await client.query(ACCOUNT_DELETION_TIMEOUT_SQL);
+    await client.query(ACCOUNT_DELETION_LOCK_SQL);
     // Trava a linha da pessoa: um check-in, post ou mensagem ao mesmo tempo
     // espera e depois falha pela chave estrangeira, sem deixar resto.
     const userRes = await client.query(
@@ -987,10 +1001,12 @@ router.delete('/me', auth, async (req, res) => {
     if (client) {
       try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
     }
+    if (err && err.code === '55P03') return deletionBusy(res);
     // Só o tipo do erro: nada do pedido nem dos dados.
     console.error('Account deletion error:', (err && (err.code || err.name)) || 'unknown');
     return res.status(500).json({ error: ACCOUNT_DELETE_FAILED_MESSAGE });
   } finally {
+    openDeletions -= 1;
     if (client) client.release();
   }
 });

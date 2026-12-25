@@ -4,6 +4,9 @@
 //   par encerrado em mission_matches (Rival ou Duo antigo).
 // - Par por mission_matches, ativo ou com resto antigo: o outro já tem a
 //   missão dele e não recebe uma segunda (PR 26).
+// - Quem criou a missão e saiu do Duo ANTES de excluir a conta: a missão fica
+//   com quem a continua, sem os textos do contrato de quem saiu e sem perder
+//   nada do que quem ficou escreveu.
 // Em todas, nada de quem saiu fica no banco.
 // Pulado sem DELETION_PAIRS_TEST_DATABASE_URL apontando para um banco LOCAL
 // chamado nexus_deletion_pairs_test (o teste APAGA o esquema dele).
@@ -47,7 +50,7 @@ test('Postgres: excluir a conta do dono, por combinação de par', {
   const jwt = require('jsonwebtoken');
   const express = require('express');
   const { db } = require('../lib/db');
-  const { TRANSFERRED_MISSION_TITLE } = require('../lib/account-deletion');
+  const { ACCOUNT_DELETION_LOCK_SQL, TRANSFERRED_MISSION_TITLE } = require('../lib/account-deletion');
   t.after(async () => { try { await db.end(); } catch (_) { /* nada */ } });
   const app = express();
   app.use(express.json());
@@ -239,5 +242,268 @@ test('Postgres: excluir a conta do dono, por combinação de par', {
       [c.dono, null, 'solo', 'texto-dono', 'texto-dono', null, null]);
     assert.equal((await q('SELECT 1 FROM assistant_contexts WHERE mission_id = $1', [c.m])).length, 0);
     assert.equal((await q("SELECT 1 FROM checkins WHERE note = 'texto-fica' AND mission_id = $1", [c.m])).length, 0);
+  });
+
+  // ---------- Saiu do Duo antes e só depois excluiu a conta ----------
+  // Uma cena por vez no banco: nadaDe procura o texto do dono em tudo.
+  const soCena = async (o) => { await q('DELETE FROM missions'); return cena(o); };
+  const CONTRATO = ['why_it_matters', 'fallback_plan', 'study_focus', 'study_current_stage', 'study_target_outcome', 'subject'];
+  const doAutor = async (m, nome, minimo) => {
+    const l = await linha(m);
+    assert.deepEqual([l.title, l.daily_minimum, ...CONTRATO.map((c) => l[c])], [`texto-${nome}`, minimo, ...CONTRATO.map(() => `texto-${nome}`)]);
+  };
+  const semAutor = async (m, minimo = null) => {
+    const l = await linha(m);
+    assert.deepEqual([l.title, l.daily_minimum, ...CONTRATO.map((c) => l[c])], [TRANSFERRED_MISSION_TITLE, minimo, ...CONTRATO.map(() => null)]);
+    return l;
+  };
+  const sair = async (u, m) => ok(await call('POST', `/api/missions/${m}/abandon`, u, {}));
+  const trocar = async (u, m, limite) => {
+    await q("UPDATE users SET health_consent_at = NOW(), health_consent_version = 'teste' WHERE id = $1", [u]);
+    ok(await call('POST', `/api/missions/${m}/direction`, u, { direction: 'menos', ...limite }));
+  };
+
+  await t.test('o dono sai do Duo e depois exclui a conta: o contrato dele sai, o que quem ficou escreveu fica', async () => {
+    for (const saida of ['abandon', 'continue-solo']) {
+      const c = await soCena({ duo: 'novo' });
+      ok(await call('POST', `/api/missions/${c.m}/${saida}`, saida === 'abandon' ? c.dono : c.novo, {}));
+      // Só sair não apaga o contrato: o par já via, e segue a missão com ele.
+      await doAutor(c.m, 'dono', 'texto-dono');
+      ok(await call('PATCH', `/api/missions/${c.m}/commitment-window`, c.novo, { commitment_window: 'janela-de-quem-ficou' }));
+      ok(await call('PATCH', `/api/missions/${c.m}/context`, c.novo, { context: 'descricao-de-quem-ficou' }));
+      const propria = await missao(c.novo, 'novo');
+      assert.equal((await excluir(c.dono, ['outra', 'senha'].join('-'))).status, 403);
+      await doAutor(c.m, 'dono', 'texto-dono');
+      ok(await excluir(c.dono));
+      const m = await semAutor(c.m);
+      assert.deepEqual([m.user_id, m.status, m.mode, m.commitment_window, m.context, m.user_contact],
+        [c.novo, 'active', 'solo', 'janela-de-quem-ficou', 'descricao-de-quem-ficou', 'texto-fica']);
+      assert.deepEqual(await q('SELECT user_id, note FROM checkins WHERE mission_id = $1', [c.m]), [{ user_id: c.novo, note: 'texto-fica' }]);
+      await nadaDe(c);
+      await doAutor(propria, 'novo', 'texto-novo');
+      ok(await call('POST', '/api/checkins', c.novo, { mission_id: c.m }), 201);
+    }
+  });
+
+  await t.test('missão já terminada e missão em que quem ficou já tem outro par: o contrato também sai', async () => {
+    const a = await soCena({ duo: 'novo' });
+    await sair(a.dono, a.m);
+    await q("UPDATE missions SET status = 'completed' WHERE id = $1", [a.m]);
+    ok(await excluir(a.dono));
+    assert.equal((await semAutor(a.m)).status, 'completed');
+    await nadaDe(a);
+    const b = await soCena({ duo: 'novo' });
+    await sair(b.dono, b.m);
+    await convidar('duo', b.novo, b.m, b.ex);
+    ok(await excluir(b.dono));
+    const m = await semAutor(b.m);
+    assert.deepEqual([m.user_id, m.partner_id, m.mode], [b.novo, b.ex, 'parceiro']);
+    await nadaDe(b);
+  });
+
+  await t.test('negado: quem não escreveu a missão exclui a conta e nada dela muda', async () => {
+    // O parceiro sai e exclui a conta; o contrato é do dono.
+    const a = await soCena({ duo: 'novo' });
+    await sair(a.novo, a.m);
+    ok(await excluir(a.novo));
+    await doAutor(a.m, 'dono', 'texto-dono');
+    // Convite que ninguém usou, ou só preparado: não prova nada.
+    ok(await call('POST', '/api/invites', a.dono, { mission_id: a.m, kind: 'duo' }), 201);
+    ok(await excluir(a.ex));
+    await doAutor(a.m, 'dono', 'texto-dono');
+    // Rival: cada um tem a sua missão; a do outro fica como está.
+    const b = await soCena({ antigo: 'encerrado' });
+    ok(await excluir(b.dono));
+    await exIntacto(b);
+    // Quem recebeu a missão, convidou outra pessoa e saiu também não a escreveu.
+    const d = await soCena({ duo: 'novo' });
+    await sair(d.dono, d.m);
+    ok(await call('POST', '/api/invites', d.novo, { mission_id: d.m, kind: 'duo' }), 201); // ninguém usou
+    await convidar('duo', d.novo, d.m, d.ex);
+    await sair(d.novo, d.m);
+    ok(await excluir(d.novo));
+    await doAutor(d.m, 'dono', 'texto-dono');
+    assert.equal((await linha(d.m)).user_id, d.ex);
+    // ... e quem a escreveu ainda consegue levar o texto dele.
+    assert.equal((await q('SELECT 1 FROM mission_invites WHERE used_by = $1 OR created_by = $1', [d.novo])).length, 0);
+    ok(await excluir(d.dono));
+    await semAutor(d.m);
+    await nadaDe(d);
+  });
+
+  await t.test('quem escreveu volta a ser dono: a saída da outra pessoa não toca no texto dele', async () => {
+    const c = await soCena({ duo: 'novo' });
+    await sair(c.dono, c.m);
+    await convidar('duo', c.novo, c.m, c.dono);
+    await sair(c.novo, c.m);
+    ok(await excluir(c.novo));
+    await doAutor(c.m, 'dono', 'texto-dono');
+    ok(await excluir(c.dono));
+    assert.equal(await linha(c.m), undefined);
+  });
+
+  await t.test('mínimo na troca para «de parar»: sai o de quem escreveu, nunca o de quem ficou', async () => {
+    const limite = { daily_minimum: 'limite-novo' };
+    // Quem ficou trocou depois: o limite e o plano são dele.
+    const a = await soCena({ duo: 'novo' });
+    await sair(a.dono, a.m);
+    await trocar(a.novo, a.m, { ...limite, urge_plan: 'plano-de-quem-ficou' });
+    ok(await excluir(a.dono));
+    assert.equal((await semAutor(a.m, 'limite-novo')).urge_plan, 'plano-de-quem-ficou');
+    // O dono trocou antes do Duo.
+    const b = await soCena();
+    await trocar(b.dono, b.m, limite);
+    await convidar('duo', b.dono, b.m, b.novo);
+    await sair(b.dono, b.m);
+    ok(await excluir(b.dono));
+    await semAutor(b.m);
+    // O dono trocou durante o Duo: o aviso foi para o parceiro.
+    const c = await soCena({ duo: 'novo' });
+    await trocar(c.dono, c.m, limite);
+    await sair(c.dono, c.m);
+    ok(await excluir(c.dono));
+    await semAutor(c.m);
+    // O aviso já foi limpo, mas o dono registrou um dia depois da troca.
+    const d = await soCena({ duo: 'novo' });
+    await trocar(d.dono, d.m, limite);
+    await q('DELETE FROM notification_log WHERE mission_id = $1', [d.m]);
+    ok(await call('POST', '/api/checkins', d.dono, { mission_id: d.m }), 201);
+    await sair(d.dono, d.m);
+    ok(await excluir(d.dono));
+    await semAutor(d.m);
+  });
+
+  await t.test('negado: quem escreveu saiu, voltou como parceiro e registrou; o limite de quem ficou não sai', async () => {
+    const c = await soCena({ duo: 'novo' });
+    await sair(c.dono, c.m);
+    await convidar('duo', c.novo, c.m, c.dono);
+    await trocar(c.novo, c.m, { daily_minimum: 'limite-de-quem-ficou' });
+    ok(await call('POST', '/api/checkins', c.dono, { mission_id: c.m }), 201);
+    ok(await excluir(c.dono));
+    await semAutor(c.m, 'limite-de-quem-ficou');
+  });
+
+  await t.test('negado: várias trocas de mãos: convite antigo à mesma pessoa não prova que o limite é de quem saiu', async () => {
+    const c = await soCena({ duo: 'novo' });
+    await sair(c.novo, c.m);
+    await convidar('duo', c.dono, c.m, c.ex);
+    await sair(c.dono, c.m);
+    await convidar('duo', c.ex, c.m, c.novo);
+    await trocar(c.ex, c.m, { daily_minimum: 'limite-do-dono-de-hoje' });
+    ok(await excluir(c.dono));
+    assert.equal((await semAutor(c.m, 'limite-do-dono-de-hoje')).user_id, c.ex);
+    // Sem o aviso também não: na dúvida, fica.
+    const d = await soCena({ duo: 'novo' });
+    await sair(d.dono, d.m);
+    await trocar(d.novo, d.m, { daily_minimum: 'limite-do-dono-de-hoje' });
+    await convidar('duo', d.novo, d.m, d.ex);
+    ok(await excluir(d.dono));
+    await semAutor(d.m, 'limite-do-dono-de-hoje');
+  });
+
+  await t.test('várias trocas de mãos: a missão voltou a quem escreveu, que trocou o limite e saiu: o limite sai', async () => {
+    const c = await soCena({ duo: 'novo' });
+    await sair(c.dono, c.m);
+    await convidar('duo', c.novo, c.m, c.dono);
+    await sair(c.novo, c.m);
+    await convidar('duo', c.dono, c.m, c.ex);
+    await trocar(c.dono, c.m, { daily_minimum: 'limite-de-quem-saiu' });
+    await sair(c.dono, c.m);
+    ok(await excluir(c.dono));
+    await semAutor(c.m);
+    // Trocou no Duo, saiu, e quem ficou convidou outra pessoa depois.
+    const d = await soCena({ duo: 'novo' });
+    await trocar(d.dono, d.m, { daily_minimum: 'limite-de-quem-saiu' });
+    await sair(d.dono, d.m);
+    await convidar('duo', d.novo, d.m, d.ex);
+    ok(await excluir(d.dono));
+    await semAutor(d.m);
+  });
+
+  await t.test('corrida: as duas pessoas excluem a conta juntas, sem erro para nenhuma', async () => {
+    for (let i = 0; i < 40; i += 1) {
+      const c = await soCena({ duo: 'novo' });
+      if (i % 2) await sair(c.dono, c.m);
+      const r = await Promise.all((i % 4 < 2 ? [c.dono, c.novo] : [c.novo, c.dono]).map((u) => excluir(u)));
+      assert.deepEqual(r.map((x) => x.status), [200, 200], `rodada ${i}`);
+      assert.equal(await linha(c.m), undefined);
+      assert.deepEqual(await missoesDe(c.novo), []);
+      await nadaDe(c);
+    }
+  });
+
+  // Tudo o que o banco guarda, para provar que nada mudou.
+  const retrato = async () => {
+    const tudo = {};
+    for (const { t: tabela } of await q("SELECT table_name AS t FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY 1")) {
+      tudo[tabela] = await q(`SELECT to_jsonb(${tabela})::text AS l FROM ${tabela} ORDER BY 1`);
+    }
+    return tudo;
+  };
+  const ocupado = (r) => {
+    assert.equal(r.status, 503);
+    assert.deepEqual(r.body, { error: 'Não foi possível excluir agora. Nada foi apagado. Espere alguns segundos e tente de novo.', code: 'deletion_busy' });
+  };
+
+  await t.test('negado: exclusão parada e fila cheia: 503 calmo, nada apagado e as outras rotas respondem', async () => {
+    const c = await soCena({ duo: 'novo' });
+    const fila = [c.dono, c.novo, c.ex, await pessoa('fila'), await pessoa('fila'), await pessoa('fila'), await pessoa('fila')];
+    const antes = await retrato();
+    await q('BEGIN');
+    await q(ACCOUNT_DELETION_LOCK_SQL);
+    const comeco = Date.now();
+    const pedidos = Promise.all(fila.map((u) => excluir(u)));
+    try {
+      await new Promise((r) => setTimeout(r, 700));
+      for (let i = 0; i < 5; i += 1) {
+        const inicio = Date.now();
+        ok(await call('GET', `/api/missions/${c.m}`, c.novo));
+        assert.ok(Date.now() - inicio < 1000, 'outra rota esperou pela fila das exclusões');
+      }
+      (await pedidos).forEach(ocupado);
+      assert.ok(Date.now() - comeco < 8000, 'a espera tem limite');
+    } finally {
+      await q('ROLLBACK');
+      await pedidos.catch(() => {});
+    }
+    assert.deepEqual(await retrato(), antes);
+    // O limite não fica nas conexões do Pool.
+    const limites = await Promise.all(Array.from({ length: 5 }, () => db.query('SELECT pg_sleep(0.05), current_setting(\'lock_timeout\') AS v')));
+    assert.deepEqual(limites.map((r) => r.rows[0].v), ['0', '0', '0', '0', '0']);
+    // Solta a trava, tentar de novo funciona, e a vaga na fila foi devolvida.
+    ok(await excluir(c.dono));
+    await passou(c);
+    for (const u of fila.slice(1)) ok(await excluir(u));
+  });
+
+  await t.test('negado: linha presa no meio da exclusão: 503 e o que já tinha saído volta', async () => {
+    const c = await soCena({ duo: 'novo' });
+    await q("INSERT INTO duo_assistant_consents (mission_id, user_id, pair_started_at, version) VALUES ($1, $2, NOW(), 'teste')", [c.m, c.dono]);
+    const antes = await retrato();
+    await q('BEGIN');
+    await q('SELECT 1 FROM missions WHERE id = $1 FOR UPDATE', [c.m]);
+    try { ocupado(await excluir(c.dono)); } finally { await q('ROLLBACK'); }
+    assert.deepEqual(await retrato(), antes);
+    ok(await excluir(c.dono));
+    await passou(c);
+  });
+
+  await t.test('sair e excluir ao mesmo tempo: o contrato sai em qualquer ordem', async () => {
+    for (let i = 0; i < 12; i += 1) {
+      const c = await soCena({ duo: 'novo' });
+      const [s, e] = await Promise.all([call('POST', `/api/missions/${c.m}/abandon`, c.dono, {}), excluir(c.dono)]);
+      // Um dos dois pode ceder à trava do outro; nesse caso, exclui de novo.
+      if (e.status !== 200) ok(await excluir(c.dono));
+      assert.ok([200, 401, 404, 500].includes(s.status), String(s.status));
+      await semAutor(c.m);
+      await nadaDe(c);
+    }
+  });
+
+  await t.test('antes da migração 012 (sem convites) a exclusão segue', async () => {
+    const c = await soCena();
+    await q('ALTER TABLE mission_invites RENAME TO convites_fora');
+    try { ok(await excluir(c.dono)); } finally { await q('ALTER TABLE convites_fora RENAME TO mission_invites'); }
+    assert.equal(await linha(c.m), undefined);
   });
 });

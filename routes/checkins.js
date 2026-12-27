@@ -16,8 +16,10 @@ const {
   FREE_DAY_CHECKIN_MESSAGE,
   countMissionDays,
   currentStreak,
+  hasChosenWeekdays,
   lastMissionDay,
   normalizeStoredWeekdays,
+  normalizeWeekdayHistory,
   splitDoneDays
 } = require('../lib/mission-days');
 // Nota do check-in: o filtro de crise de sempre + a lista de transtorno
@@ -223,7 +225,7 @@ router.post('/', auth, async (req, res) => {
         if (salvo) deviceTimezone = salvo;
       } catch (erroFuso) { /* segue com o do pedido */ }
     }
-    if (!forYesterday && normalizeStoredWeekdays(mission.mission_weekdays)) {
+    if (!forYesterday && hasChosenWeekdays(mission)) {
       const today = await missionDayContext(mission, userId, db, now, deviceTimezone);
       if (isOpenDay(today.dayNumber, mission.duration_days) && !today.isMissionDay(today.dayNumber)) {
         return reply(400, { error: FREE_DAY_CHECKIN_MESSAGE, free_day: true });
@@ -456,7 +458,7 @@ async function pairPoints(mission, pair, partnerMissionId, partnerUserId) {
   let partnerMission = mission;
   if (pair) {
     const partnerRes = await db.query(
-      'SELECT id, started_at, mission_weekdays FROM missions WHERE id = $1',
+      "SELECT id, started_at, mission_weekdays, to_jsonb(missions) -> 'weekday_history' AS weekday_history FROM missions WHERE id = $1",
       [partnerMissionId]
     );
     partnerMission = partnerRes.rows[0] || null;
@@ -520,7 +522,8 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, wantsRelap
     // migração 004 não estiver aplicada, em vez de quebrar a consulta.
     const lockedRes = await client.query(
       `SELECT id, user_id, partner_id, status, duration_days, started_at,
-              to_jsonb(missions) -> 'mission_weekdays' AS mission_weekdays
+              to_jsonb(missions) -> 'mission_weekdays' AS mission_weekdays,
+              to_jsonb(missions) -> 'weekday_history' AS weekday_history
        FROM missions
        WHERE id = $1
        FOR UPDATE`,
@@ -751,6 +754,7 @@ async function streakSummary(mission, userId, deviceTimezone = null, now = new D
     .sort((left, right) => left - right);
 
   const streak = currentStreak(forMisses, safeToday, isMissionDay);
+  const weekdayHistory = normalizeWeekdayHistory(mission.weekday_history);
 
   // total fica no número de day_number (um registro, um dia na conta).
   // Brio segue a sequência: o dia coberto por created_at não é buraco.
@@ -767,7 +771,10 @@ async function streakSummary(mission, userId, deviceTimezone = null, now = new D
     local_date: dayCtx.localDate || null,
     // Para a tela: hoje é dia da missão ou dia livre (sem check-in).
     today_is_mission_day: safeToday >= 1 ? isMissionDay(safeToday) : true,
+    // mission_weekdays: os dias originais. weekday_history: as trocas
+    // ([{ from_day, days }], ou null); o Dia N usa a última com from_day <= N.
     mission_weekdays: normalizeStoredWeekdays(mission.mission_weekdays),
+    weekday_history: weekdayHistory.length ? weekdayHistory : null,
     brio,
     consistency,
     recovered,

@@ -1,0 +1,79 @@
+# Roda os testes do servidor sozinho, a cada pull request e a cada mudança na
+# branch de trabalho. Não publica nada e não usa nenhum segredo do projeto.
+name: Testes
+
+on:
+  push:
+    branches:
+      - codex/nexus-council-and-matching-switch
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  testes:
+    name: Testes do servidor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    # Banco vazio e descartável: nasce e morre com esta execução.
+    # Sem senha (trust), porque os testes entram sem senha e ele só escuta dentro
+    # da máquina do teste. Nunca apontar para o banco real.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # O repositório não fixa a versão do Node. Sem isso, o Railway (Railpack)
+      # usa a LTS mais nova; aqui vale a mesma regra.
+      - name: Preparar o Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          check-latest: true
+
+      - name: Instalar as dependências
+        run: npm ci
+
+      # Cada teste de banco apaga e recria o próprio banco, por isso um para cada.
+      # O papel nexus_app vale para todos: criar antes evita dois testes disputarem.
+      - name: Criar os bancos descartáveis
+        run: |
+          base=postgresql://postgres@127.0.0.1:5432
+          psql "$base/postgres" -v ON_ERROR_STOP=1 -qc "CREATE ROLE nexus_app LOGIN"
+          while read -r variavel banco; do
+            if [ "$banco" != postgres ]; then
+              psql "$base/postgres" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE $banco"
+            fi
+            echo "$variavel=$base/$banco" >> "$GITHUB_ENV"
+          done <<'LISTA'
+          ACCOUNT_DELETION_TEST_DATABASE_URL nexus_account_deletion_test
+          ALIGN_TEST_DATABASE_URL postgres
+          CANTINHO_TEST_DATABASE_URL nexus_cantinho_test
+          DELETION_PAIRS_TEST_DATABASE_URL nexus_deletion_pairs_test
+          DUO_ASSISTANT_TEST_DATABASE_URL nexus_duo_assistant_test
+          DUO_EXIT_TEST_DATABASE_URL nexus_duo_exit_test
+          MARATHON_TEST_DATABASE_URL nexus_marathon_test
+          MERIT_TEST_DATABASE_URL nexus_merit_test
+          MISSION_CONTEXT_TEST_DATABASE_URL nexus_mission_context_test
+          OWNER_ONLY_TEST_DATABASE_URL nexus_owner_only_test
+          REMINDER_TEST_DATABASE_URL nexus_reminder_test
+          LISTA
+
+      - name: Rodar os testes
+        run: npm test

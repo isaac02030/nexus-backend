@@ -202,15 +202,17 @@ describe('desempenho: texto grande não trava (revisão do PR 66)', () => {
     for (const unit of UNITS) {
       const text = big(unit);
       for (const notice of [true, false]) {
-        // O melhor de 3 medidas: tira o ruído de outros testes rodando juntos
-        // (o O(n²) antigo levava segundos, muito acima do teto).
+        // Tempo de CPU deste processo, não de relógio: com a máquina carregada,
+        // a espera na fila do processador não conta. O melhor de 3 medidas tira
+        // o ruído que sobra (o O(n²) antigo levava segundos, acima do teto).
         let best = Infinity;
         for (let run = 0; run < 3; run++) {
-          const started = process.hrtime.bigint();
+          const started = process.cpuUsage();
           classifyEating(text, { notice });
-          best = Math.min(best, Number(process.hrtime.bigint() - started) / 1e6);
+          const { user, system } = process.cpuUsage(started); // microssegundos
+          best = Math.min(best, (user + system) / 1000);
         }
-        assert.ok(best < 200, `${unit.trim()} (${notice}): ${best.toFixed(0)} ms`);
+        assert.ok(best < 200, `${unit.trim()} (${notice}): ${best.toFixed(0)} ms de CPU`);
       }
     }
   });

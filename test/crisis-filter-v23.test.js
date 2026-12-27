@@ -207,12 +207,15 @@ describe('filtro de crise v2.3: regressão e equivalência', () => {
   });
 
   test('o filtro carregado ocupa menos de 1 MB de memória', () => {
+    // --single-threaded: sem isso, a coleta de lixo e a compilação do V8 correm em
+    // linhas de fundo e, conforme a carga da máquina, a conta sai antes de acabarem.
     // gc() duas vezes antes e depois: uma só deixa lixo da compilação na conta.
     const script = 'gc(); gc(); const a = process.memoryUsage().heapUsed;'
       + ` require(${JSON.stringify(LIB)}); gc(); gc();`
       // A conta fecha antes de tocar em process.stdout (abrir o stream também ocupa memória).
       + ' const usado = process.memoryUsage().heapUsed - a; process.stdout.write(String(usado));';
-    const bytes = Number(execFileSync(process.execPath, ['--expose-gc', '-e', script], { encoding: 'utf8' }));
+    const bytes = Number(execFileSync(process.execPath,
+      ['--single-threaded', '--expose-gc', '-e', script], { encoding: 'utf8' }));
     assert.ok(bytes > 0 && bytes < 1024 * 1024, `memória do filtro: ${(bytes / 1048576).toFixed(2)} MB`);
   });
 });

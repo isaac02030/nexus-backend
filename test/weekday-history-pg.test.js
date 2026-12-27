@@ -1,6 +1,7 @@
 // Dias da missão com histórico (migração 032) no Postgres DE VERDADE, local e
 // descartável: as mesmas respostas sem a 032, com ela vazia e com uma troca
 // que ainda não começou a valer. Papel nexus_app.
+// Depois, a rota que troca: corrida, dono, parceiro e trava presa.
 // Pulado sem WEEKDAY_TEST_DATABASE_URL apontando para um banco LOCAL chamado
 // nexus_weekday_test (o teste APAGA o esquema dele).
 const { test } = require('node:test');
@@ -115,6 +116,42 @@ test('Postgres: dias da missão antes e depois da 032', {
   assert.deepEqual(await retrato(), antes, 'hoje e o passado não mudam');
   assert.deepEqual((await ler('/api/checkins/1/streak', 1)).weekday_history, historico);
   assert.deepEqual((await ler('/api/missions/1', 1)).weekday_history, historico);
+
+  // ---------- a rota que troca ----------
+  async function trocar(id, user, dias) {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/api/missions/${id}/weekdays`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + jwt.sign({ userId: user }, process.env.JWT_SECRET) },
+      body: JSON.stringify({ mission_weekdays: dias })
+    });
+    return { status: r.status, body: await r.json() };
+  }
+  await q('UPDATE missions SET weekday_history = NULL');
+  assert.equal((await trocar(2, 2, [2, 3, 4, 5, 6])).body.code, 'rival_no_change');
+  assert.equal((await trocar(1, 2, [2, 3, 4, 5, 6])).status, 404);
+  // Seis pedidos juntos: só um passa, e o que ficou é o dele.
+  const opcoes = [[2, 3, 4, 5, 6], [3, 4, 5, 6, 7], [1, 3, 4, 5, 6], [1, 2, 4, 5, 6], [1, 2, 3, 5, 6], [1, 2, 3, 4, 6]];
+  const juntos = await Promise.all(opcoes.map((dias) => trocar(1, 1, dias)));
+  assert.deepEqual(juntos.map((r) => r.status).sort(), [200, 409, 409, 409, 409, 409]);
+  const venceu = juntos.find((r) => r.status === 200).body;
+  const [gravada] = await q('SELECT weekday_history, mission_weekdays FROM missions WHERE id = 1');
+  assert.deepEqual(gravada.weekday_history, [{ from_day: venceu.from_day, days: opcoes[juntos.findIndex((r) => r.status === 200)] }]);
+  assert.deepEqual(gravada.mission_weekdays, [1, 2, 3, 4, 5]);
+  assert.equal(new Date(venceu.starts_on + 'T00:00:00Z').getUTCDay(), 1);
+  assert.deepEqual(await retrato(), antes, 'depois da troca de verdade, hoje e o passado não mudam');
+  // Trava presa por outra transação: 503 calmo depois de 3 s, nada gravado.
+  await q(`INSERT INTO missions (id, user_id, partner_id, title, category, mode, status, started_at, ends_at, pair_started_at, duration_days, mission_weekdays)
+           VALUES (4, 2, 3, 'Duo', 'corpo', 'parceiro', 'active', NOW(), NOW() + INTERVAL '30 days', NOW(), 30, '{1,3,5}')`);
+  await q('BEGIN');
+  await q('SELECT id FROM missions WHERE id = 4 FOR UPDATE');
+  assert.equal((await trocar(4, 2, [2, 4, 6])).body.code, 'busy');
+  await q('ROLLBACK');
+  // Duo por convite: o parceiro não troca, vê os dias novos e tem um aviso.
+  assert.equal((await trocar(4, 3, [2, 4, 6])).status, 404);
+  assert.equal((await trocar(4, 2, [2, 4, 6])).status, 200);
+  assert.deepEqual((await ler('/api/missions/4', 3)).weekday_history[0].days, [2, 4, 6]);
+  assert.deepEqual(await q(`SELECT user_id, mission_id FROM notification_log WHERE kind = 'weekdays_change'`), [{ user_id: 3, mission_id: 4 }]);
+  await q('DELETE FROM missions WHERE id = 4');
 
   // O SQL de volta que está no comentário da migração.
   const volta = fs.readFileSync(MIGRATION, 'utf8').split('\n').filter((l) => /^--   (BEGIN|SET|ALTER|DELETE|COMMIT)/.test(l)).map((l) => l.slice(5)).join('\n');

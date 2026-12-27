@@ -8,7 +8,8 @@ const { RIVAL_NO_STOP_MESSAGE, RIVAL_NO_STOP_CODE, isStopMission } = require('..
 const { db } = require('../lib/db');
 const { avatarSql, cleanAvatar } = require('../lib/avatars');
 const auth = require('../middleware/auth');
-const { validateMissionWeekdays, missionDayContextFor } = require('../lib/mission-days');
+const { validateMissionWeekdays, missionDayContextFor, MISSION_WEEKDAYS_FORMAT_MESSAGE } = require('../lib/mission-days');
+const { planWeekdayChange } = require('../lib/weekday-change');
 const { reminderClock } = require('../lib/mission-today');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { parseArea, parseSubject, SUBJECT_TOO_LONG_MESSAGE } = require('../lib/community-access');
@@ -112,6 +113,32 @@ const SWITCH_NOTICE_TITLE = 'A missão do seu Duo mudou.';
 const SWITCH_NOTICE_BODY = 'Veja quando puder.';
 const SWITCH_NOTICE_URL = '/nexus-v2/missao.html';
 const SWITCH_NOTICE_KIND = 'direction_switch';
+
+// Troca dos dias da semana (migração 032, 27/12). Frases: PROPOSTAS para o
+// sim do dono do projeto. O motivo não é pedido nem guardado.
+const WEEKDAYS_CHANGE_ERRORS = Object.freeze({
+  not_found: [404, 'Missão não encontrada.'],
+  mission_not_active: [409, 'Só dá para trocar os dias de uma missão em andamento.'],
+  mission_not_started: [409, 'Só dá para trocar os dias de uma missão em andamento.'],
+  rival_no_change: [409, 'No Rival, os dias da missão não mudam.'],
+  weekdays_unavailable: [503, 'Ainda não dá para trocar os dias. Tente de novo mais tarde.'],
+  already_changed: [409, 'Os dias desta missão já foram trocados uma vez.'],
+  no_free_days: [409, 'Esta missão é todos os dias, então não há dia livre para trocar.'],
+  different_count: [400, (count) => `Escolha ${count} dias por semana, como antes.`],
+  same_days: [400, 'Estes já são os dias da sua missão. Escolha outros.'],
+  no_days_left: [409, 'A missão acaba antes de os dias novos começarem. Siga com os dias de agora.'],
+  busy: [503, 'Não deu para trocar os dias agora. Tente de novo daqui a pouco.'],
+  error: [500, 'Não deu para trocar os dias agora. Tente de novo daqui a pouco.']
+});
+const WEEKDAYS_NOTICE = Object.freeze({
+  kind: 'weekdays_change',
+  title: 'Os dias da missão do seu Duo mudaram.',
+  body: 'Veja quando puder.'
+});
+function weekdaysChangedMessage(startsOn, shared) {
+  const [, month, day] = startsOn.split('-').map(Number);
+  return `Pronto. Os dias novos valem${shared ? ' para vocês dois' : ''} a partir de segunda-feira, ${day}/${month}.`;
+}
 
 function parseDirection(raw) {
   if (raw === undefined || raw === null || raw === '') return { ok: true, value: null };
@@ -922,7 +949,9 @@ router.post('/:id/direction', auth, async (req, res) => {
     // Duo: aviso ao parceiro, depois do COMMIT e sem derrubar a troca.
     let partnerNotified = false;
     if (locked.mode === 'parceiro' && locked.partner_id != null && Number(locked.partner_id) !== Number(userId)) {
-      partnerNotified = await noticeDirectionSwitch(locked.partner_id, missionId);
+      partnerNotified = await noticePartner(locked.partner_id, missionId, {
+        kind: SWITCH_NOTICE_KIND, title: SWITCH_NOTICE_TITLE, body: SWITCH_NOTICE_BODY
+      });
     }
     return res.json({
       saved: true,
@@ -944,22 +973,133 @@ router.post('/:id/direction', auth, async (req, res) => {
   }
 });
 
+// ============================================
+// TROCAR OS DIAS DA SEMANA (27/12; migração 032)
+// POST /api/missions/:id/weekdays   Body: { mission_weekdays: [1, 2, 4, 5, 6] }
+// Só o dono (parceiro e estranho: 404, sem revelar). Só missão ativa com dia
+// livre, nunca Rival, uma vez por missão, com a mesma quantidade de dias.
+// Vale a partir da próxima segunda (lib/weekday-change.js): hoje e os dias
+// que passaram não mudam. Grava só o número do Dia e os dias novos.
+// Duo por convite: a missão é uma só, então os dias mudam para os dois, e o
+// parceiro recebe um aviso neutro. Antes da 032: 503 calmo, nada gravado.
+// ============================================
+router.post('/:id/weekdays', auth, async (req, res) => {
+  const userId = req.user.userId;
+  const respond = (code, detail) => {
+    const [status, text] = WEEKDAYS_CHANGE_ERRORS[code];
+    return res.status(status).json({ error: typeof text === 'function' ? text(detail) : text, code });
+  };
+  const wanted = req.body && typeof req.body === 'object' ? req.body.mission_weekdays : undefined;
+  const chosen = validateMissionWeekdays(wanted);
+  if (!chosen.ok || chosen.value === null) {
+    return res.status(400).json({ error: chosen.error || MISSION_WEEKDAYS_FORMAT_MESSAGE, code: 'invalid_weekdays' });
+  }
+  const missionId = Number(req.params.id);
+  if (!Number.isInteger(missionId) || missionId < 1 || missionId > 2147483647) return respond('not_found');
+
+  let client;
+  let finished = false;
+  const deny = async (code, detail) => {
+    await client.query('ROLLBACK');
+    finished = true;
+    return respond(code, detail);
+  };
+  try {
+    client = await db.connect();
+    await client.query('BEGIN');
+    await client.query("SET LOCAL lock_timeout = '3s'");
+    // A mesma trava do check-in: dois pedidos juntos, ou um check-in no meio,
+    // esperam. to_jsonb: a leitura funciona antes da 032.
+    const lockedRes = await client.query(
+      `SELECT m.id, m.partner_id, m.mode, m.match_preference, m.status, m.started_at, m.duration_days,
+              m.mission_weekdays,
+              (to_jsonb(m) ? 'weekday_history') AS has_history_column,
+              to_jsonb(m) -> 'weekday_history' AS weekday_history,
+              EXISTS (
+                SELECT 1 FROM mission_matches mm
+                WHERE mm.status = 'active' AND (mm.mission_a_id = m.id OR mm.mission_b_id = m.id)
+              ) AS matched
+       FROM missions m
+       WHERE m.id = $1 AND m.user_id = $2
+       FOR UPDATE OF m`,
+      [missionId, userId]
+    );
+    const locked = lockedRes.rows[0];
+    if (!locked) return await deny('not_found');
+    if (locked.status !== 'active') return await deny('mission_not_active');
+    if (locked.mode === 'rival' || locked.match_preference === 'rival') return await deny('rival_no_change');
+    if (locked.has_history_column !== true) return await deny('weekdays_unavailable');
+    if (locked.weekday_history != null) return await deny('already_changed');
+
+    const partnerId = locked.mode === 'parceiro' && locked.partner_id != null
+      && Number(locked.partner_id) !== Number(userId) ? Number(locked.partner_id) : null;
+    // Par por mission_matches: cada um tem a sua missão e os seus dias.
+    const shared = partnerId !== null && locked.matched !== true;
+    const own = await reminderClock(userId, client);
+    const partner = shared ? await reminderClock(partnerId, client) : null;
+    const lastRes = await client.query(
+      'SELECT MAX(day_number) AS last_day FROM checkins WHERE mission_id = $1',
+      [missionId]
+    );
+    const plan = planWeekdayChange({
+      mission: locked,
+      newDays: chosen.value,
+      timezones: { device: deviceTimezoneFromRequest(req), own: own.timezone, partners: partner ? [partner.timezone] : [] },
+      lastCheckinDay: lastRes.rows[0] && lastRes.rows[0].last_day,
+      // Depois da trava: se a espera passou da meia-noite, vale o dia de agora.
+      now: new Date()
+    });
+    if (!plan.ok) return await deny(plan.code, plan.count);
+
+    const updated = await client.query(
+      `UPDATE missions
+       SET weekday_history = $3::jsonb
+       WHERE id = $1 AND user_id = $2 AND status = 'active' AND weekday_history IS NULL
+       RETURNING *`,
+      [missionId, userId, JSON.stringify([{ from_day: plan.fromDay, days: chosen.value }])]
+    );
+    if (!updated.rows[0]) return await deny('already_changed');
+    await client.query('COMMIT');
+    finished = true;
+    client.release();
+    client = null;
+
+    // Depois do COMMIT e sem derrubar a troca. Sem motivo no texto.
+    if (partnerId !== null) await noticePartner(partnerId, missionId, WEEKDAYS_NOTICE);
+    return res.json({
+      saved: true,
+      from_day: plan.fromDay,
+      starts_on: plan.startsOn,
+      mission: hideCommitmentWindow(publicMission(updated.rows[0]), userId),
+      message: weekdaysChangedMessage(plan.startsOn, shared)
+    });
+  } catch (err) {
+    if (client && !finished) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
+      finished = true;
+    }
+    return respond(err && err.code === '55P03' ? 'busy' : 'error');
+  } finally {
+    if (client) client.release();
+  }
+});
+
 // Mesmo mecanismo do aviso de mensagem (routes/messages.js): reserva no
 // notification_log (um por dia por missão) e manda o push do tipo «missão»
 // (só sai para quem aceitou os avisos). Require tardio: routes/notifications
 // liga o agendador de lembretes ao ser carregado.
-async function noticeDirectionSwitch(partnerId, missionId) {
+async function noticePartner(partnerId, missionId, { kind, title, body }) {
   try {
     const claim = await db.query(
       `INSERT INTO notification_log (user_id, mission_id, kind)
        VALUES ($1, $2, $3)
        ON CONFLICT (user_id, mission_id, kind, sent_on) DO NOTHING
        RETURNING id`,
-      [partnerId, missionId, SWITCH_NOTICE_KIND]
+      [partnerId, missionId, kind]
     );
     if (!claim.rows[0]) return false;
     const { sendNotification } = require('./notifications');
-    await sendNotification(partnerId, SWITCH_NOTICE_TITLE, SWITCH_NOTICE_BODY, SWITCH_NOTICE_URL, { kind: 'mission' });
+    await sendNotification(partnerId, title, body, SWITCH_NOTICE_URL, { kind: 'mission' });
     return true;
   } catch (_) {
     return false;

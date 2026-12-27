@@ -7,7 +7,7 @@ function normalize(sql) {
   return String(sql).replace(/\s+/g, ' ').trim();
 }
 
-const MISSIONS_RE = /^SELECT m\.id, m\.started_at, m\.duration_days, m\.mission_weekdays, ARRAY\( SELECT DISTINCT ch\.day_number FROM checkins ch WHERE ch\.mission_id = m\.id AND ch\.user_id = \$1 AND ch\.completed = true \) AS done_days FROM missions m WHERE .* AND m\.area = \$2$/;
+const MISSIONS_RE = /^SELECT m\.id, m\.started_at, m\.duration_days, m\.mission_weekdays, to_jsonb\(m\) -> 'weekday_history' AS weekday_history, ARRAY\( SELECT DISTINCT ch\.day_number FROM checkins ch WHERE ch\.mission_id = m\.id AND ch\.user_id = \$1 AND ch\.completed = true \) AS done_days FROM missions m WHERE .* AND m\.area = \$2$/;
 const CLOCK_RE = /^SELECT to_char\(reminder_time, 'HH24:MI'\) AS reminder_time, timezone FROM users WHERE id = \$1$/;
 
 function isParticipationMissionsQuery(sql) {

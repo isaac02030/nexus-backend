@@ -104,7 +104,7 @@ test('toda coluna da missão tem destino decidido quando ela muda de mãos', () 
   const APAGADAS = ['commitment_window', 'urge_plan', 'context', 'description', 'user_contact', 'partner_contact'];
   const O_PAR_JA_VIA = ['title', 'category', 'daily_minimum', 'why_it_matters', 'fallback_plan', 'study_focus',
     'study_current_stage', 'study_target_outcome', 'subject', 'area', 'level', 'proof_mode', 'mission_weekdays', 'direction',
-    'direction_switched_at'];
+    'direction_switched_at', 'weekday_history'];
   const SEM_TEXTO = ['id', 'user_id', 'partner_id', 'mode', 'match_preference', 'duration_days', 'user_score', 'partner_score', 'status',
     'started_at', 'partner_started_at', 'pair_started_at', 'ends_at', 'merged_into_id', 'created_at'];
   // As duas listas de lib/mission-public.js já são conferidas contra as migrações.

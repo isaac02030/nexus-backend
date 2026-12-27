@@ -4,9 +4,9 @@ const auth = require('../middleware/auth');
 const { ensureAdmin } = require('../lib/admin');
 const {
   countMissionDays,
+  hasChosenWeekdays,
   missionDayContextFor,
-  nextMissionDay,
-  normalizeStoredWeekdays
+  nextMissionDay
 } = require('../lib/mission-days');
 
 const router = express.Router();
@@ -17,10 +17,6 @@ const router = express.Router();
 // os números saem do SQL, como sempre. Com dias escolhidos, o "dia atual"
 // usa o mesmo corte do check-in (routes/checkins.js: horário e fuso da
 // pessoa) e os dias livres não contam como falta nem quebram a volta.
-
-function hasChosenWeekdays(row) {
-  return normalizeStoredWeekdays(row.mission_weekdays) !== null;
-}
 
 // Horário e fuso só de quem tem dias escolhidos. Sem ninguém assim, nenhuma
 // consulta extra.
@@ -194,7 +190,8 @@ router.get('/overview', auth, async (req, res) => {
         ) AS next_done_day,
         m.started_at,
         m.duration_days,
-        to_jsonb(m) -> 'mission_weekdays' AS mission_weekdays
+        to_jsonb(m) -> 'mission_weekdays' AS mission_weekdays,
+        to_jsonb(m) -> 'weekday_history' AS weekday_history
       FROM first_checkins f
       LEFT JOIN missions m ON m.id = f.mission_id
     `);
@@ -208,7 +205,8 @@ router.get('/overview', auth, async (req, res) => {
           m.user_id AS user_id,
           m.started_at,
           m.duration_days,
-          to_jsonb(m) -> 'mission_weekdays' AS mission_weekdays
+          to_jsonb(m) -> 'mission_weekdays' AS mission_weekdays,
+          to_jsonb(m) -> 'weekday_history' AS weekday_history
         FROM missions m
         WHERE m.started_at IS NOT NULL
 
@@ -219,7 +217,8 @@ router.get('/overview', auth, async (req, res) => {
           m.partner_id AS user_id,
           m.started_at,
           m.duration_days,
-          to_jsonb(m) -> 'mission_weekdays' AS mission_weekdays
+          to_jsonb(m) -> 'mission_weekdays' AS mission_weekdays,
+          to_jsonb(m) -> 'weekday_history' AS weekday_history
         FROM missions m
         WHERE m.partner_id IS NOT NULL
           AND m.started_at IS NOT NULL
@@ -230,13 +229,14 @@ router.get('/overview', auth, async (req, res) => {
         mp.started_at,
         mp.duration_days,
         mp.mission_weekdays,
+        mp.weekday_history,
         ARRAY_REMOVE(ARRAY_AGG(DISTINCT c.day_number), NULL) AS done_days
       FROM mission_participants mp
       LEFT JOIN checkins c
         ON c.mission_id = mp.mission_id
        AND c.user_id = mp.user_id
        AND c.completed = true
-      GROUP BY mp.mission_id, mp.user_id, mp.started_at, mp.duration_days, mp.mission_weekdays
+      GROUP BY mp.mission_id, mp.user_id, mp.started_at, mp.duration_days, mp.mission_weekdays, mp.weekday_history
     `);
 
     // Sumidos no meio do ciclo: missão ativa, começou, 2 dias ou mais sem
@@ -249,6 +249,7 @@ router.get('/overview', auth, async (req, res) => {
           m.started_at,
           m.duration_days,
           to_jsonb(m) -> 'mission_weekdays' AS mission_weekdays,
+          to_jsonb(m) -> 'weekday_history' AS weekday_history,
           m.user_id AS user_id
         FROM missions m
 
@@ -260,6 +261,7 @@ router.get('/overview', auth, async (req, res) => {
           m.started_at,
           m.duration_days,
           to_jsonb(m) -> 'mission_weekdays' AS mission_weekdays,
+          to_jsonb(m) -> 'weekday_history' AS weekday_history,
           m.partner_id AS user_id
         FROM missions m
         WHERE m.partner_id IS NOT NULL
@@ -271,6 +273,7 @@ router.get('/overview', auth, async (req, res) => {
           mp.started_at,
           mp.duration_days,
           mp.mission_weekdays,
+          mp.weekday_history,
           COALESCE(MAX(c.day_number), 0) AS last_checkin_day,
           LEAST(GREATEST(((CURRENT_DATE - mp.started_at::date) + 1), 1), mp.duration_days) AS current_day
         FROM mission_participants mp
@@ -282,7 +285,7 @@ router.get('/overview', auth, async (req, res) => {
           AND mp.started_at IS NOT NULL
         GROUP BY
           mp.mission_id, mp.user_id, mp.started_at, mp.duration_days,
-          mp.mission_weekdays
+          mp.mission_weekdays, mp.weekday_history
       )
       SELECT
         mission_id,
@@ -290,6 +293,7 @@ router.get('/overview', auth, async (req, res) => {
         started_at,
         duration_days,
         mission_weekdays,
+        weekday_history,
         current_day,
         last_checkin_day,
         (current_day - last_checkin_day) AS missed_days
@@ -297,6 +301,7 @@ router.get('/overview', auth, async (req, res) => {
       -- Com dias escolhidos, a falta é recontada depois, sem os dias livres.
       WHERE (current_day - last_checkin_day) >= 2
          OR jsonb_typeof(mission_weekdays) = 'array'
+         OR jsonb_typeof(weekday_history) = 'array'
     `);
 
     const [

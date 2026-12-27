@@ -89,7 +89,7 @@ function handle(sql, params = []) {
     const m = mission(params[0]);
     return { rows: m ? [{ user_id: m.user_id }] : [] };
   }
-  if (/^SELECT id, started_at, mission_weekdays FROM missions WHERE id = \$1$/.test(text)) {
+  if (/^SELECT id, started_at, mission_weekdays, to_jsonb\(missions\) -> 'weekday_history' AS weekday_history FROM missions WHERE id = \$1$/.test(text)) {
     const m = mission(params[0]);
     return { rows: m ? [{ id: m.id, started_at: m.started_at, mission_weekdays: m.mission_weekdays }] : [] };
   }

@@ -391,6 +391,7 @@ async function runReminderSweep(now = new Date()) {
         m.started_at,
         m.duration_days,
         to_jsonb(m) -> 'mission_weekdays' AS mission_weekdays,
+        to_jsonb(m) -> 'weekday_history' AS weekday_history,
         m.user_id,
         m.partner_id,
         m.direction,

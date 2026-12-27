@@ -61,8 +61,8 @@ describe('datas e preços', () => {
   });
 
   test('texto do que falta', () => {
-    assert.equal(missingText(1), 'Falta 1 moeda.');
-    assert.equal(missingText(3), 'Faltam 3 moedas.');
+    assert.equal(missingText(1), 'Falta 1 pegada.');
+    assert.equal(missingText(3), 'Faltam 3 pegadas.');
   });
 
   test('coinState: o que falta por forma, padrão sempre sua', () => {
@@ -396,9 +396,9 @@ describe('moedas: rotas e registro (banco simulado)', { concurrency: 1 }, () => 
     darMoedas(1, 6);
     let r = await pedir('POST', '/api/coins/buy', { shape: 'bolinha' });
     assert.equal(r.status, 409);
-    assert.deepEqual(r.body, { error: 'Falta 1 moeda.', code: 'not_enough_coins', missing: 1 });
+    assert.deepEqual(r.body, { error: 'Falta 1 pegada.', code: 'not_enough_coins', missing: 1 });
     r = await pedir('POST', '/api/coins/buy', { shape: 'arco' });
-    assert.equal(r.body.error, 'Faltam 15 moedas.');
+    assert.equal(r.body.error, 'Faltam 15 pegadas.');
     assert.equal(saldo(1), 6);
   });
 
@@ -430,6 +430,7 @@ describe('moedas: rotas e registro (banco simulado)', { concurrency: 1 }, () => 
     let r = await pedir('POST', '/api/coins/use', { shape: 'folha' });
     assert.equal(r.status, 403);
     assert.equal(r.body.code, 'not_owned');
+    assert.equal(r.body.error, 'Troque as pegadas por essa forma antes de usar.');
     darMoedas(1, 14);
     await pedir('POST', '/api/coins/buy', { shape: 'folha' });
     r = await pedir('POST', '/api/coins/use', { shape: 'folha' });
@@ -522,7 +523,7 @@ describe('cantinho: itens e costura (banco simulado)', { concurrency: 1 }, () =>
     darMoedas(1, 3);
     const r = await comprar({ item: 'caneca' });
     assert.equal(r.status, 409);
-    assert.deepEqual(r.body, { error: 'Falta 1 moeda.', code: 'not_enough_coins', missing: 1 });
+    assert.deepEqual(r.body, { error: 'Falta 1 pegada.', code: 'not_enough_coins', missing: 1 });
     assert.equal(saldo(1), 3);
   });
 
@@ -561,6 +562,7 @@ describe('cantinho: itens e costura (banco simulado)', { concurrency: 1 }, () =>
     const r = await usar({ item: 'gorro' });
     assert.equal(r.status, 403);
     assert.equal(r.body.code, 'not_owned');
+    assert.equal(r.body.error, 'Troque as pegadas por esse item antes de usar.');
     assert.deepEqual(db.cantinho, {});
   });
 
@@ -632,6 +634,7 @@ describe('cantinho: itens e costura (banco simulado)', { concurrency: 1 }, () =>
       await comprar({ shape: 'costura' }), await usar({ shape: 'costura' })]) {
       assert.equal(r.status, 503);
       assert.equal(r.body.code, 'items_unavailable');
+      assert.equal(r.body.error, 'Isso ainda não está disponível. Suas pegadas estão guardadas. Tente mais tarde.');
     }
     assert.equal(saldo(1), 23);
   });

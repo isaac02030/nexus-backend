@@ -27,10 +27,10 @@ const OPEN_ERROR = 'Não deu para abrir agora.';
 const BUY_ERROR = 'Não deu para trocar agora. Confira seu saldo e tente de novo.';
 const INVALID_SHAPE = 'Escolha uma das formas da lista.';
 const ALREADY_OWNED = 'Você já tem essa forma.';
-const NOT_OWNED = 'Troque as moedas por essa forma antes de usar.';
+const NOT_OWNED = 'Troque as pegadas por essa forma antes de usar.';
 const INVALID_ITEM = 'Escolha um dos itens da lista.';
 const ITEM_ALREADY_OWNED = 'Você já tem esse item.';
-const ITEM_NOT_OWNED = 'Troque as moedas por esse item antes de usar.';
+const ITEM_NOT_OWNED = 'Troque as pegadas por esse item antes de usar.';
 const PLACE_FULL = {
   cabeca: 'Só cabe 1 item na cabeça. Tire o outro antes.',
   pescoco: 'Só cabe 1 item no pescoço. Tire o outro antes.',
@@ -38,13 +38,13 @@ const PLACE_FULL = {
 };
 const NOT_READY = {
   status: 503,
-  body: { error: 'Isso ainda não está disponível. Suas moedas estão guardadas. Tente mais tarde.', code: 'items_unavailable' }
+  body: { error: 'Isso ainda não está disponível. Suas pegadas estão guardadas. Tente mais tarde.', code: 'items_unavailable' }
 };
 const SESSION_ENDED = { error: 'Sessão encerrada. Entre de novo.', code: 'session_ended' };
 const LEDGER_MAX = 1000;
 
 function missingText(n) {
-  return n === 1 ? 'Falta 1 moeda.' : `Faltam ${n} moedas.`;
+  return n === 1 ? 'Falta 1 pegada.' : `Faltam ${n} pegadas.`;
 }
 
 function shapeFrom(body, { allowDefault }) {

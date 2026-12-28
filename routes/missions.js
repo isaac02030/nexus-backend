@@ -318,7 +318,8 @@ async function endMatchInTransaction(client, missionId, userId, { abandon = fals
     `UPDATE missions
      SET mode = 'solo', partner_id = NULL, match_preference = NULL, pair_started_at = NULL,
          status = CASE WHEN id = $1 AND $3 THEN 'abandoned' ELSE status END,
-         ends_at = CASE WHEN id = $1 AND $3 THEN NOW() ELSE ends_at END
+         ends_at = CASE WHEN id = $1 AND $3 THEN NOW() ELSE ends_at END,
+         user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE user_contact END, partner_contact = NULL
      WHERE id IN ($1, $2)`,
     [ownedMissionId, counterpartMissionId, abandon]
   );

@@ -41,7 +41,7 @@ describe('sair do Duo na mesma missão', { concurrency: 1 }, () => {
     test(`${nome}: a missão muda de mãos sem o que era só do dono`, async () => {
       assert.equal(await endSameMissionDuo(7, quem, opcoes), true);
       const [troca] = achar(/^UPDATE missions SET user_id = partner_id/);
-      for (const c of ['commitment_window = NULL', 'description = NULL', 'user_contact = partner_contact', 'partner_contact = NULL']) assert.ok(troca.text.includes(c), c);
+      for (const c of ['commitment_window = NULL', 'description = NULL', "user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE partner_contact END", 'partner_contact = NULL']) assert.ok(troca.text.includes(c), c);
       assert.equal(achar(/^UPDATE missions SET urge_plan = NULL/).length, 1);
       // Só as notas de quem saiu, só desta missão.
       const [notas] = achar(/^UPDATE checkins SET note = NULL/);
@@ -55,8 +55,8 @@ describe('sair do Duo na mesma missão', { concurrency: 1 }, () => {
   for (const [nome, quem, opcoes] of [['o parceiro sai', PARCEIRO, {}], ['o dono continua', DONO, { stay: true }]]) {
     test(`negado: ${nome}: nada do dono, que fica, é apagado`, async () => {
       assert.equal(await endSameMissionDuo(7, quem, opcoes), true);
-      assert.doesNotMatch(textos().join(' '), /commitment_window|urge_plan|description|user_contact|user_id = partner_id|UPDATE checkins/);
-      assert.equal(achar(/^UPDATE missions SET partner_id = NULL, mode = 'solo', partner_contact = NULL/).length, 1);
+      assert.doesNotMatch(textos().join(' '), /commitment_window|urge_plan|description|user_contact = (?!CASE WHEN mode = 'rival' THEN NULL ELSE user_contact END)|user_id = partner_id|UPDATE checkins/);
+      assert.equal(achar(/^UPDATE missions SET partner_id = NULL, mode = 'solo', user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE user_contact END, partner_contact = NULL/).length, 1);
     });
   }
 
@@ -111,5 +111,5 @@ test('toda coluna da missão tem destino decidido quando ela muda de mãos', () 
   assert.deepEqual([...MISSION_COLUMNS_PUBLIC, ...MISSION_COLUMNS_PRIVATE].sort(), [...APAGADAS, ...O_PAR_JA_VIA, ...SEM_TEXTO].sort());
   for (const c of [...OWNER_ONLY_COLUMNS, ...MISSION_COLUMNS_PRIVATE]) assert.ok(APAGADAS.includes(c), c);
   const codigo = fs.readFileSync(path.join(__dirname, '..', 'lib', 'duo-exit.js'), 'utf8').replace(/^\s*\/\/.*$/gm, '');
-  for (const c of APAGADAS) assert.match(codigo, new RegExp(`${c} = (NULL|partner_contact)`), c);
+  for (const c of APAGADAS) assert.match(codigo, new RegExp(`${c} = (NULL|CASE WHEN mode = 'rival' THEN NULL ELSE partner_contact END)`), c);
 });

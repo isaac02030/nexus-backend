@@ -23,12 +23,11 @@ const { healthConsentState, URGE_PLAN_CONSENT_MESSAGE } = require('../lib/health
 // Dia do calendário para a tela. Não substitui started_at.
 // Sem início: day e local_date ficam null (a missão ainda não tem dia).
 function withMissionDay(row, clock, deviceTimezone, now, viewerId) {
-  let pub = publicMission(row);
-  pub = hideCommitmentWindow(pub, viewerId);
-  if (!pub || pub.started_at == null || pub.started_at === '') {
+  const pub = missionForViewer(publicMission(row), viewerId);
+  if (!row || row.started_at == null || row.started_at === '') {
     return { ...pub, day: null, local_date: null };
   }
-  const ctx = missionDayContextFor(pub, clock.reminder_time, clock.timezone, now, deviceTimezone);
+  const ctx = missionDayContextFor(row, clock.reminder_time, clock.timezone, now, deviceTimezone);
   return {
     ...pub,
     day: Number.isInteger(ctx.dayNumber) ? ctx.dayNumber : null,
@@ -40,6 +39,9 @@ const { reserveContextSave, releaseContextSave, markContextSaved } = require('..
 const { endSameMissionDuo } = require('../lib/duo-exit');
 const { clearEndedMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
 const { turnOnMessageNoticeForPair } = require('../lib/message-notice-default');
+// O que cada pessoa do par recebe da missão (lista do permitido).
+const { missionForViewer } = require('../lib/mission-public');
+const { isOtherSideMission } = require('../lib/mission-participation');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
 // de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).
@@ -317,7 +319,8 @@ async function endMatchInTransaction(client, missionId, userId, { abandon = fals
     `UPDATE missions
      SET mode = 'solo', partner_id = NULL, match_preference = NULL, pair_started_at = NULL,
          status = CASE WHEN id = $1 AND $3 THEN 'abandoned' ELSE status END,
-         ends_at = CASE WHEN id = $1 AND $3 THEN NOW() ELSE ends_at END
+         ends_at = CASE WHEN id = $1 AND $3 THEN NOW() ELSE ends_at END,
+         user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE user_contact END, partner_contact = NULL
      WHERE id IN ($1, $2)`,
     [ownedMissionId, counterpartMissionId, abandon]
   );
@@ -1181,7 +1184,8 @@ router.post('/:id/abandon', auth, async (req, res) => {
 
     const mission = result.rows[0];
 
-    if (!mission) {
+    // Num par de duas missões, cada pessoa encerra pela própria.
+    if (!mission || await isOtherSideMission(db, mission, userId)) {
       return res.status(404).json({ error: 'Missao ativa nao encontrada.' });
     }
 
@@ -1244,7 +1248,8 @@ router.post('/:id/continue-solo', auth, async (req, res) => {
 
     const mission = result.rows[0];
 
-    if (!mission) {
+    // Num par de duas missões, cada pessoa encerra pela própria.
+    if (!mission || await isOtherSideMission(db, mission, userId)) {
       return res.status(404).json({ error: 'Missao ativa nao encontrada.' });
     }
 

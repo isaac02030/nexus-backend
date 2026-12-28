@@ -147,11 +147,11 @@ function handle(sql, params = []) {
   if (participation) return participation;
 
   // Recomendação: a missão da pessoa (dono ou parceiro).
-  if (/^SELECT id, area, subject FROM missions WHERE id = \$1 AND \(user_id = \$2 OR partner_id = \$2\)$/i.test(text)) {
+  if (/^SELECT id, user_id, mode, area, subject FROM missions WHERE id = \$1 AND \(user_id = \$2 OR partner_id = \$2\)$/i.test(text)) {
     if (db.before013) throw missingColumn();
     const m = db.missions.find((item) => item.id === Number(params[0])
       && (item.user_id === Number(params[1]) || item.partner_id === Number(params[1])));
-    return { rows: m ? [{ id: m.id, area: m.area, subject: m.subject }] : [] };
+    return { rows: m ? [{ id: m.id, user_id: m.user_id, mode: m.mode, area: m.area, subject: m.subject }] : [] };
   }
 
   if (/FROM communities c LEFT JOIN community_members cm ON cm\.community_id = c\.id AND cm\.user_id = \$1 WHERE c\.area = \$2 AND NOT \(\(to_jsonb\(c\) ->> 'hidden_at'\) IS NOT NULL\)$/i.test(text)) {
@@ -748,10 +748,20 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
   });
 
   test('recomendadas: o parceiro do Duo também vê as da missão', async () => {
-    db.missions.push({ id: 41, user_id: 2, partner_id: 3, area: 'corpo', subject: null });
+    db.missions.push({ id: 41, user_id: 2, partner_id: 3, mode: 'parceiro', area: 'corpo', subject: null });
     const res = await request('GET', '/api/communities/recommended/41', { token: tokenFor(3) });
     assert.equal(res.status, 200);
     assert.deepEqual(res.body.communities.map((c) => c.slug), ['corrida', 'alimentacao']);
+  });
+
+  test('negado: na missão do rival, a área e o assunto não saem', async () => {
+    db.missions.push({ id: 44, user_id: 2, partner_id: 3, mode: 'rival', area: 'corpo', subject: 'corrida' });
+    const res = await request('GET', '/api/communities/recommended/44', { token: tokenFor(3) });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.area, null);
+    assert.equal(res.body.subject, null);
+    assert.deepEqual(res.body.communities, []);
+    assert.equal((await request('GET', '/api/communities/recommended/44', { token: tokenFor(2) })).body.area, 'corpo');
   });
 
   test('negado: recomendadas da missão de outra pessoa: 404, sem dizer se existe', async () => {
@@ -763,7 +773,7 @@ describe('comunidades: rotas, entrada e posts', { concurrency: 1 }, () => {
     assert.deepEqual(other.body, missing.body);
     assert.equal(bad.status, 404);
     assert.equal(db.queries.some((q) => /WHERE c\.area = \$2/.test(q.text)), false);
-    const ask = db.queries.find((q) => /^SELECT id, area, subject FROM missions/.test(q.text));
+    const ask = db.queries.find((q) => /^SELECT id, user_id, mode, area, subject FROM missions/.test(q.text));
     assert.match(ask.text, /WHERE id = \$1 AND \(user_id = \$2 OR partner_id = \$2\)$/);
     assert.deepEqual(ask.params, [42, 8]);
   });

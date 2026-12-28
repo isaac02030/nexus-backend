@@ -129,7 +129,7 @@ function handle(sql, params = []) {
     }
     return { rows: [], rowCount: 1 };
   }
-  if (/^UPDATE missions SET mode = 'solo', partner_id = NULL, partner_contact = NULL, match_preference = NULL, pair_started_at = NULL WHERE id = \$1$/.test(text)) {
+  if (/^UPDATE missions SET mode = 'solo', partner_id = NULL, match_preference = NULL, pair_started_at = NULL, user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE user_contact END, partner_contact = NULL WHERE id = \$1$/.test(text)) {
     Object.assign(mission(params[0]), { mode: 'solo', partner_id: null, match_preference: null });
     return { rows: [], rowCount: 1 };
   }

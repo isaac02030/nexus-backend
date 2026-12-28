@@ -18,6 +18,7 @@ const {
   splitDoneDays
 } = require('../lib/mission-days');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
+const { missionForViewer } = require('../lib/mission-public');
 const router   = express.Router();
 
 // Compara a chave recebida com a esperada em tempo constante (o resumo
@@ -169,9 +170,11 @@ router.get('/message', auth, async (req, res) => {
     const userScore    = scoresMap[userId]    || 0;
     const partnerScore = scoresMap[partnerId] || 0;
 
+    // A frase cita o contrato: só com o que esta pessoa pode receber.
+    const visible = missionForViewer(mission, userId);
     const context = {
       mode: mission.mode,
-      category: mission.category,
+      category: visible.category,
       dayNumber,
       streak,
       userScore,
@@ -181,12 +184,12 @@ router.get('/message', auth, async (req, res) => {
       userDoneToday,
       recoveryNeeded,
       // Missão de parar (Parte 5): o limite não entra no texto do Grande Irmão.
-      stopMission: mission.direction === 'menos',
-      dailyMinimum: mission.direction === 'menos' ? null : mission.daily_minimum,
-      whyItMatters: mission.why_it_matters,
-      studyFocus: mission.study_focus,
-      studyCurrentStage: mission.study_current_stage,
-      studyTargetOutcome: mission.study_target_outcome,
+      stopMission: visible.direction === 'menos',
+      dailyMinimum: visible.direction === 'menos' ? null : visible.daily_minimum,
+      whyItMatters: visible.why_it_matters,
+      studyFocus: visible.study_focus,
+      studyCurrentStage: visible.study_current_stage,
+      studyTargetOutcome: visible.study_target_outcome,
       latestProof,
       isWaiting: false
     };

@@ -3,12 +3,14 @@
 // Os prazos e as linhas de verdade: test/old-data-cleanup-pg.test.js.
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'teste-apenas-local';
+process.env.OLD_DATA_CLEANUP = 'on';
 process.env.DATABASE_URL = 'postgres://127.0.0.1:5432/nexus_teste';
 
 const { test, mock } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const { Pool } = require('pg');
 const { withAuthDb } = require('./helpers/auth-db');
 const { KEPT_NOTICES, OLD_DATA_STEPS, sweepOldData } = require('../lib/old-data-cleanup');
@@ -110,4 +112,32 @@ test('a rotina de hora em hora roda todos os passos', async () => {
     await require('../routes/notifications').runMissionContextSweep();
   } finally { pool.mock.restore(); }
   for (const s of OLD_DATA_STEPS) assert.ok(seen.includes(s.sql), s.name);
+});
+
+test('interruptor: só «on» liga; fora disso nem consulta o banco', async () => {
+  const d = fakeDb(() => ({ rowCount: 1 }));
+  try {
+    for (const value of [undefined, '', 'true', 'off', 'ON', ' on ', '1']) {
+      if (value === undefined) delete process.env.OLD_DATA_CLEANUP;
+      else process.env.OLD_DATA_CLEANUP = value;
+      const { result, lines } = await silently(() => sweepOldData(d));
+      assert.deepEqual([result, lines, d.calls.length], [{}, [], 0], String(value));
+    }
+  } finally { process.env.OLD_DATA_CLEANUP = 'on'; }
+  // Lido a cada rodada: ligar vale já na seguinte.
+  await silently(() => sweepOldData(d));
+  assert.equal(d.calls.length, OLD_DATA_STEPS.length);
+});
+
+test('ao subir, uma linha no log diz se está ligada, sem repetir o valor', () => {
+  const start = (value) => {
+    const env = { ...process.env, NODE_ENV: 'development' };
+    delete env.OLD_DATA_CLEANUP;
+    if (value !== undefined) env.OLD_DATA_CLEANUP = value;
+    const out = execFileSync(process.execPath, ['-e', "require('./routes/notifications'); process.exit(0)"],
+      { cwd: path.join(__dirname, '..'), env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    return out.split('\n').filter((l) => l.startsWith('Limpeza dos dados antigos'));
+  };
+  assert.deepEqual(start('on'), ['Limpeza dos dados antigos: ligada.']);
+  for (const value of [undefined, 'true']) assert.deepEqual(start(value), ['Limpeza dos dados antigos: desligada (OLD_DATA_CLEANUP não é «on»).']);
 });

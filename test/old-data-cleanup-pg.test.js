@@ -33,7 +33,7 @@ test('Postgres: limpeza dos dados antigos', {
   const appUrl = new URL(dbUrl);
   appUrl.username = 'nexus_app';
   appUrl.password = '';
-  Object.assign(process.env, { DATABASE_URL: appUrl.toString(), DATABASE_SSL: 'disable', JWT_SECRET: 'teste-apenas-local', NODE_ENV: 'test' });
+  Object.assign(process.env, { DATABASE_URL: appUrl.toString(), DATABASE_SSL: 'disable', JWT_SECRET: 'teste-apenas-local', NODE_ENV: 'test', OLD_DATA_CLEANUP: 'on' });
   const jwt = require('jsonwebtoken');
   const webpush = require('web-push');
   const app = require('../server');
@@ -122,7 +122,7 @@ test('Postgres: limpeza dos dados antigos', {
     'Duo ativo': [await mission(B, { partner: C, mode: 'parceiro', status: 'active', ago: '2 years' }), DUO_FULL]
   };
   // Rival: a missão de D acabou há mais de 12 meses; a de E, não (ou acabou).
-  // Na missão de D só há check-in de D; o contato do par é de E.
+  // Os dois contatos esperam a última; o resto segue a missão de cada um.
   const rival = async (other, status = 'active') => {
     const mine = await mission(D, { partner: E, mode: 'rival' });
     const theirs = await mission(E, { partner: D, mode: 'rival', ...other });
@@ -138,8 +138,7 @@ test('Postgres: limpeza dos dados antigos', {
     ['par desfeito, a do outro acabou há 11 meses', { ago: '11 months' }, 'ended']
   ]) {
     const [mine, theirs] = await rival(other, status);
-    cases[`Rival, ${name}: a minha`] = [mine, { ...EMPTY, par: true }];
-    // Meu contato na missão do outro espera a missão dele.
+    cases[`Rival, ${name}: a minha`] = [mine, { ...EMPTY, dono: true, par: true }];
     cases[`Rival, ${name}: a dele`] = [theirs, R_FULL];
   }
   const [bothA, bothB] = await rival({});
@@ -179,6 +178,17 @@ test('Postgres: limpeza dos dados antigos', {
       const r = await marks(id);
       assert.ok(r.plano && r.quando && r.dono && r.notas >= 2 && r.limites >= 1, name);
     }
+  });
+
+  await t.test('desligada: nada sai do banco', async () => {
+    const before = await everything();
+    for (const value of [undefined, '', 'true', 'off']) {
+      if (value === undefined) delete process.env.OLD_DATA_CLEANUP;
+      else process.env.OLD_DATA_CLEANUP = value;
+      await runMissionContextSweep();
+      assert.deepEqual(await everything(), before, String(value));
+    }
+    process.env.OLD_DATA_CLEANUP = 'on';
   });
 
   await t.test('nada além dos campos muda: ranking, título, moedas, sequência, check-ins e mensagens', async () => {

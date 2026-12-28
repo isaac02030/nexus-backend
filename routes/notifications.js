@@ -33,7 +33,7 @@ const {
 const { missionDayContextFor, splitDoneDays } = require('../lib/mission-days');
 const { allowedSqlFor, remindersAllowedSql } = require('../lib/notification-preferences');
 const { sweepMissionContexts } = require('../lib/mission-context-cleanup');
-const { sweepOldData } = require('../lib/old-data-cleanup');
+const { cleanupStatus, sweepOldData } = require('../lib/old-data-cleanup');
 const { avisosEmSilencio } = require('../lib/reminder-pause');
 const { sweepFeedback } = require('./feedback');
 
@@ -491,6 +491,7 @@ function startReminderScheduler() {
   reminderTimers.push(setInterval(runReminderSweep, 15 * 60 * 1000));
   // Mesma rotina, outro trabalho: apaga o contexto de missões terminadas
   // (decisão de 01/12; lib/mission-context-cleanup). De hora em hora.
+  console.log(cleanupStatus());
   reminderTimers.push(setTimeout(runMissionContextSweep, 30000));
   reminderTimers.push(setInterval(runMissionContextSweep, 60 * 60 * 1000));
 }
@@ -505,7 +506,7 @@ async function runMissionContextSweep() {
     // então a limpeza também corre de hora em hora, sem depender de envios.
     await sweepFeedback(db);
     // ⚠️ Sem volta: textos de missões terminadas há 12 meses e avisos com mais
-    // de 90 dias (lib/old-data-cleanup.js).
+    // de 90 dias (lib/old-data-cleanup.js). Só com OLD_DATA_CLEANUP=on.
     await sweepOldData(db);
   } catch (err) {
     console.error('Erro na limpeza do contexto das missões:', err && err.code ? err.code : 'erro');

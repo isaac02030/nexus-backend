@@ -276,7 +276,7 @@ test('Postgres: fila de denúncias da equipe', {
   assert.equal(lista[0].hidden, false);
 
   // Sem a migração 018: 503 calmo nas três rotas; os posts seguem funcionando.
-  await q('DROP TABLE community_comment_supports, community_comment_reports, community_comments');
+  await q('DROP TABLE community_comment_supports, community_comment_reports, community_comments CASCADE');
   for (const [m, p] of rotas) assert.equal((await call(m, p, 1)).status, 503, `${m} ${p}`);
   assert.equal((await call('GET', '/admin/hidden-posts', 1)).status, 200);
 });

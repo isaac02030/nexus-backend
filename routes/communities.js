@@ -1636,7 +1636,7 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
     }
 
     await client.query('COMMIT');
-    noticeReportAfterResponse();
+    noticeReportAfterResponse(reason);
 
     if (crisisLevel) {
       return res.status(201).json({
@@ -1997,7 +1997,7 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
     }
 
     await client.query('COMMIT');
-    noticeReportAfterResponse();
+    noticeReportAfterResponse(reason);
 
     if (crisisLevel) {
       return res.status(201).json({

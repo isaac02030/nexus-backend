@@ -300,6 +300,16 @@ test('Postgres: agir nas denúncias do chat', {
   responder = async () => ({ ok: true, status: 200 });
   for (const [nome, p] of lugares) assert.equal((await call('POST', p, BIA, corpo)).status, 201, nome);
   await chegar(1);
+  // Uma comum em cada lugar não cala a perigosa seguinte, venha de onde vier.
+  for (const [nome, p] of lugares) {
+    await limpar();
+    const outro = lugares.find(([x]) => x !== nome)[1];
+    assert.equal((await call('POST', outro, BIA, corpo)).status, 201);
+    await chegar(1);
+    assert.equal((await call('POST', p, BIA, { reason: 'perigoso' })).status, 201, nome);
+    await chegar(2);
+    assert.deepEqual(emails[1], emails[0], nome);
+  }
   // O envio falha: a denúncia fica gravada.
   await limpar();
   responder = async () => { throw new TypeError('fetch failed'); };

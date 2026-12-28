@@ -13,6 +13,7 @@ const { avatarSql, cleanAvatar, parseAvatarBody } = require('../lib/avatars');
 const PAUSA_UNAVAILABLE_MESSAGE = 'Ainda não dá para pausar os avisos. Tente de novo mais tarde.';
 const { checkAdult } = require('../lib/adult-age');
 const { ACCOUNT_DELETION_LOCK_SQL, ACCOUNT_DELETION_TIMEOUT_SQL, deleteAccountData } = require('../lib/account-deletion');
+const { saveAcceptanceProof } = require('../lib/acceptance-proof');
 const { isAdmin } = require('../lib/admin');
 const { denySuspended, suspendedSql, suspendedBody } = require('../lib/suspension');
 const { recordLogin } = require('../lib/last-login');
@@ -1003,6 +1004,8 @@ router.delete('/me', auth, async (req, res) => {
       return res.status(403).json({ error: ACCOUNT_DELETE_WRONG_PASSWORD_MESSAGE, code: 'wrong_password' });
     }
 
+    // Antes de apagar: depois não há mais e-mail nem aceite. Nunca impede.
+    await saveAcceptanceProof(client, userId);
     await deleteAccountData(client, userId);
     await client.query('COMMIT');
     clearAttempts(userId);

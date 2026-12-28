@@ -63,6 +63,7 @@ jobs:
             fi
             echo "$variavel=$base/$banco" >> "$GITHUB_ENV"
           done <<'LISTA'
+          ACCEPTANCE_PROOF_TEST_DATABASE_URL nexus_acceptance_proof_test
           ACCOUNT_DELETION_TEST_DATABASE_URL nexus_account_deletion_test
           ALIGN_TEST_DATABASE_URL postgres
           CANTINHO_TEST_DATABASE_URL nexus_cantinho_test

@@ -1,8 +1,11 @@
 // ============================================
-// NEXUS — Denunciar maratona e comunidade criada (migração 035)
+// NEXUS — Denunciar maratona, comunidade criada e pessoa (migração 035)
 //
 // POST /api/content-reports                       { kind, id, reason, details? }
 //      kind: 'community' | 'community_mission'
+//      kind: 'person' + { from, id, community? }: a pessoa se acha pelo lugar
+//      em que apareceu (lib/reported-person.js), nunca por um número dela
+// POST /api/content-reports/block                 { from, id, community? }
 // GET  /api/content-reports/admin                 fila da equipe
 // POST /api/content-reports/admin/:kind/:id/hide     esconde
 // POST /api/content-reports/admin/:kind/:id/restore  volta a aparecer; se está
@@ -13,6 +16,9 @@
 // pessoas que participam da área ou com 1 «perigoso» dentro da cota. A mais:
 // no máximo REPORTS_PER_DAY por pessoa em 24 horas.
 // Não se denuncia o que é do Nexus nem o que a própria pessoa criou.
+// Pessoa NUNCA se esconde nem se suspende sozinha: só a equipe decide. Na fila
+// ela é o nome público e o número da denúncia mais antiga; só tem «restore»
+// (ignorar) e suspender.
 //
 // A fila mostra o texto denunciado, os motivos e as observações. Nunca quem
 // criou nem quem denunciou. Suspender a partir do item: routes/suspensions.js.
@@ -32,6 +38,8 @@ const { NOTE_MAX_CHARS, noteLength, tooLongToFilter } = require('../lib/note-lim
 const { URGENT_REASON, FAST_TRACK_PER_DAY, isValidReason, shouldHide } = require('../lib/post-reports');
 const { countingReportRows, reporterParticipates } = require('../lib/community-participation');
 const { isOfficial } = require('../lib/hidden-content');
+const { resolvePerson } = require('../lib/reported-person');
+const { blockAuthor, blockFailed } = require('../lib/community-blocks');
 const { noticeReportAfterResponse } = require('../lib/report-notice');
 
 const router = express.Router();
@@ -52,6 +60,8 @@ const MSG = {
   notFound: 'Não encontramos o que você quer denunciar. Pode ter sido removido.',
   own: 'Você não pode denunciar o que você mesmo criou.',
   official: 'Isto é do próprio Nexus. Se algo está errado, conte para a gente em Ajustes, Opinião.',
+  officialBlock: 'Isto é do próprio Nexus. Não há quem bloquear.',
+  ownPerson: 'Você não pode denunciar a si mesmo.',
   duplicate: 'Você já denunciou isto. Uma denúncia por pessoa já basta, obrigado.',
   limit: `Você já enviou ${REPORTS_PER_DAY} denúncias nas últimas 24 horas. Tente de novo mais tarde.`,
   modUnavailable: 'Esta fila ainda não está disponível: falta aplicar a migração 035.',
@@ -133,10 +143,31 @@ async function queue(kind) {
   return result.rows.map((row) => ({ kind, ...row }));
 }
 
+async function peopleQueue() {
+  const result = await db.query(
+    `SELECT MIN(r.id)::int AS id, u.username, false AS hidden,
+            json_agg(json_build_object('reason', r.reason, 'details', r.details, 'created_at', r.created_at)
+              ORDER BY r.created_at) AS reports,
+            COUNT(*)::int AS report_count,
+            CASE WHEN bool_or(r.reason = $1) THEN 'alta' ELSE 'normal' END AS priority
+     FROM content_reports r JOIN users u ON u.id = r.reported_user_id
+     WHERE r.resolved_at IS NULL
+     GROUP BY u.id
+     ORDER BY bool_or(r.reason = $1) DESC, MIN(r.created_at), MIN(r.id)
+     LIMIT 100`,
+    [URGENT_REASON]
+  );
+  return result.rows.map((row) => ({ kind: 'person', ...row }));
+}
+
 router.get('/admin', auth, async (req, res) => {
   if (!ensureAdmin(req, res)) return;
   try {
-    res.json({ communities: await queue('community'), community_missions: await queue('community_mission') });
+    res.json({
+      communities: await queue('community'),
+      community_missions: await queue('community_mission'),
+      people: await peopleQueue()
+    });
   } catch (err) {
     modFail(res, err);
   }
@@ -147,12 +178,26 @@ router.get('/admin', auth, async (req, res) => {
 router.post('/admin/:kind/:id/:action', auth, async (req, res) => {
   if (!ensureAdmin(req, res)) return;
   const kind = kindOf(req.params.kind);
+  const person = req.params.kind === 'person' && req.params.action === 'restore';
   const id = parseId(req.params.id);
-  if (!kind || !id || !['hide', 'restore'].includes(req.params.action)) return res.status(404).json({ error: MSG.modNotFound });
+  if (!(kind || person) || !id || !['hide', 'restore'].includes(req.params.action)) return res.status(404).json({ error: MSG.modNotFound });
   const seen = Number.isInteger(req.body?.seen_reports) && req.body.seen_reports >= 0 ? req.body.seen_reports : null;
   const hide = req.params.action === 'hide';
   try {
     const out = await inTransaction(async (client) => {
+      if (person) {
+        // Nada para esconder nem travar: só as denúncias lidas aqui se resolvem,
+        // e uma que chegue agora continua na fila.
+        const pending = (await client.query(
+          `SELECT id FROM content_reports
+           WHERE resolved_at IS NULL AND reported_user_id = (SELECT reported_user_id FROM content_reports WHERE id = $1)`, [id]
+        )).rows.map((r) => r.id);
+        if (!pending.length || (seen !== null && pending.length > seen)) {
+          return { undo: true, status: 409, body: { error: MSG.modNothing } };
+        }
+        await client.query('UPDATE content_reports SET resolved_at = NOW() WHERE id = ANY($1::int[])', [pending]);
+        return { status: 200, body: { restored: true, id } };
+      }
       const item = (await client.query(`SELECT hidden_at FROM ${kind.table} WHERE id = $1 FOR NO KEY UPDATE`, [id])).rows[0];
       if (!item) return { undo: true, status: 404, body: { error: MSG.modNotFound } };
       const pending = (await client.query(
@@ -194,14 +239,15 @@ router.post('/', auth, async (req, res) => {
     });
   };
 
-  const kind = kindOf(kindName);
+  const person = kindName === 'person';
+  const kind = person ? { column: 'reported_user_id' } : kindOf(kindName);
   if (!kind) return answer(400, { error: MSG.kind, code: 'invalid_kind' });
   if (!isValidReason(reason)) return answer(400, { error: MSG.reason, code: 'invalid_reason' });
   if (details != null && typeof details !== 'string') return answer(400, { error: MSG.notText });
   const text = crisisLevel ? '' : (details || '').trim();
   if (noteLength(text) > NOTE_MAX_CHARS) return answer(400, { error: MSG.tooLong });
-  const id = parseId(rawId);
-  if (!id) return answer(404, { error: MSG.notFound });
+  const id = person ? null : parseId(rawId);
+  if (!person && !id) return answer(404, { error: MSG.notFound });
 
   try {
     const out = await inTransaction(async (client) => {
@@ -209,12 +255,15 @@ router.post('/', auth, async (req, res) => {
       const me = await client.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [userId]);
       // A conta foi excluída enquanto este pedido esperava.
       if (!me.rows[0]) return refuse(404, { error: MSG.notFound });
-      const item = (await client.query(kind.find, [id])).rows[0];
+      const item = person
+        ? await resolvePerson(client, userId, req.body)
+        : (await client.query(kind.find, [id])).rows[0];
       if (!item) return refuse(404, { error: MSG.notFound });
       if (item.created_by != null && Number(item.created_by) === userId) return refuse(400, { error: MSG.own, code: 'own_content' });
+      if (person && item.id === userId) return refuse(400, { error: MSG.ownPerson, code: 'own_content' });
       if (isOfficial(item)) return refuse(400, { error: MSG.official, code: 'official' });
 
-      const participates = await reporterParticipates(userId, item, client);
+      const participates = !person && await reporterParticipates(userId, item, client);
       const inserted = await client.query(
         `INSERT INTO content_reports (${kind.column}, reporter_id, reason, details, fast_track, created_at)
          SELECT $1, $2, $3::varchar, $4, $3::varchar = $5 AND $6 AND (
@@ -222,7 +271,7 @@ router.post('/', auth, async (req, res) => {
            WHERE reporter_id = $2 AND fast_track AND created_at > NOW() - INTERVAL '24 hours'
          ) < $7, clock_timestamp()
          ON CONFLICT DO NOTHING`,
-        [id, userId, reason, text || null, URGENT_REASON, participates, FAST_TRACK_PER_DAY]
+        [item.id, userId, reason, text || null, URGENT_REASON, participates, FAST_TRACK_PER_DAY]
       );
       if (inserted.rowCount !== 1) return refuse(409, { error: MSG.duplicate, already_reported: true });
       const today = await client.query(
@@ -232,7 +281,7 @@ router.post('/', auth, async (req, res) => {
       );
       if (today.rows[0].total > REPORTS_PER_DAY) return refuse(429, { error: MSG.limit, code: 'report_limit' });
 
-      if (!item.hidden_at) {
+      if (!person && !item.hidden_at) {
         const rows = (await client.query(
           `SELECT reporter_id, reason, fast_track, 1 AS total FROM content_reports
            WHERE ${kind.column} = $1 AND resolved_at IS NULL`,
@@ -248,8 +297,22 @@ router.post('/', auth, async (req, res) => {
     return answer(out.status, out.body);
   } catch (err) {
     // Sem log: nada do pedido vai para o console.
+    // A pessoa denunciada excluiu a conta enquanto este pedido esperava.
+    if (err && err.code === '23503') return answer(404, { error: MSG.notFound });
     if (isMissingSchema(err)) return answer(503, { error: MSG.unavailable, code: 'unavailable' });
     return answer(500, { error: MSG.error });
+  }
+});
+
+// Bloquear por onde a pessoa apareceu: ranking, post, comentário, ou o que ela
+// criou. As mesmas regras e frases do bloqueio em posts. Não precisa da 035.
+router.post('/block', auth, async (req, res) => {
+  try {
+    const found = await resolvePerson(db, Number(req.user.userId), req.body || {});
+    if (found && isOfficial(found)) return res.status(400).json({ error: MSG.officialBlock, code: 'official' });
+    return await blockAuthor(req, res, found ? found.id : null);
+  } catch (err) {
+    return blockFailed(res, err);
   }
 });
 

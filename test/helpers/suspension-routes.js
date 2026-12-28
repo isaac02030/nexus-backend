@@ -44,7 +44,7 @@ const ALLOWED = [
   'POST /api/communities/:slug/posts/:postId/report', 'POST /api/communities/:slug/posts/:postId/comments/:commentId/report',
   'POST /api/communities/:slug/posts/:postId/block', 'POST /api/communities/:slug/posts/:postId/comments/:commentId/block',
   'POST /api/messages/:missionId/block', 'POST /api/messages/:messageId/report', 'DELETE /api/users/me/blocks/:blockId',
-  'POST /api/content-reports/',
+  'POST /api/content-reports/', 'POST /api/content-reports/block',
   // conta, avisos e consentimentos
   'POST /api/users/register', 'POST /api/users/login', 'DELETE /api/users/me', 'PUT /api/users/me/reminder',
   'POST /api/users/me/reminders/pause', 'DELETE /api/users/me/reminders/pause', 'POST /api/users/me/legal-acceptance',

@@ -131,7 +131,7 @@ test('Postgres: denunciar maratona e comunidade', {
   // ---------- Negados ----------
   assert.equal((await report(null, 'community', turma)).status, 401);
   assert.equal((await report(K, 'community', turma)).body.code, 'adult_confirmation_required');
-  for (const kind of ['person', 'post', '__proto__', 'constructor', 7, undefined]) assert.equal((await report(A, kind, turma)).status, 400);
+  for (const kind of ['post', '__proto__', 'constructor', 7, undefined]) assert.equal((await report(A, kind, turma)).status, 400);
   for (const id of [0, -1, 'x', 999999, 1.5, 99999999999, null]) assert.equal((await report(A, 'community', id)).status, 404);
   assert.equal((await report(A, 'community', turma, { reason: 'feio' })).status, 400);
   assert.equal((await report(A, 'community', turma, { details: 7 })).status, 400);
@@ -196,7 +196,7 @@ test('Postgres: denunciar maratona e comunidade', {
     assert.equal((await act(kind, id, 'restore', { seen_reports: 3 })).status, 409);
     assert.equal((await act(kind, id, 'restore', { seen_reports: 4 })).body.restored, true);
     assert.equal(await hidden(), false);
-    assert.deepEqual(await fila(), { communities: [], community_missions: [] });
+    assert.deepEqual(await fila(), { communities: [], community_missions: [], people: [] });
     assert.equal((await report(A, kind, id)).status, 409, 'uma por pessoa, mesmo depois');
     await reset();
     // Uma «perigoso» de quem participa esconde; ignorar uma visível; esconder pela equipe.

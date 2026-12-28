@@ -21,7 +21,8 @@ const {
 } = require('../lib/community-access');
 const { MERIT_RULE, meritCountSql, meritConditionSql, titleFor, nextTitle } = require('../lib/merit');
 const { ownOrDuoMissionSql } = require('../lib/mission-participation');
-const { andNotBlocked, blockedEitherWay, activePairBetween } = require('../lib/community-blocks');
+const { andNotBlocked, andCreatorNotBlocked, blockedEitherWay, blockAuthor, blockFailed, BLOCK_NOT_FOUND_MESSAGE } = require('../lib/community-blocks');
+const { rankingRef } = require('../lib/reported-person');
 const { avatarSql, cleanAvatar } = require('../lib/avatars');
 const { hiddenSql, publicCommunity, hiddenCommunityGate } = require('../lib/hidden-content');
 const { denySuspended, suspendedSql } = require('../lib/suspension');
@@ -50,12 +51,6 @@ const router   = express.Router();
 // somando todas as comunidades.
 const POST_MAX_CHARS = NOTE_MAX_CHARS;
 // Bloquear pessoa (PR 0, 22/12). Resposta neutra: não diz se já havia bloqueio.
-const BLOCK_DONE_MESSAGE = 'Pronto. Você não vai mais ver o que essa pessoa publica, e ela não vai ver o que você publica. Para desfazer, vá em Ajustes, Pessoas bloqueadas.';
-const BLOCK_OWN_MESSAGE = 'Este conteúdo é seu. Não dá para bloquear a si mesmo.';
-const BLOCK_NOT_FOUND_MESSAGE = 'Não encontramos este conteúdo. Ele pode ter sido removido.';
-const BLOCK_ACTIVE_PAIR_MESSAGE = 'Vocês estão numa missão juntos. Para bloquear, use “Bloquear” no chat da missão: isso encerra a dupla e o outro lado fica sabendo que acabou.';
-const BLOCK_UNAVAILABLE_MESSAGE = 'Ainda não dá para bloquear pessoas. Tente de novo mais tarde.';
-const BLOCK_ERROR_MESSAGE = 'Não foi possível bloquear agora. Tente de novo daqui a pouco.';
 const POSTS_PER_DAY = 3;
 
 const POST_CRISIS_MESSAGE = 'Seu post não foi publicado. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.';
@@ -600,7 +595,8 @@ router.get('/', auth, async (req, res) => {
        FROM communities c
        LEFT JOIN community_members cm
          ON cm.community_id = c.id AND cm.user_id = $1
-       WHERE NOT ${hiddenSql('c')} OR cm.user_id IS NOT NULL OR c.created_by = $1
+       WHERE (NOT ${hiddenSql('c')} OR cm.user_id IS NOT NULL OR c.created_by = $1)
+         ${await andCreatorNotBlocked(db, 'c.created_by', '$1')}
        ORDER BY c.is_default DESC, c.member_count DESC`,
       [userId]
     );
@@ -627,6 +623,7 @@ router.get('/suggest/:category', auth, async (req, res) => {
          ON cm.community_id = c.id AND cm.user_id = $1
        WHERE c.category = $2
          AND NOT ${hiddenSql('c')}
+         ${await andCreatorNotBlocked(db, 'c.created_by', '$1')}
        ORDER BY c.member_count DESC
        LIMIT 3`,
       [req.user.userId, req.params.category]
@@ -706,6 +703,7 @@ router.get('/smart-suggest/:missionId', auth, async (req, res) => {
        LEFT JOIN community_members cm ON cm.community_id = c.id AND cm.user_id = $1
        WHERE c.category = $2
          AND NOT ${hiddenSql('c')}
+         ${await andCreatorNotBlocked(db, 'c.created_by', '$1')}
        ORDER BY c.member_count DESC LIMIT 1`,
       [userId, mission.category]
     );
@@ -782,7 +780,8 @@ router.get('/recommended/:missionId', auth, async (req, res) => {
        LEFT JOIN community_members cm
          ON cm.community_id = c.id AND cm.user_id = $1
        WHERE c.area = $2
-         AND NOT ${hiddenSql('c')}`,
+         AND NOT ${hiddenSql('c')}
+         ${await andCreatorNotBlocked(db, 'c.created_by', '$1')}`,
       [userId, mission.area]
     );
     res.json({
@@ -803,8 +802,9 @@ router.get('/recommended/:missionId', auth, async (req, res) => {
 //                                      perfil dos outros)
 // GET /api/communities/:slug/ranking → os 3 primeiros + a minha posição
 // Contam só as missões pessoais de 30 dias concluídas (lib/merit.js).
-// O ranking mostra só apelido, título, missões e dias na comunidade; nunca
-// id, e-mail ou outra coisa. Quem não é membro, ou não tem missão que
+// O ranking mostra só apelido, título, missões e dias na comunidade, e um
+// código para denunciar ou bloquear (lib/reported-person.js); nunca id, e-mail
+// ou outra coisa. Quem não é membro, ou não tem missão que
 // conta, não entra.
 // ============================================
 router.get('/merit/me', auth, async (req, res) => {
@@ -856,7 +856,7 @@ async function communityRanking(communityId, userId) {
        FROM members
        WHERE missions > 0
      )
-     SELECT position::int AS position, username, avatar, missions,
+     SELECT position::int AS position, member_id, username, avatar, missions,
             FLOOR(EXTRACT(EPOCH FROM (NOW()::timestamp - joined_at)) / 86400)::int AS days_in_community,
             (user_id = $2) AS is_me
      FROM ordered
@@ -871,7 +871,9 @@ async function communityRanking(communityId, userId) {
     title: titleFor(row.missions),
     missions: Number(row.missions) || 0,
     days_in_community: Math.max(0, Number(row.days_in_community) || 0),
-    is_me: row.is_me === true
+    is_me: row.is_me === true,
+    // Para denunciar ou bloquear (POST /api/content-reports, from: 'ranking').
+    ...(row.is_me === true ? {} : { person_ref: rankingRef(userId, row.member_id) })
   }));
   return {
     top: rows.filter((row) => row.position <= RANKING_TOP),
@@ -2129,28 +2131,6 @@ router.delete('/:slug/posts/:postId/comments/:commentId/support', auth, async (r
 // manda ao «Bloquear» do chat, que encerra o par às claras. Desbloquear:
 // GET/DELETE /api/users/me/blocks (Ajustes). Antes da 011: 503 calmo.
 // ============================================
-async function blockAuthor(req, res, authorId) {
-  const userId = Number(req.user.userId);
-  if (authorId == null) return res.status(404).json({ error: BLOCK_NOT_FOUND_MESSAGE, code: 'not_found' });
-  if (Number(authorId) === userId) return res.status(400).json({ error: BLOCK_OWN_MESSAGE, code: 'own_content' });
-  if (await activePairBetween(db, userId, authorId)) {
-    return res.status(409).json({ error: BLOCK_ACTIVE_PAIR_MESSAGE, code: 'active_pair' });
-  }
-  await db.query(
-    `INSERT INTO user_blocks (blocker_id, blocked_id)
-     VALUES ($1, $2)
-     ON CONFLICT (blocker_id, blocked_id) DO NOTHING`,
-    [userId, Number(authorId)]
-  );
-  return res.json({ blocked: true, message: BLOCK_DONE_MESSAGE });
-}
-
-function blockFailed(res, err) {
-  // Sem log: nada do pedido vai para o console.
-  if (isMissingSchema(err)) return res.status(503).json({ error: BLOCK_UNAVAILABLE_MESSAGE, code: 'unavailable' });
-  return res.status(500).json({ error: BLOCK_ERROR_MESSAGE });
-}
-
 router.post('/:slug/posts/:postId/block', auth, async (req, res) => {
   const postId = parsePostId(req.params.postId);
   if (!postId) return res.status(404).json({ error: BLOCK_NOT_FOUND_MESSAGE, code: 'not_found' });

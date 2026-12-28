@@ -3,7 +3,7 @@
 //
 // POST   /api/users/admin/suspensions             { kind, id }
 //        kind: 'post' | 'comment' | 'community' | 'community_mission' (id do
-//        conteúdo) | 'message_report' (id da denúncia, como na fila do chat).
+//        conteúdo) | 'message_report' | 'person' (id da denúncia, como na fila).
 //        Só vale para item denunciado.
 //        O servidor acha quem escreveu. NÃO apaga o item: para «apagar e
 //        suspender», suspenda primeiro e apague depois (apagado, não há autor).
@@ -12,7 +12,7 @@
 //
 // Nenhuma resposta leva nome, e-mail nem número de pessoa: só o código da
 // suspensão (lib/suspension.js), que a pessoa suspensa também vê.
-// Antes da 034 (ou da 035, para comunidade e maratona): 503. Nada do pedido vai para log.
+// Antes da 034 (ou da 035, para comunidade, maratona e pessoa): 503. Nada do pedido vai para log.
 // ============================================
 
 const express = require('express');
@@ -48,6 +48,7 @@ const AUTHOR_SQL = {
   community_mission: queuedContent('community_missions', 'community_mission_id'),
   post: queued('community_posts', 'community_post_reports', 'post_id'),
   comment: queued('community_comments', 'community_comment_reports', 'comment_id'),
+  person: 'SELECT reported_user_id AS author_id FROM content_reports WHERE id = $1 AND resolved_at IS NULL',
   message_report: `
     SELECT m.sender_id AS author_id FROM message_reports r
     JOIN messages m ON m.id = r.message_id WHERE r.id = $1`

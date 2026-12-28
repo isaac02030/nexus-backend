@@ -34,6 +34,7 @@ const { isReadOnlyCommunity, READ_ONLY_MESSAGE } = require('../lib/community-acc
 const { participationOf, participationLockedBody } = require('../lib/community-participation');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { awardDayCoin } = require('../lib/coins');
+const { andCreatorNotBlocked } = require('../lib/community-blocks');
 const { denySuspended } = require('../lib/suspension');
 const { HIDDEN_MARATHON_MESSAGE, hiddenSql, isOfficial, hiddenCommunityGate } = require('../lib/hidden-content');
 const router   = express.Router();
@@ -214,6 +215,7 @@ router.get('/:slug', auth, async (req, res) => {
            SELECT 1 FROM community_mission_participants p3
            WHERE p3.community_mission_id = cm.id AND p3.user_id = $2
          ))
+         ${await andCreatorNotBlocked(db, 'cm.created_by', '$2')}
        ORDER BY cm.start_day ASC, cm.id ASC`,
       [community.id, userId]
     );

@@ -470,7 +470,7 @@ router.post('/:messageId/report', auth, async (req, res) => {
       return refuse(409, { error: MREPORT_DUPLICATE_MESSAGE, already_reported: true });
     }
     await client.query('COMMIT');
-    noticeReportAfterResponse();
+    noticeReportAfterResponse(reason);
 
     if (crisisLevel) {
       return res.status(201).json({

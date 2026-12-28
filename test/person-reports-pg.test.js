@@ -169,7 +169,9 @@ test('Postgres: denunciar e bloquear pessoa', {
   assert.equal((await restore(item.id, { seen_reports: 2 })).status, 409);
   assert.equal((await call('POST', `/content-reports/admin/person/${item.id}/hide`, 1)).status, 404, 'pessoa não se esconde');
   // Suspender pelo item, com o mesmo código de sempre; depois resolver.
-  const s = await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: item.id, rule: 1 });
+  const nova = await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: item.id, rule: 1, seen_reports: 2 });
+  assert.deepEqual([nova.status, (await q('SELECT id FROM users WHERE suspended_at IS NOT NULL')).length], [409, 0], 'chegou uma que a equipe não leu');
+  const s = await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: item.id, rule: 1, seen_reports: 3 });
   assert.equal(s.status, 200);
   assert.deepEqual((await q('SELECT id FROM users WHERE suspended_at IS NOT NULL')).map((u) => u.id), [P]);
   assert.equal((await call('GET', '/users/me', P)).body.user.suspension.reference, s.body.reference);
@@ -180,6 +182,9 @@ test('Postgres: denunciar e bloquear pessoa', {
   await q('DELETE FROM user_blocks');
   await q('DELETE FROM content_reports WHERE reporter_id = $1', [P]);
   await call('DELETE', `/users/admin/suspensions/${s.body.reference}`, 1);
+  // Suspender fecha as denúncias, como ignorar: a pessoa sai da fila.
+  assert.deepEqual(await people(), []);
+  await q('UPDATE content_reports SET resolved_at = NULL');
   assert.equal((await restore(item.id, { seen_reports: 3 })).body.restored, true);
   assert.deepEqual(await people(), []);
   assert.equal((await restore(item.id)).status, 409);

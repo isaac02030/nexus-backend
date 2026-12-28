@@ -6,6 +6,8 @@
 //        conteúdo) | 'message_report' | 'person' (id da denúncia, como na fila).
 //        rule: a regra quebrada, 1 a 4 (lib/moderation-decisions.js).
 //        Só vale para item denunciado.
+//        'person': fecha as denúncias daquela pessoa, que sai da fila. Com
+//        { seen_reports }, 409 se chegou outra depois que a lista abriu.
 //        O servidor acha quem escreveu. NÃO apaga o item: para «apagar e
 //        suspender», suspenda primeiro e apague depois (apagado, não há autor).
 // GET    /api/users/admin/suspensions             contas suspensas
@@ -22,7 +24,8 @@ const auth = require('../middleware/auth');
 const { ensureAdmin, isAdmin } = require('../lib/admin');
 const { suspensionReference } = require('../lib/suspension');
 const {
-  RULE_REQUIRED, DECISIONS_UNAVAILABLE, parseRule, decisionsReady, teamTransaction, recordDecision, revertSuspension
+  RULE_REQUIRED, DECISIONS_UNAVAILABLE, parseRule, decisionsReady, teamTransaction, recordDecision, revertSuspension,
+  recordPersonReviewed, OPEN_PERSON_REPORTS_SQL
 } = require('../lib/moderation-decisions');
 
 const router = express.Router();
@@ -30,6 +33,7 @@ const router = express.Router();
 const MSG = {
   invalid: 'Escolha um item da lista de denúncias.',
   notFound: 'Este item não está mais na lista de denúncias. Abra a lista de novo.',
+  newReport: 'Chegou uma denúncia nova desta pessoa. Abra a lista de novo.',
   admin: 'A conta da equipe não pode ser suspensa.',
   referenceNotFound: 'Não há conta suspensa com este código. Abra a lista de novo.',
   unavailable: 'Suspender ainda não está disponível: falta aplicar a migração 034 ou a 035.',
@@ -99,6 +103,15 @@ router.post('/', auth, async (req, res) => {
           userId: authorId, measure: 'suspended', rule, fromReport: true,
           kind: { message_report: 'message', person: 'account' }[kind] || kind, itemId: found.item_id, itemDate: found.item_date
         });
+      }
+      if (kind === 'person') {
+        // Fecha como o ignorar: com a denúncia aberta, denunciar de novo daria
+        // «você já denunciou», e isso contaria que houve suspensão.
+        const reports = (await client.query(OPEN_PERSON_REPORTS_SQL, [id])).rows.map((r) => r.id);
+        const seen = req.body.seen_reports;
+        if (Number.isInteger(seen) && reports.length > seen) return refuse(409, { error: MSG.newReport });
+        await recordPersonReviewed(client, reports);
+        await client.query('UPDATE content_reports SET resolved_at = NOW() WHERE id = ANY($1::int[])', [reports]);
       }
       return {
         status: 200,

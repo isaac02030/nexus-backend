@@ -161,7 +161,7 @@ test('Postgres: motivo das decisões e resultado das denúncias', {
     assert.equal(rest.length, 0);
     assert.deepEqual(Object.keys(d), ['id', 'measure', 'item', 'rule', 'rule_text', 'with_post', 'from_report', 'automatic', 'decided_at', 'reverted_at']);
     assert.deepEqual([d.measure, d.item.kind, d.rule, d.rule_text, d.with_post, d.from_report, d.automatic, d.reverted_at],
-      [hides ? 'hidden' : 'deleted', kind, 2, 'Proibido ofender, ameaçar, assediar, discriminar ou expor alguém.', false, kind === 'message' ? null : true, false, null]);
+      [hides ? 'hidden' : 'deleted', kind, 2, 'É proibido ofender, ameaçar, perseguir, discriminar ou expor alguém.', false, kind === 'message' ? null : true, false, null]);
     assert.ok(d.item.created_at);
     assert.deepEqual((await results(A)).map((r) => [Object.keys(r).join(), r.kind, r.outcome]), [['id,kind,outcome,reported_at,decided_at', kind, 'removed']]);
     // Só as próprias.
@@ -253,15 +253,64 @@ test('Postgres: motivo das decisões e resultado das denúncias', {
   await report(A, 'message', falada);
   assert.equal((await suspend('message_report', await chatReport(falada), 2)).status, 200);
   [d] = await mine(P);
-  assert.deepEqual([d.item, d.from_report, d.rule], [null, true, 2]);
+  assert.deepEqual([d.item, d.from_report, d.rule], [null, null, 2]);
+  const pelaConversa = Object.keys(d).map((k) => [k, d[k] === null]);
   await reset();
-  // Pessoa: suspender ou ignorar, quem denunciou não recebe resultado nenhum.
-  for (const suspendeu of [true, false]) {
-    await call('POST', '/content-reports', A, { kind: 'person', from: 'post', id: doPost, reason: 'ofensa' });
-    const id = (await q('SELECT id FROM content_reports'))[0].id;
-    if (suspendeu) assert.equal((await suspend('person', id, 2)).status, 200);
-    assert.equal((await call('POST', `/content-reports/admin/person/${id}/restore`, 1)).status, 200);
-    assert.deepEqual([await results(A), (await mine(P)).map((x) => [x.measure, x.item])], [[], suspendeu ? [['suspended', null]] : []]);
+  // Pessoa: suspender ou ignorar, com ou sem bloqueio, quem denunciou vê o mesmo.
+  const vistos = [];
+  for (const acao of ['suspender', 'ignorar']) {
+    for (const bloqueio of [null, [P, A], [A, P]]) {
+      const denunciar = () => call('POST', '/content-reports', A, { kind: 'person', from: 'post', id: doPost, reason: 'ofensa' });
+      assert.equal((await denunciar()).status, 201);
+      await call('POST', '/content-reports', B, { kind: 'person', from: 'post', id: doPost, reason: 'spam' });
+      if (bloqueio) await q('INSERT INTO user_blocks (blocker_id, blocked_id) VALUES ($1, $2)', bloqueio);
+      const id = (await q('SELECT MIN(id) id FROM content_reports'))[0].id;
+      const r = acao === 'suspender' ? await suspend('person', id, 2) : await call('POST', `/content-reports/admin/person/${id}/restore`, 1);
+      assert.equal(r.status, 200);
+      const dia = (await q(`SELECT to_char(NOW() AT TIME ZONE 'Europe/Lisbon', 'YYYY-MM-DD') d`))[0].d;
+      const saw = await results(A);
+      assert.deepEqual(saw.map(({ id: _, reported_at: __, ...x }) => x), [{ kind: 'user', outcome: 'reviewed', decided_at: dia }]);
+      assert.deepEqual(Object.keys(saw[0]), ['id', 'kind', 'outcome', 'reported_at', 'decided_at']);
+      assert.equal((await results(B)).length, 1);
+      const deP = await mine(P);
+      assert.deepEqual(deP.map((x) => Object.keys(x).map((k) => [k, x[k] === null])), acao === 'suspender' ? [pelaConversa] : [], 'igual à que nasceu na conversa');
+      // Denunciar de novo responde igual; reverter ou ignorar depois não muda o resultado.
+      if (acao === 'suspender') {
+        assert.equal((await call('GET', '/content-reports/admin', 1)).body.people.length, 0);
+        assert.equal((await call('DELETE', `/users/admin/suspensions/${r.body.reference}`, 1)).status, 200);
+      }
+      assert.deepEqual(await results(A), saw);
+      const deNovo = await denunciar();
+      vistos.push([deNovo.status, deNovo.body]);
+      await reset();
+    }
+  }
+  assert.equal(new Set(vistos.map((v) => JSON.stringify(v))).size, 1);
+  assert.equal(vistos[0][0], 201);
+  // Já suspensa por outro item: a denúncia de pessoa fecha do mesmo jeito.
+  await report(A, 'post', doPost);
+  await suspend('post', doPost, 1);
+  await call('POST', '/content-reports', B, { kind: 'person', from: 'post', id: doPost, reason: 'ofensa' });
+  assert.equal((await suspend('person', (await q('SELECT id FROM content_reports'))[0].id, 2)).body.already, true);
+  assert.deepEqual([(await results(B)).map((r) => r.outcome), (await mine(P)).map((x) => x.rule)], [['reviewed'], [1]]);
+  await reset();
+  await assert.rejects(q(`INSERT INTO report_outcomes (reporter_id, item_kind, report_id, outcome, reported_at) VALUES ($1, 'user', 1, 'kept', NOW())`, [A]), { code: '23514' });
+
+  // ---------- A equipe confirma o que o automático escondeu ----------
+  for (const kind of ['community', 'community_mission']) {
+    const id = await make[kind]();
+    await report(A, kind, id, 'perigoso');
+    const [auto] = await mine(P);
+    assert.deepEqual([auto.rule, auto.automatic], [4, true]);
+    for (const rule of [3, 1]) { // a segunda vez não troca a regra da equipe
+      assert.equal((await remove(kind, id, rule)).status, 200);
+      assert.deepEqual(await mine(P), [{ ...auto, rule: 3, rule_text: 'É proibido conteúdo sexual, violento ou ilegal, spam e golpe.', automatic: false }]);
+    }
+    assert.deepEqual((await results(A)).map((r) => r.outcome), ['removed']);
+    // Escondido antes da 036, sem decisão guardada: confirmar grava a primeira.
+    await q('DELETE FROM moderation_decisions');
+    assert.equal((await remove(kind, id, 2)).status, 200);
+    assert.deepEqual((await mine(P)).map((x) => [x.rule, x.automatic]), [[2, false]]);
     await reset();
   }
 

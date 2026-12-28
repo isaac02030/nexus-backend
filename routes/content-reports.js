@@ -21,7 +21,8 @@
 // Não se denuncia o que é do Nexus nem o que a própria pessoa criou.
 // Pessoa NUNCA se esconde nem se suspende sozinha: só a equipe decide. Na fila
 // ela é o nome público e o número da denúncia mais antiga; só tem «restore»
-// (ignorar) e suspender. Depois de ignorada, a mesma conta pode denunciar a
+// (ignorar) e suspender; as duas fecham as denúncias e dão «reviewed» a quem
+// denunciou. Depois disso, a mesma conta pode denunciar a
 // mesma pessoa de novo. A denúncia guarda de onde a pessoa foi vista, e a fila
 // lê na hora o texto do post ou comentário de origem, ou o nome da comunidade ou
 // maratona, se ainda existe.
@@ -46,7 +47,7 @@ const { countingReportRows, reporterParticipates } = require('../lib/community-p
 const { isOfficial } = require('../lib/hidden-content');
 const {
   RULE_REQUIRED, DECISIONS_UNAVAILABLE, parseRule, decisionsReady, teamTransaction,
-  recordDecision, revertHide, recordAutomaticHide, recordOutcomes
+  revertHide, recordAutomaticHide, recordOutcomes, recordTeamHide, recordPersonReviewed, OPEN_PERSON_REPORTS_SQL
 } = require('../lib/moderation-decisions');
 const { resolvePerson } = require('../lib/reported-person');
 const { blockAuthor, blockFailed } = require('../lib/community-blocks');
@@ -206,14 +207,11 @@ router.post('/admin/:kind/:id/:action', auth, async (req, res) => {
       if (person) {
         // Nada para esconder nem travar: só as denúncias lidas aqui se resolvem,
         // e uma que chegue agora continua na fila.
-        const pending = (await client.query(
-          `SELECT id FROM content_reports
-           WHERE resolved_at IS NULL AND reported_user_id = (
-             SELECT reported_user_id FROM content_reports WHERE id = $1 AND resolved_at IS NULL)`, [id]
-        )).rows.map((r) => r.id);
+        const pending = (await client.query(OPEN_PERSON_REPORTS_SQL, [id])).rows.map((r) => r.id);
         if (!pending.length || (seen !== null && pending.length > seen)) {
           return { undo: true, status: 409, body: { error: MSG.modNothing } };
         }
+        if (await decisionsReady(client)) await recordPersonReviewed(client, pending);
         await client.query('UPDATE content_reports SET resolved_at = NOW() WHERE id = ANY($1::int[])', [pending]);
         return { status: 200, body: { restored: true, id } };
       }
@@ -228,13 +226,10 @@ router.post('/admin/:kind/:id/:action', auth, async (req, res) => {
       const recorded = await decisionsReady(client);
       if (hide) {
         if (!recorded) return { undo: true, status: 503, body: DECISIONS_UNAVAILABLE };
-        // Já escondido: continua valendo a primeira decisão.
-        const changed = await client.query(`UPDATE ${kind.table} SET hidden_at = NOW() WHERE id = $1 AND hidden_at IS NULL`, [id]);
-        if (changed.rowCount === 1) {
-          await recordDecision(client, {
-            userId: item.created_by, measure: 'hidden', kind: req.params.kind, itemId: id, itemDate: item.created_at, rule, fromReport: true
-          });
-        }
+        await client.query(`UPDATE ${kind.table} SET hidden_at = NOW() WHERE id = $1 AND hidden_at IS NULL`, [id]);
+        await recordTeamHide(client, {
+          userId: item.created_by, kind: req.params.kind, itemId: id, itemDate: item.created_at, rule, fromReport: true
+        }, !!item.hidden_at);
         await recordOutcomes(client, req.params.kind, 'removed', { itemId: id });
         return { status: 200, body: { hidden: true, id } };
       }

@@ -7,7 +7,8 @@
 -- moderation_decisions: o que foi feito com a conta ou com algo que a pessoa
 --   publicou, qual das 4 regras (lib/moderation-decisions.js) e se foi
 --   desfeito. NUNCA o texto, um nome, nem quem denunciou.
--- report_outcomes: o que quem denunciou pode saber, «removed» ou «kept». Fica
+-- report_outcomes: o que quem denunciou pode saber, «removed» ou «kept» (pessoa:
+--   sempre «reviewed»). Fica
 --   à parte de propósito: não aponta para o item nem para quem o escreveu.
 --
 -- Sem chave estrangeira para users, de propósito. Quem escreve trava a própria
@@ -69,12 +70,14 @@ CREATE TABLE IF NOT EXISTS report_outcomes (
   id SERIAL PRIMARY KEY,
   reporter_id INTEGER NOT NULL,
   item_kind VARCHAR(20) NOT NULL
-    CHECK (item_kind IN ('post', 'comment', 'message', 'community', 'community_mission')),
+    CHECK (item_kind IN ('post', 'comment', 'message', 'community', 'community_mission', 'user')),
   -- Número da denúncia (não do item): só para não repetir.
   report_id INTEGER NOT NULL,
-  outcome VARCHAR(10) NOT NULL CHECK (outcome IN ('removed', 'kept')),
+  outcome VARCHAR(10) NOT NULL CHECK (outcome IN ('removed', 'kept', 'reviewed')),
   reported_at TIMESTAMPTZ NOT NULL,
   decided_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  -- Pessoa: sempre «reviewed», para não dizer se houve suspensão.
+  CHECK ((item_kind = 'user') = (outcome = 'reviewed')),
   UNIQUE (item_kind, report_id)
 );
 CREATE INDEX IF NOT EXISTS idx_report_outcomes_reporter

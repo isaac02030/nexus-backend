@@ -75,6 +75,7 @@ jobs:
           MARATHON_TEST_DATABASE_URL nexus_marathon_test
           MERIT_TEST_DATABASE_URL nexus_merit_test
           MISSION_CONTEXT_TEST_DATABASE_URL nexus_mission_context_test
+          OLD_DATA_TEST_DATABASE_URL nexus_old_data_test
           OWNER_ONLY_TEST_DATABASE_URL nexus_owner_only_test
           PAIR_WINDOW_TEST_DATABASE_URL nexus_pair_window_test
           PERSON_REPORTS_TEST_DATABASE_URL nexus_person_reports_test

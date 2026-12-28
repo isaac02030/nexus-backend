@@ -75,6 +75,7 @@ jobs:
           MISSION_CONTEXT_TEST_DATABASE_URL nexus_mission_context_test
           OWNER_ONLY_TEST_DATABASE_URL nexus_owner_only_test
           REMINDER_TEST_DATABASE_URL nexus_reminder_test
+          REPORTS_QUEUE_TEST_DATABASE_URL nexus_reports_queue_test
           WEEKDAY_TEST_DATABASE_URL nexus_weekday_test
           LISTA
 

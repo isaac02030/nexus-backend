@@ -190,6 +190,7 @@ describe('Comunidade: bloquear pessoa', { concurrency: 1 }, () => {
     const r = await call('POST', '/foco/posts/10/block');
     assert.equal(r.status, 200);
     assert.equal(r.body.blocked, true);
+    assert.equal(r.body.message, 'Pronto. Vocês deixam de ver os posts e comentários um do outro. Para desfazer, vá em Ajustes, Pessoas bloqueadas.');
     assert.match(r.body.message, /Ajustes/);
     assert.deepEqual(db.blocks.map((b) => [b.blocker_id, b.blocked_id]), [[1, 2]]);
     assert.doesNotMatch(r.raw, /user_id|"2"|pessoa2/);

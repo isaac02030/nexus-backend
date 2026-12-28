@@ -99,8 +99,8 @@ describe('mensagem do dia (vertice) na missão de parar', () => {
 
   test('a rota passa stopMission e esconde o limite quando a direção é «menos»', () => {
     const fonte = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'routes', 'vertice.js'), 'utf8');
-    assert.match(fonte, /stopMission: mission\.direction === 'menos'/);
-    assert.match(fonte, /dailyMinimum: mission\.direction === 'menos' \? null : mission\.daily_minimum/);
+    assert.match(fonte, /stopMission: visible\.direction === 'menos'/);
+    assert.match(fonte, /dailyMinimum: visible\.direction === 'menos' \? null : visible\.daily_minimum/);
   });
 
   test('caso negado: fora da missão de parar, o hábito continua citando o mínimo', () => {

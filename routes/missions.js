@@ -22,12 +22,11 @@ const { healthConsentState, URGE_PLAN_CONSENT_MESSAGE } = require('../lib/health
 // Dia do calendário para a tela. Não substitui started_at.
 // Sem início: day e local_date ficam null (a missão ainda não tem dia).
 function withMissionDay(row, clock, deviceTimezone, now, viewerId) {
-  let pub = publicMission(row);
-  pub = hideCommitmentWindow(pub, viewerId);
-  if (!pub || pub.started_at == null || pub.started_at === '') {
+  const pub = missionForViewer(publicMission(row), viewerId);
+  if (!row || row.started_at == null || row.started_at === '') {
     return { ...pub, day: null, local_date: null };
   }
-  const ctx = missionDayContextFor(pub, clock.reminder_time, clock.timezone, now, deviceTimezone);
+  const ctx = missionDayContextFor(row, clock.reminder_time, clock.timezone, now, deviceTimezone);
   return {
     ...pub,
     day: Number.isInteger(ctx.dayNumber) ? ctx.dayNumber : null,
@@ -39,6 +38,8 @@ const { reserveContextSave, releaseContextSave, markContextSaved } = require('..
 const { endSameMissionDuo } = require('../lib/duo-exit');
 const { clearEndedMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mission-context-cleanup');
 const { turnOnMessageNoticeForPair } = require('../lib/message-notice-default');
+// O que cada pessoa do par recebe da missão (lista do permitido).
+const { missionForViewer } = require('../lib/mission-public');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
 // de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).

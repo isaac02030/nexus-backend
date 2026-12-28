@@ -40,6 +40,7 @@ const {
   PAGE_SIZE, CONTINUOUS_PAGE_SIZE, HIGHLIGHTS_MAX, HIGHLIGHTS_DAYS,
   encodeCursor, decodeCursor, dayDone
 } = require('../lib/community-feed');
+const { missionForViewer } = require('../lib/mission-public');
 const router   = express.Router();
 
 // Posts do fórum: mesmo limite de tamanho da frase do check-in (280
@@ -676,11 +677,13 @@ router.get('/smart-suggest/:missionId', auth, async (req, res) => {
       `SELECT * FROM missions WHERE id = $1 AND (user_id = $2 OR partner_id = $2)`,
       [req.params.missionId, userId]
     );
-    const mission = missionRes.rows[0];
-    if (!mission) return res.status(404).json({ error: 'Missão não encontrada.' });
+    const row = missionRes.rows[0];
+    if (!row) return res.status(404).json({ error: 'Missão não encontrada.' });
+    // A categoria da missão do rival não escolhe a sugestão.
+    const mission = missionForViewer(row, userId);
 
     // Calcular dia atual
-    const started   = new Date(mission.started_at);
+    const started   = new Date(row.started_at);
     const today     = new Date();
     const dayNumber = Math.floor((today - started) / (1000 * 60 * 60 * 24)) + 1;
 
@@ -724,7 +727,7 @@ router.get('/smart-suggest/:missionId', auth, async (req, res) => {
        LEFT JOIN community_members cm ON cm.community_id = c.id AND cm.user_id = $1
        WHERE c.category = $2
        ORDER BY c.member_count DESC LIMIT 1`,
-      [userId, mission.category]
+      [userId, mission.category ?? null]
     );
 
     const community = commRes.rows[0];
@@ -781,11 +784,12 @@ router.get('/recommended/:missionId', auth, async (req, res) => {
   if (!missionId) return res.status(404).json({ error: RECOMMEND_NOT_FOUND_MESSAGE });
   try {
     const missionRes = await db.query(
-      `SELECT id, area, subject FROM missions
+      `SELECT id, user_id, mode, area, subject FROM missions
        WHERE id = $1 AND (user_id = $2 OR partner_id = $2)`,
       [missionId, userId]
     );
-    const mission = missionRes.rows[0];
+    // Na missão do rival, a área e o assunto não saem: responde como sem área.
+    const mission = missionForViewer(missionRes.rows[0], userId);
     if (!mission) return res.status(404).json({ error: RECOMMEND_NOT_FOUND_MESSAGE });
     if (mission.area == null) {
       return res.json({ area: null, subject: mission.subject || null, communities: [], message: RECOMMEND_NO_AREA_MESSAGE });

@@ -74,6 +74,7 @@ jobs:
           MERIT_TEST_DATABASE_URL nexus_merit_test
           MISSION_CONTEXT_TEST_DATABASE_URL nexus_mission_context_test
           MISSION_VIEW_TEST_DATABASE_URL nexus_mission_view_test
+          OWN_CHECKIN_TEST_DATABASE_URL nexus_own_checkin_test
           OWNER_ONLY_TEST_DATABASE_URL nexus_owner_only_test
           REMINDER_TEST_DATABASE_URL nexus_reminder_test
           REPORTS_QUEUE_TEST_DATABASE_URL nexus_reports_queue_test

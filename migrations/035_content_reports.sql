@@ -16,7 +16,8 @@
 -- communities e community_missions: hidden_at (escondida; NULL = visível) e
 --   restored_at (última vez que a equipe restaurou ou ignorou). Nada é apagado.
 --
--- A 033 está reservada e a 034 é a suspensão; esta não depende de nenhuma.
+-- Precisa da 017 (maratona) e da 018 (comentários). A 033 está reservada e a
+-- 034 é a suspensão; esta não depende dessas duas.
 -- Ordem segura: esta migração, depois o servidor. O servidor também funciona
 -- sem ela: nada fica escondido, e denunciar responde 503.
 --

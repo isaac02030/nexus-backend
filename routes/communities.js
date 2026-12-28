@@ -169,7 +169,10 @@ const COMMENTS_MAX_SHOWN = 100;
 
 // Moderação (só admin).
 const MOD_POST_NOT_FOUND_MESSAGE = 'Post não encontrado.';
-const MOD_NOT_HIDDEN_MESSAGE = 'Este post não está escondido.';
+const MOD_NOTHING_PENDING_MESSAGE = 'Este post não tem denúncia para conferir, ou chegou uma nova. Abra a lista de novo.';
+const MOD_COMMENT_NOT_FOUND_MESSAGE = 'Comentário não encontrado.';
+const MOD_COMMENT_NOTHING_PENDING_MESSAGE = 'Este comentário não tem denúncia para conferir, ou chegou uma nova. Abra a lista de novo.';
+const MOD_COMMENTS_UNAVAILABLE_MESSAGE = 'A moderação de comentários ainda não está disponível: falta aplicar a migração 018.';
 const MOD_UNAVAILABLE_MESSAGE = 'A moderação ainda não está disponível: falta aplicar a migração 005.';
 const MOD_SERVER_ERROR_MESSAGE = 'Não deu para concluir agora. Tente de novo daqui a pouco.';
 
@@ -308,8 +311,12 @@ function isMine(authorId, userId) {
 // ============================================
 // MODERAÇÃO (só admin, o mesmo critério de routes/insights.js)
 // GET    /api/communities/admin/hidden-posts           → posts escondidos
-// POST   /api/communities/admin/posts/:postId/restore  → volta a aparecer
+// POST   /api/communities/admin/posts/:postId/restore  → volta a aparecer; se
+//        o post ainda está visível, ignora as denúncias que ele tem
 // DELETE /api/communities/admin/posts/:postId          → apaga de vez
+// GET    /api/communities/admin/comments               → comentários denunciados
+// POST   /api/communities/admin/comments/:commentId/restore → restaura ou ignora
+// DELETE /api/communities/admin/comments/:commentId    → apaga de vez
 // Ficam antes do portão 18+ e de /:slug. Quem denunciou não aparece: só
 // motivo, comentário e alertas.
 // ============================================
@@ -407,25 +414,46 @@ router.get('/admin/hidden-posts', auth, async (req, res) => {
   }
 });
 
+// Quantas denúncias a tela mostrou (seen_reports, opcional). Se chegou outra
+// depois que a lista foi aberta, restaurar ou ignorar responde 409, para a
+// denúncia nova não sumir sem ninguém ler. Sem o campo, vale como antes.
+function seenReports(body) {
+  const n = body && body.seen_reports;
+  return Number.isInteger(n) && n >= 0 && n <= 1000000 ? n : null;
+}
+
 router.post('/admin/posts/:postId/restore', auth, async (req, res) => {
   if (!ensureAdmin(req, res)) return;
   const postId = parsePostId(req.params.postId);
   if (!postId) return res.status(404).json({ error: MOD_POST_NOT_FOUND_MESSAGE });
   try {
-    // restored_at: daqui em diante só contam denúncias novas.
+    // restored_at: daqui em diante só contam denúncias novas. A contagem é a
+    // mesma que a lista mostra: no escondido, todas; no visível, só as novas.
     const result = await db.query(
       `UPDATE community_posts
        SET hidden_at = NULL, hidden_reason = NULL, restored_at = NOW()
-       WHERE id = $1 AND hidden_at IS NOT NULL
+       WHERE id = $1
+         AND (hidden_at IS NOT NULL OR EXISTS (
+           SELECT 1 FROM community_post_reports r
+           WHERE r.post_id = community_posts.id
+             AND (community_posts.restored_at IS NULL OR r.created_at > community_posts.restored_at)
+         ))
+         AND ($2::int IS NULL OR (
+           SELECT COUNT(*) FROM community_post_reports r
+           WHERE r.post_id = community_posts.id
+             AND (community_posts.hidden_at IS NOT NULL
+               OR community_posts.restored_at IS NULL
+               OR r.created_at > community_posts.restored_at)
+         ) <= $2::int)
        RETURNING id`,
-      [postId]
+      [postId, seenReports(req.body)]
     );
     if (result.rowCount === 1) {
       return res.json({ restored: true, post_id: postId });
     }
     const exists = await db.query('SELECT id FROM community_posts WHERE id = $1', [postId]);
     if (!exists.rows[0]) return res.status(404).json({ error: MOD_POST_NOT_FOUND_MESSAGE });
-    res.status(409).json({ error: MOD_NOT_HIDDEN_MESSAGE });
+    res.status(409).json({ error: MOD_NOTHING_PENDING_MESSAGE });
   } catch (err) {
     if (isMissingSchema(err)) return res.status(503).json({ error: MOD_UNAVAILABLE_MESSAGE });
     res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
@@ -445,6 +473,107 @@ router.delete('/admin/posts/:postId', auth, async (req, res) => {
     if (result.rowCount !== 1) return res.status(404).json({ error: MOD_POST_NOT_FOUND_MESSAGE });
     res.json({ deleted: true, post_id: postId });
   } catch (err) {
+    res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
+  }
+});
+
+// Comentários denunciados: os escondidos e os que ainda estão visíveis, numa
+// lista só (hidden diz qual é). Só denúncias depois da última restauração.
+// Nunca sai quem escreveu nem quem denunciou (nem nome, nem número).
+// LEFT JOIN: um comentário escondido continua na lista mesmo se quem
+// denunciou apagou a conta (a denúncia sai junto).
+router.get('/admin/comments', auth, async (req, res) => {
+  if (!ensureAdmin(req, res)) return;
+  try {
+    const result = await db.query(
+      `SELECT cc.id, cc.content, cc.created_at, cc.hidden_at, cc.hidden_reason,
+              COALESCE(json_agg(json_build_object(
+                'reason', r.reason,
+                'details', r.details,
+                'created_at', r.created_at
+              ) ORDER BY r.created_at) FILTER (WHERE r.id IS NOT NULL), '[]'::json) AS reports,
+              COUNT(r.id)::int AS report_count,
+              (COALESCE(cc.hidden_reason = $1, false)
+                OR COALESCE(bool_or(r.reason = $1), false)) AS urgent,
+              COALESCE(MIN(r.created_at), cc.hidden_at) AS first_report_at
+       FROM community_comments cc
+       LEFT JOIN community_comment_reports r
+         ON r.comment_id = cc.id
+        AND (cc.restored_at IS NULL OR r.created_at > cc.restored_at)
+       WHERE cc.hidden_at IS NOT NULL OR r.id IS NOT NULL
+       GROUP BY cc.id
+       ORDER BY urgent DESC, first_report_at ASC, cc.id ASC
+       LIMIT 100`,
+      [URGENT_REASON]
+    );
+    res.json({
+      comments: result.rows.map((row) => ({
+        id: row.id,
+        content: row.content,
+        created_at: row.created_at,
+        hidden: row.hidden_at != null,
+        hidden_at: row.hidden_at,
+        hidden_reason: row.hidden_reason,
+        hidden_reason_label: reasonLabel(row.hidden_reason),
+        reports: row.reports,
+        report_count: row.report_count,
+        priority: row.urgent ? 'alta' : 'normal'
+      }))
+    });
+  } catch (err) {
+    if (isMissingSchema(err)) return res.status(503).json({ error: MOD_COMMENTS_UNAVAILABLE_MESSAGE });
+    res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
+  }
+});
+
+router.post('/admin/comments/:commentId/restore', auth, async (req, res) => {
+  if (!ensureAdmin(req, res)) return;
+  const commentId = parsePostId(req.params.commentId);
+  if (!commentId) return res.status(404).json({ error: MOD_COMMENT_NOT_FOUND_MESSAGE });
+  try {
+    const result = await db.query(
+      `UPDATE community_comments
+       SET hidden_at = NULL, hidden_reason = NULL, restored_at = NOW()
+       WHERE id = $1
+         AND (hidden_at IS NOT NULL OR EXISTS (
+           SELECT 1 FROM community_comment_reports r
+           WHERE r.comment_id = community_comments.id
+             AND (community_comments.restored_at IS NULL OR r.created_at > community_comments.restored_at)
+         ))
+         AND ($2::int IS NULL OR (
+           SELECT COUNT(*) FROM community_comment_reports r
+           WHERE r.comment_id = community_comments.id
+             AND (community_comments.restored_at IS NULL OR r.created_at > community_comments.restored_at)
+         ) <= $2::int)
+       RETURNING id`,
+      [commentId, seenReports(req.body)]
+    );
+    if (result.rowCount === 1) {
+      return res.json({ restored: true, comment_id: commentId });
+    }
+    const exists = await db.query('SELECT id FROM community_comments WHERE id = $1', [commentId]);
+    if (!exists.rows[0]) return res.status(404).json({ error: MOD_COMMENT_NOT_FOUND_MESSAGE });
+    res.status(409).json({ error: MOD_COMMENT_NOTHING_PENDING_MESSAGE });
+  } catch (err) {
+    if (isMissingSchema(err)) return res.status(503).json({ error: MOD_COMMENTS_UNAVAILABLE_MESSAGE });
+    res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
+  }
+});
+
+router.delete('/admin/comments/:commentId', auth, async (req, res) => {
+  if (!ensureAdmin(req, res)) return;
+  const commentId = parsePostId(req.params.commentId);
+  if (!commentId) return res.status(404).json({ error: MOD_COMMENT_NOT_FOUND_MESSAGE });
+  try {
+    // Denúncias e apoios do comentário saem junto (ON DELETE CASCADE, migração 018).
+    const result = await db.query(
+      'DELETE FROM community_comments WHERE id = $1 RETURNING id',
+      [commentId]
+    );
+    if (result.rowCount !== 1) return res.status(404).json({ error: MOD_COMMENT_NOT_FOUND_MESSAGE });
+    res.json({ deleted: true, comment_id: commentId });
+  } catch (err) {
+    if (isMissingSchema(err)) return res.status(503).json({ error: MOD_COMMENTS_UNAVAILABLE_MESSAGE });
     res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
   }
 });

@@ -142,7 +142,14 @@ function handle(sql, params = []) {
 
   if (/^UPDATE community_posts SET hidden_at = NULL/i.test(text)) {
     if (db.missingSchema) throw missing();
-    const p = db.posts.find((item) => item.id === params[0] && item.hidden_at != null);
+    // Escondido, ou visível com denúncia depois da última restauração.
+    const novas = (item) => db.reports.filter((r) => r.post_id === item.id
+      && (item.restored_at == null || r.created_at > item.restored_at)).length;
+    const mostradas = (item) => (item.hidden_at != null
+      ? db.reports.filter((r) => r.post_id === item.id).length : novas(item));
+    const p = db.posts.find((item) => item.id === params[0]
+      && (item.hidden_at != null || novas(item) > 0)
+      && (params[1] == null || mostradas(item) <= params[1]));
     if (p) {
       db.clock += 1;
       p.hidden_at = null;
@@ -667,7 +674,25 @@ describe('comunidade: denúncia, post escondido e moderação', { concurrency: 1
     assert.equal((await report(5)).status, 409);
   });
 
-  test('admin restaura post que não está escondido (409) ou que não existe (404)', async () => {
+  test('admin ignora post denunciado ainda visível: sai da fila e só volta com denúncia nova', async () => {
+    const t = tokenFor(ADMIN);
+    const fila = async () => (await request('GET', '/api/communities/admin/hidden-posts', { token: t })).body.pending.length;
+    addMember(5);
+    addMember(6);
+    await report(5);
+    assert.equal(await fila(), 1);
+    const res = await request('POST', '/api/communities/admin/posts/10/restore', { token: t });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.restored, true);
+    assert.equal(db.posts[0].hidden_at, null);
+    assert.equal(await fila(), 0);
+    // De novo, sem denúncia nova: 409.
+    assert.equal((await request('POST', '/api/communities/admin/posts/10/restore', { token: t })).status, 409);
+    await report(6);
+    assert.equal(await fila(), 1);
+  });
+
+  test('admin restaura post sem denúncia (409) ou que não existe (404)', async () => {
     const t = tokenFor(ADMIN);
     const notHidden = await request('POST', '/api/communities/admin/posts/10/restore', { token: t });
     const missingPost = await request('POST', '/api/communities/admin/posts/999/restore', { token: t });

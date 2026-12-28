@@ -7,6 +7,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
 const pg = require('pg');
 
 // Conta quantos Pools nascem. Troca antes de carregar lib/db e as rotas.
@@ -57,6 +58,26 @@ test('as rotas não mudam a estrutura do banco (sem DDL em tempo de execução)'
 
 test('conexão parada que cai não derruba o processo (há ouvinte de erro)', () => {
   assert.ok(db.listenerCount('error') >= 1);
+});
+
+test('conexão em uso que cai não derruba o processo, e o log não mostra a mensagem', () => {
+  const client = new EventEmitter();
+  const log = [];
+  const original = console.error;
+  console.error = (...a) => log.push(a.join(' '));
+  try {
+    db.emit('acquire', client);
+    client.emit('error', Object.assign(new Error('segredo 10.0.0.9:5432'), { code: 'ECONNRESET' }));
+    client.emit('error', new Error('Connection terminated unexpectedly'));
+    db.emit('release', undefined, client);
+  } finally {
+    console.error = original;
+  }
+  assert.equal(log.length, 1);
+  assert.match(log[0], /ECONNRESET/);
+  assert.doesNotMatch(log[0], /segredo|10\.0\.0\.9/);
+  // Devolvida, o ouvinte sai: nada se acumula numa conexão que vai e volta.
+  assert.equal(client.listenerCount('error'), 0);
 });
 
 test('closeDb fecha o Pool uma vez só', async () => {

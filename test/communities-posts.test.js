@@ -154,7 +154,7 @@ function handle(sql, params = []) {
     return { rows: m ? [{ id: m.id, area: m.area, subject: m.subject }] : [] };
   }
 
-  if (/FROM communities c LEFT JOIN community_members cm ON cm\.community_id = c\.id AND cm\.user_id = \$1 WHERE c\.area = \$2$/i.test(text)) {
+  if (/FROM communities c LEFT JOIN community_members cm ON cm\.community_id = c\.id AND cm\.user_id = \$1 WHERE c\.area = \$2 AND NOT \(\(to_jsonb\(c\) ->> 'hidden_at'\) IS NOT NULL\)$/i.test(text)) {
     return {
       rows: db.communities.filter((c) => c.area === params[1]).map((c) => ({
         ...c,

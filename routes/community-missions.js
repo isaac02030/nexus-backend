@@ -35,12 +35,14 @@ const { participationOf, participationLockedBody } = require('../lib/community-p
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { awardDayCoin } = require('../lib/coins');
 const { denySuspended } = require('../lib/suspension');
+const { HIDDEN_MARATHON_MESSAGE, hiddenSql, isOfficial, hiddenCommunityGate } = require('../lib/hidden-content');
 const router   = express.Router();
 
 // Portão 18+ (lib/adult-gate.js): todas as rotas deste arquivo exigem login
 // e 18+ confirmado. Sem a confirmação: 403 com code adult_confirmation_required.
 const { gate: adultGate } = makeAdultGate(db);
 router.use(adultGate);
+router.param('slug', hiddenCommunityGate);
 
 const TIME_ZONE = 'Europe/Lisbon';
 const MIN_DAYS = 3;
@@ -151,6 +153,7 @@ async function findMarathon(missionId, communityId, userId, executor = db, lock 
             cm.start_day, (cm.start_day + cm.duration_days - 1) AS end_day,
             ${TODAY_SQL} AS today,
             (${TODAY_SQL} - cm.start_day + 1)::int AS day_number,
+            cm.created_by, ${hiddenSql('cm')} AS hidden,
             EXISTS (
               SELECT 1 FROM community_mission_participants p
               WHERE p.community_mission_id = cm.id AND p.user_id = $3
@@ -161,7 +164,19 @@ async function findMarathon(missionId, communityId, userId, executor = db, lock 
      ${lock ? 'FOR UPDATE OF cm' : ''}`,
     [missionId, communityId, userId]
   );
-  return result.rows[0] || null;
+  const m = result.rows[0];
+  // Escondida (migração 035): só existe para quem já entrou e para quem criou.
+  // Com a linha travada, quem esperou o «esconder» já lê escondida.
+  if (!m || (m.hidden && !m.is_participant && Number(m.created_by) !== Number(userId))) return null;
+  return m;
+}
+
+// Quem criou não sai na resposta: só se dá para denunciar e se está escondida.
+function reportFields(m, userId) {
+  return {
+    can_report: Number(m.created_by) !== Number(userId) && !isOfficial(m),
+    ...(m.hidden ? { hidden: true, hidden_message: HIDDEN_MARATHON_MESSAGE } : {})
+  };
 }
 
 function phase(m) {
@@ -184,6 +199,7 @@ router.get('/:slug', auth, async (req, res) => {
       `SELECT cm.id, cm.title, cm.description, cm.duration_days, cm.max_participants,
               to_char(cm.start_day, 'YYYY-MM-DD') AS start_day,
               (${TODAY_SQL} - cm.start_day + 1)::int AS day_number,
+              cm.created_by, ${hiddenSql('cm')} AS hidden,
               (SELECT COUNT(*)::int FROM community_mission_participants p
                WHERE p.community_mission_id = cm.id) AS participants,
               EXISTS (
@@ -194,6 +210,10 @@ router.get('/:slug', auth, async (req, res) => {
        WHERE cm.community_id = $1
          AND cm.mode = 'maratona' AND cm.start_day IS NOT NULL
          AND cm.start_day + cm.duration_days - 1 >= ${TODAY_SQL}
+         AND (NOT ${hiddenSql('cm')} OR cm.created_by = $2 OR EXISTS (
+           SELECT 1 FROM community_mission_participants p3
+           WHERE p3.community_mission_id = cm.id AND p3.user_id = $2
+         ))
        ORDER BY cm.start_day ASC, cm.id ASC`,
       [community.id, userId]
     );
@@ -201,7 +221,9 @@ router.get('/:slug', auth, async (req, res) => {
     const access = await participationAccess(userId, community, deviceTimezoneFromRequest(req));
     const canParticipate = community.is_member && access.ok;
     res.json({
-      marathons: result.rows.map((m) => ({ ...m, phase: phase(m) })),
+      marathons: result.rows.map(({ created_by, hidden, ...m }) => ({
+        ...m, phase: phase(m), ...reportFields({ created_by, hidden }, userId)
+      })),
       can_create: canParticipate,
       can_join: canParticipate,
       participation: access.participation || null
@@ -378,7 +400,8 @@ router.get('/:slug/:missionId', auth, async (req, res) => {
         max_participants: Number(m.max_participants),
         phase: p,
         day: p === 'active' ? Number(m.day_number) : null,
-        starts_in_days: p === 'upcoming' ? 1 - Number(m.day_number) : null
+        starts_in_days: p === 'upcoming' ? 1 - Number(m.day_number) : null,
+        ...reportFields(m, userId)
       },
       group: {
         participants: Number(row.participants) || 0,

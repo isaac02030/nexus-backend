@@ -1,6 +1,11 @@
 -- ============================================
 -- NEXUS — Usuário do app sem poder de dono
 --
+-- ⚠️ USE SÓ ESTA VERSÃO (com o passo 7) ou mais nova. As cópias de antes da
+-- migração 037 (PR #124) NÃO podem mais ser usadas: elas devolvem ao app a
+-- leitura das provas do aceite. Se uma rodou por engano, rode esta de novo e
+-- confira com scripts/sql/037-depois.sql.
+--
 -- NÃO é migração: não roda sozinho e não entra em migrations/.
 -- Roda à mão, uma vez por banco (e de novo depois de cada migração nova
 -- ou de uma restauração), com o usuário das MIGRAÇÕES (dono das tabelas):

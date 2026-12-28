@@ -24,7 +24,7 @@ async function readEmail() {
 async function main() {
   if (process.argv.length > 2) stop('Não escreva o e-mail no comando. Rode sem nada depois e digite quando ele pedir.');
   const key = proofKey();
-  if (!key) stop('Falta ACCEPTANCE_PROOF_KEY, ou ela é curta demais. Use a chave guardada no gerenciador de senhas.');
+  if (!key) stop('Falta ACCEPTANCE_PROOF_KEY, ou ela é curta demais ou igual a outro segredo. Use a chave guardada no gerenciador de senhas.');
   const url = databaseUrl();
   const email = await readEmail();
   if (!/^[^\s@]+@[^\s@]+$/.test(email)) stop('Isso não parece um e-mail. Rode de novo.');

@@ -108,6 +108,14 @@ test('Postgres: prova do aceite na exclusão da conta', {
   await least();
   for (let i = 0; i < 2; i += 1) { psqlFile(...APP_ROLE); psqlFile('scripts', 'sql', 'papel-do-backup.sql'); await least(); }
   assert.match(psqlFile('scripts', 'sql', '037-depois.sql'), /nexus_app *\| t *\| t *\| f *\| f *\| t *\| f/);
+  assert.match(psqlFile('scripts', 'sql', '037-depois.sql'), /ok: o app não lê as provas\./);
+  // Uma cópia velha do papel (sem o passo 7), ou uma coluna só: a conferência acusa.
+  for (const solta of ['SELECT, INSERT, UPDATE, DELETE', 'SELECT (terms_version)']) {
+    await q(`GRANT ${solta} ON acceptance_proofs TO nexus_app`);
+    assert.match(psqlFile('scripts', 'sql', '037-depois.sql'), /ERRO: o app consegue ler as provas/);
+    psqlFile(...APP_ROLE);
+    assert.match(psqlFile('scripts', 'sql', '037-depois.sql'), /ok: o app não lê as provas\./);
+  }
   // O resto do app continua com o que tinha.
   assert.equal((await q(`SELECT has_table_privilege('nexus_app', 'users', 'SELECT, UPDATE') ok`))[0].ok, true);
 
@@ -140,11 +148,15 @@ test('Postgres: prova do aceite na exclusão da conta', {
   await q('DELETE FROM acceptance_proofs');
 
   // ---------- Sem chave, chave fraca ou erro: a conta sai, e o log leva só o código ----------
-  for (const key of [undefined, '', 'curta', 'a'.repeat(64)]) {
+  const jwtSecret = process.env.JWT_SECRET;
+  for (const key of [undefined, '', 'curta', 'a'.repeat(64), KEY]) {
+    // A última é forte, mas igual ao JWT_SECRET: vale como ausente.
+    if (key === KEY) process.env.JWT_SECRET = KEY;
     if (key === undefined) delete process.env.ACCEPTANCE_PROOF_KEY; else process.env.ACCEPTANCE_PROOF_KEY = key;
     assert.deepEqual(await leave(await user()), GONE);
     assert.deepEqual([await proofs(), logged], [[], ['Acceptance proof error: proof_key_missing']]);
   }
+  process.env.JWT_SECRET = jwtSecret;
   process.env.ACCEPTANCE_PROOF_KEY = KEY;
   await q('REVOKE INSERT ON acceptance_proofs FROM nexus_app');
   assert.deepEqual(await leave(await user()), GONE);
@@ -173,9 +185,28 @@ test('Postgres: prova do aceite na exclusão da conta', {
   assert.deepEqual(await leave(await user()), GONE);
   await q(`INSERT INTO acceptance_proofs (email_code, key_fingerprint, terms_version, terms_accepted_at, apagar_em)
     VALUES (repeat('a', 64), repeat('a', 12), 'beta-1', NOW(), NOW() - INTERVAL '1 day')`);
+  // No prazo, o banco recusa, sozinha ou junto com uma vencida: nada sai.
+  for (const where of ['', ' WHERE apagar_em > NOW()']) await denied(asApp, `DELETE FROM acceptance_proofs${where}`);
+  assert.equal((await proofs()).length, 2);
   assert.equal((await asApp.query('DELETE FROM acceptance_proofs WHERE apagar_em <= NOW()')).rowCount, 1);
   assert.deepEqual((await proofs()).map((p) => p.terms_version), ['beta-4']);
   await q('DELETE FROM acceptance_proofs');
+
+  // ---------- pg_dump com o papel do backup leva a prova; restaurada, o gatilho volta ----------
+  await leave(await user());
+  const backupUrl = new URL(dbUrl);
+  backupUrl.username = 'nexus_backup';
+  backupUrl.password = '';
+  const dump = execFileSync('pg_dump', ['--no-owner', '--no-acl', backupUrl.toString()], { encoding: 'utf8', maxBuffer: 64e6 });
+  assert.ok(dump.includes((await proofs())[0].email_code));
+  await q('DROP SCHEMA public CASCADE');
+  execFileSync('psql', [dbUrl, '--no-psqlrc', '-v', 'ON_ERROR_STOP=1', '-q'], { input: `CREATE SCHEMA IF NOT EXISTS public;\n${dump.replace(/^CREATE SCHEMA public;$/m, '')}`, stdio: ['pipe', 'pipe', 'pipe'] });
+  psqlFile(...APP_ROLE);
+  psqlFile('scripts', 'sql', 'papel-do-backup.sql');
+  await least();
+  assert.equal((await proofs()).length, 1);
+  await denied(asApp, 'DELETE FROM acceptance_proofs');
+  await q('DELETE FROM acceptance_proofs'); // o dono das migrações pode
 
   // ---------- O script de conferência ----------
   const check = (input, { args = [], url = dbUrl, key = KEY } = {}) => {

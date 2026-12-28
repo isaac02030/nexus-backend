@@ -341,7 +341,8 @@ router.post('/:missionId/block', auth, async (req, res) => {
       // Duo na mesma missão: a missão fica com o dono, em Solo.
       await client.query(
         `UPDATE missions
-         SET mode = 'solo', partner_id = NULL, partner_contact = NULL, match_preference = NULL, pair_started_at = NULL
+         SET mode = 'solo', partner_id = NULL, match_preference = NULL, pair_started_at = NULL,
+             user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE user_contact END, partner_contact = NULL
          WHERE id = $1`,
         [mission.id]
       );

@@ -43,6 +43,11 @@ function handle(sql, params) {
   if (isPauseSql(sql)) { pauses.push(params); return { rows: [], rowCount: 1 }; }
   const text = String(sql).replace(/\s+/g, ' ').trim();
   if (/adult_confirmed/.test(text)) return { rows: [{ adult_confirmed: true }] };
+  // A porta da comunidade escondida (lib/hidden-content.js) lê só o endereço.
+  if (/ AS closed FROM communities /.test(text)) {
+    assert.ok(params.every((p) => String(p).length < 50));
+    return { rows: [] };
+  }
   queries.push(text);
   return { rows: [] };
 }

@@ -1,0 +1,259 @@
+// ============================================
+// NEXUS — Denunciar maratona e comunidade criada (migração 035)
+//
+// POST /api/content-reports                       { kind, id, reason, details? }
+//      kind: 'community' | 'community_mission'
+// GET  /api/content-reports/admin                 fila da equipe
+// POST /api/content-reports/admin/:kind/:id/hide     esconde
+// POST /api/content-reports/admin/:kind/:id/restore  volta a aparecer; se está
+//      visível, ignora as denúncias. { seen_reports } como na fila de posts.
+//
+// Mesmas regras dos posts (lib/post-reports.js): os mesmos motivos, crise na
+// observação não é guardada, 1 denúncia por pessoa por item, esconde com 3
+// pessoas que participam da área ou com 1 «perigoso» dentro da cota. A mais:
+// no máximo REPORTS_PER_DAY por pessoa em 24 horas.
+// Conta suspensa: a denúncia só entra na fila. Depois que a equipe restaura ou
+// ignora, um «perigoso» não basta mais: só 3 denúncias novas de contas diferentes.
+// Não se denuncia o que é do Nexus nem o que a própria pessoa criou.
+//
+// A fila mostra o texto denunciado, os motivos e as observações. Nunca quem
+// criou nem quem denunciou. Suspender a partir do item: routes/suspensions.js.
+// Escondida: lib/hidden-content.js. Antes da 035: 503.
+//
+// Ordem das travas: pessoa que denuncia -> item -> denúncias. Excluir conta
+// (lib/account-deletion.js) segue a mesma ordem. NO KEY UPDATE: não segura quem
+// só grava uma linha apontando para a pessoa ou para o item.
+// ============================================
+const express = require('express');
+const { db } = require('../lib/db');
+const auth = require('../middleware/auth');
+const { ensureAdmin } = require('../lib/admin');
+const { makeAdultGate } = require('../lib/adult-gate');
+const { classifyNote } = require('../lib/crisis-filter');
+const { NOTE_MAX_CHARS, noteLength, tooLongToFilter } = require('../lib/note-limit');
+const { URGENT_REASON, FAST_TRACK_PER_DAY, isValidReason, shouldHide } = require('../lib/post-reports');
+const { countingReportRows, reporterParticipates } = require('../lib/community-participation');
+const { isOfficial } = require('../lib/hidden-content');
+const { noticeReportAfterResponse } = require('../lib/report-notice');
+
+const router = express.Router();
+const REPORTS_PER_DAY = 10;
+
+// Textos: os três primeiros e os da observação já existem nas denúncias de
+// posts. Os outros são PROPOSTA, para o sim do dono do projeto.
+const MSG = {
+  done: 'Obrigado. Sua denúncia foi registrada.',
+  crisisSaved: 'Sua denúncia foi registrada, sem o texto que você escreveu. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.',
+  crisisNotSent: 'Sua denúncia não foi enviada. Se você está passando por um momento difícil, veja os contatos de ajuda abaixo.',
+  reason: 'Escolha um dos motivos da lista e envie de novo.',
+  notText: 'O comentário precisa ser um texto. Escreva de novo e envie.',
+  tooLong: `O comentário passou de ${NOTE_MAX_CHARS} caracteres. Encurte um pouco e envie de novo.`,
+  unavailable: 'A denúncia ainda não está disponível. Tente de novo mais tarde.',
+  error: 'Não deu para enviar a denúncia agora. Tente de novo daqui a pouco.',
+  kind: 'Abra a página de novo e escolha o que você quer denunciar.',
+  notFound: 'Não encontramos o que você quer denunciar. Pode ter sido removido.',
+  own: 'Você não pode denunciar o que você mesmo criou.',
+  official: 'Isto é do próprio Nexus. Se algo está errado, conte para a gente em Ajustes, Opinião.',
+  duplicate: 'Você já denunciou isto. Uma denúncia por pessoa já basta, obrigado.',
+  limit: `Você já enviou ${REPORTS_PER_DAY} denúncias nas últimas 24 horas. Tente de novo mais tarde.`,
+  modUnavailable: 'Esta fila ainda não está disponível: falta aplicar a migração 035.',
+  modNotFound: 'Este item não existe mais. Abra a lista de novo.',
+  modNothing: 'Este item não tem denúncia para conferir, ou chegou uma nova. Abra a lista de novo.',
+  modError: 'Não deu para concluir agora. Tente de novo daqui a pouco.'
+};
+
+// Tabela e coluna são nomes fixos daqui, nunca do pedido.
+const KINDS = {
+  community: {
+    table: 'communities',
+    column: 'community_id',
+    // Área: quem denuncia precisa participar dela para esconder sozinho.
+    find: `SELECT c.id, c.created_by, c.is_default, c.hidden_at, c.restored_at, to_jsonb(c) ->> 'area' AS area
+           FROM communities c WHERE c.id = $1 FOR NO KEY UPDATE OF c`,
+    fields: 't.name, t.slug, t.category, t.description, t.icon',
+    join: ''
+  },
+  community_mission: {
+    table: 'community_missions',
+    column: 'community_mission_id',
+    find: `SELECT cm.id, cm.created_by, cm.hidden_at, cm.restored_at, to_jsonb(c) ->> 'area' AS area
+           FROM community_missions cm JOIN communities c ON c.id = cm.community_id
+           WHERE cm.id = $1 AND cm.mode = 'maratona' AND cm.start_day IS NOT NULL
+           FOR NO KEY UPDATE OF cm`,
+    fields: 't.title, t.description, c.slug AS community_slug',
+    join: 'JOIN communities c ON c.id = t.community_id'
+  }
+};
+const kindOf = (value) => (typeof value === 'string' && Object.hasOwn(KINDS, value) ? KINDS[value] : null);
+
+function parseId(value) {
+  const id = typeof value === 'string' && /^[1-9]\d{0,9}$/.test(value) ? Number(value) : value;
+  return Number.isInteger(id) && id > 0 && id <= 2147483647 ? id : null;
+}
+const isMissingSchema = (err) => !!err && (err.code === '42703' || err.code === '42P01');
+
+// Uma transação com espera curta por trava. fn devolve a resposta; { undo } desfaz.
+async function inTransaction(fn) {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query("SET LOCAL lock_timeout = '5s'");
+    const out = await fn(client);
+    await client.query(out.undo ? 'ROLLBACK' : 'COMMIT');
+    return out;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// ---------- Equipe (antes do portão 18+, como nas outras filas) ----------
+function modFail(res, err) {
+  if (isMissingSchema(err)) return res.status(503).json({ error: MSG.modUnavailable, code: 'unavailable' });
+  return res.status(500).json({ error: MSG.modError });
+}
+
+async function queue(kind) {
+  const { table, column, fields, join } = KINDS[kind];
+  // LEFT JOIN: o escondido continua na lista mesmo se quem denunciou apagou a conta.
+  const result = await db.query(
+    `SELECT t.id, ${fields}, t.created_at, t.hidden_at, t.hidden_at IS NOT NULL AS hidden,
+            COALESCE(json_agg(json_build_object('reason', r.reason, 'details', r.details, 'created_at', r.created_at)
+              ORDER BY r.created_at) FILTER (WHERE r.id IS NOT NULL), '[]'::json) AS reports,
+            COUNT(r.id)::int AS report_count,
+            CASE WHEN bool_or(r.reason = $1) THEN 'alta' ELSE 'normal' END AS priority
+     FROM ${table} t ${join}
+     LEFT JOIN content_reports r ON r.${column} = t.id AND r.resolved_at IS NULL
+     WHERE t.hidden_at IS NOT NULL OR r.id IS NOT NULL
+     GROUP BY t.id${join ? ', c.slug' : ''}
+     ORDER BY COALESCE(bool_or(r.reason = $1), false) DESC, COALESCE(MIN(r.created_at), t.hidden_at), t.id
+     LIMIT 100`,
+    [URGENT_REASON]
+  );
+  return result.rows.map((row) => ({ kind, ...row }));
+}
+
+router.get('/admin', auth, async (req, res) => {
+  if (!ensureAdmin(req, res)) return;
+  try {
+    res.json({ communities: await queue('community'), community_missions: await queue('community_mission') });
+  } catch (err) {
+    modFail(res, err);
+  }
+});
+
+// Item travado antes de olhar as denúncias: uma denúncia em curso ou termina
+// antes (e entra na conta) ou começa depois (e continua na fila).
+router.post('/admin/:kind/:id/:action', auth, async (req, res) => {
+  if (!ensureAdmin(req, res)) return;
+  const kind = kindOf(req.params.kind);
+  const id = parseId(req.params.id);
+  if (!kind || !id || !['hide', 'restore'].includes(req.params.action)) return res.status(404).json({ error: MSG.modNotFound });
+  const seen = Number.isInteger(req.body?.seen_reports) && req.body.seen_reports >= 0 ? req.body.seen_reports : null;
+  const hide = req.params.action === 'hide';
+  try {
+    const out = await inTransaction(async (client) => {
+      const item = (await client.query(`SELECT hidden_at FROM ${kind.table} WHERE id = $1 FOR NO KEY UPDATE`, [id])).rows[0];
+      if (!item) return { undo: true, status: 404, body: { error: MSG.modNotFound } };
+      const pending = (await client.query(
+        `SELECT id FROM content_reports WHERE ${kind.column} = $1 AND resolved_at IS NULL`, [id]
+      )).rows.map((r) => r.id);
+      if ((!item.hidden_at && !pending.length) || (!hide && seen !== null && pending.length > seen)) {
+        return { undo: true, status: 409, body: { error: MSG.modNothing } };
+      }
+      if (hide) {
+        await client.query(`UPDATE ${kind.table} SET hidden_at = NOW() WHERE id = $1 AND hidden_at IS NULL`, [id]);
+        return { status: 200, body: { hidden: true, id } };
+      }
+      await client.query(`UPDATE ${kind.table} SET hidden_at = NULL, restored_at = NOW() WHERE id = $1`, [id]);
+      await client.query('UPDATE content_reports SET resolved_at = NOW() WHERE id = ANY($1::int[])', [pending]);
+      return { status: 200, body: { restored: true, id } };
+    });
+    res.status(out.status).json(out.body);
+  } catch (err) {
+    modFail(res, err);
+  }
+});
+
+// ---------- Denunciar (login e 18+, como o resto da comunidade) ----------
+router.use(makeAdultGate(db).gate);
+
+router.post('/', auth, async (req, res) => {
+  const userId = Number(req.user.userId);
+  const { kind: kindName, id: rawId, reason, details } = req.body || {};
+
+  if (tooLongToFilter(details)) return res.status(400).json({ error: MSG.tooLong });
+  // Crise primeiro: o texto não é guardado, e toda resposta leva a ajuda. A
+  // porta 18+ já pausou os avisos.
+  const crisisLevel = typeof details === 'string' ? classifyNote(details) : null;
+  const answer = (status, body) => {
+    if (!crisisLevel) return res.status(status).json(body);
+    const saved = status === 201;
+    return res.status(saved ? 201 : 200).json({
+      reported: saved, crisis: true, crisis_level: crisisLevel, message: saved ? MSG.crisisSaved : MSG.crisisNotSent
+    });
+  };
+
+  const kind = kindOf(kindName);
+  if (!kind) return answer(400, { error: MSG.kind, code: 'invalid_kind' });
+  if (!isValidReason(reason)) return answer(400, { error: MSG.reason, code: 'invalid_reason' });
+  if (details != null && typeof details !== 'string') return answer(400, { error: MSG.notText });
+  const text = crisisLevel ? '' : (details || '').trim();
+  if (noteLength(text) > NOTE_MAX_CHARS) return answer(400, { error: MSG.tooLong });
+  const id = parseId(rawId);
+  if (!id) return answer(404, { error: MSG.notFound });
+
+  try {
+    const out = await inTransaction(async (client) => {
+      const refuse = (status, body) => ({ undo: true, status, body });
+      const me = await client.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [userId]);
+      // A conta foi excluída enquanto este pedido esperava.
+      if (!me.rows[0]) return refuse(404, { error: MSG.notFound });
+      const item = (await client.query(kind.find, [id])).rows[0];
+      if (!item) return refuse(404, { error: MSG.notFound });
+      if (item.created_by != null && Number(item.created_by) === userId) return refuse(400, { error: MSG.own, code: 'own_content' });
+      if (isOfficial(item)) return refuse(400, { error: MSG.official, code: 'official' });
+
+      const participates = await reporterParticipates(userId, item, client);
+      const inserted = await client.query(
+        `INSERT INTO content_reports (${kind.column}, reporter_id, reason, details, fast_track, created_at)
+         SELECT $1, $2, $3::varchar, $4, $3::varchar = $5 AND $6 AND (
+           SELECT COUNT(*) FROM content_reports
+           WHERE reporter_id = $2 AND fast_track AND created_at > NOW() - INTERVAL '24 hours'
+         ) < $7, clock_timestamp()
+         ON CONFLICT DO NOTHING`,
+        [id, userId, reason, text || null, URGENT_REASON, participates && !item.restored_at, FAST_TRACK_PER_DAY]
+      );
+      if (inserted.rowCount !== 1) return refuse(409, { error: MSG.duplicate, already_reported: true });
+      const today = await client.query(
+        `SELECT COUNT(*)::int AS total FROM content_reports
+         WHERE reporter_id = $1 AND created_at > NOW() - INTERVAL '24 hours'`,
+        [userId]
+      );
+      if (today.rows[0].total > REPORTS_PER_DAY) return refuse(429, { error: MSG.limit, code: 'report_limit' });
+
+      if (!item.hidden_at) {
+        const rows = (await client.query(
+          // fast_track já nasce falso num item que a equipe conferiu.
+          `SELECT reporter_id, reason, fast_track, 1 AS total FROM content_reports
+           WHERE ${kind.column} = $1 AND resolved_at IS NULL`,
+          [id]
+        )).rows;
+        if (shouldHide(await countingReportRows(rows, item, client, [[userId, participates]]))) {
+          await client.query(`UPDATE ${kind.table} SET hidden_at = NOW() WHERE id = $1`, [id]);
+        }
+      }
+      return { status: 201, body: { reported: true, message: MSG.done } };
+    });
+    if (out.status === 201) noticeReportAfterResponse(reason);
+    return answer(out.status, out.body);
+  } catch (err) {
+    // Sem log: nada do pedido vai para o console.
+    if (isMissingSchema(err)) return answer(503, { error: MSG.unavailable, code: 'unavailable' });
+    return answer(500, { error: MSG.error });
+  }
+});
+
+module.exports = router;

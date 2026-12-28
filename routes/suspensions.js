@@ -2,8 +2,9 @@
 // NEXUS — Suspender conta (só a equipe; migração 034)
 //
 // POST   /api/users/admin/suspensions             { kind, id }
-//        kind: 'post' | 'comment' (id do conteúdo) | 'message_report' (id da
-//        denúncia, como na fila do chat). Só vale para item denunciado.
+//        kind: 'post' | 'comment' | 'community' | 'community_mission' (id do
+//        conteúdo) | 'message_report' (id da denúncia, como na fila do chat).
+//        Só vale para item denunciado.
 //        O servidor acha quem escreveu. NÃO apaga o item: para «apagar e
 //        suspender», suspenda primeiro e apague depois (apagado, não há autor).
 // GET    /api/users/admin/suspensions             contas suspensas
@@ -11,7 +12,7 @@
 //
 // Nenhuma resposta leva nome, e-mail nem número de pessoa: só o código da
 // suspensão (lib/suspension.js), que a pessoa suspensa também vê.
-// Antes da 034: 503. Nada do pedido vai para log.
+// Antes da 034 (ou da 035, para comunidade e maratona): 503. Nada do pedido vai para log.
 // ============================================
 
 const express = require('express');
@@ -27,7 +28,7 @@ const MSG = {
   notFound: 'Este item não está mais na lista de denúncias. Abra a lista de novo.',
   admin: 'A conta da equipe não pode ser suspensa.',
   referenceNotFound: 'Não há conta suspensa com este código. Abra a lista de novo.',
-  unavailable: 'Suspender ainda não está disponível: falta aplicar a migração 034.',
+  unavailable: 'Suspender ainda não está disponível: falta aplicar a migração 034 ou a 035.',
   error: 'Não deu para concluir agora. Tente de novo daqui a pouco.'
 };
 
@@ -37,7 +38,14 @@ const queued = (table, reports, column) => `
   WHERE c.id = $1 AND (c.hidden_at IS NOT NULL OR EXISTS (
     SELECT 1 FROM ${reports} r
     WHERE r.${column} = c.id AND (c.restored_at IS NULL OR r.created_at > c.restored_at)))`;
+// O mesmo para a fila da 035. Quem criou e apagou a conta: ninguém a suspender.
+const queuedContent = (table, column) => `
+  SELECT c.created_by AS author_id FROM ${table} c
+  WHERE c.id = $1 AND (c.hidden_at IS NOT NULL OR EXISTS (
+    SELECT 1 FROM content_reports r WHERE r.${column} = c.id AND r.resolved_at IS NULL))`;
 const AUTHOR_SQL = {
+  community: queuedContent('communities', 'community_id'),
+  community_mission: queuedContent('community_missions', 'community_mission_id'),
   post: queued('community_posts', 'community_post_reports', 'post_id'),
   comment: queued('community_comments', 'community_comment_reports', 'comment_id'),
   message_report: `

@@ -44,6 +44,7 @@ const ALLOWED = [
   'POST /api/communities/:slug/posts/:postId/report', 'POST /api/communities/:slug/posts/:postId/comments/:commentId/report',
   'POST /api/communities/:slug/posts/:postId/block', 'POST /api/communities/:slug/posts/:postId/comments/:commentId/block',
   'POST /api/messages/:missionId/block', 'POST /api/messages/:messageId/report', 'DELETE /api/users/me/blocks/:blockId',
+  'POST /api/content-reports/',
   // conta, avisos e consentimentos
   'POST /api/users/register', 'POST /api/users/login', 'DELETE /api/users/me', 'PUT /api/users/me/reminder',
   'POST /api/users/me/reminders/pause', 'DELETE /api/users/me/reminders/pause', 'POST /api/users/me/legal-acceptance',
@@ -61,7 +62,7 @@ const ALLOWED = [
   'POST /api/communities/admin/posts/:postId/restore', 'DELETE /api/communities/admin/posts/:postId',
   'POST /api/communities/admin/comments/:commentId/restore', 'DELETE /api/communities/admin/comments/:commentId',
   'POST /api/messages/admin/reports/:id/dismiss', 'POST /api/messages/admin/reports/:id/delete-message',
-  'DELETE /api/feedback/admin/:id',
+  'DELETE /api/feedback/admin/:id', 'POST /api/content-reports/admin/:kind/:id/:action',
   'POST /api/users/admin/suspensions/', 'DELETE /api/users/admin/suspensions/:reference'
 ];
 

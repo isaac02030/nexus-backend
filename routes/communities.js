@@ -23,10 +23,11 @@ const { MERIT_RULE, meritCountSql, meritConditionSql, titleFor, nextTitle } = re
 const { ownOrDuoMissionSql } = require('../lib/mission-participation');
 const { andNotBlocked, blockedEitherWay, activePairBetween } = require('../lib/community-blocks');
 const { avatarSql, cleanAvatar } = require('../lib/avatars');
+const { hiddenSql, pausedBody, publicCommunity, hiddenCommunityGate } = require('../lib/hidden-content');
 const { denySuspended, suspendedSql } = require('../lib/suspension');
 // A regra da denúncia é lida no módulo a cada pedido (os testes trocam).
 const participationRules = require('../lib/community-participation');
-const { participationOf, participationFor, participationLockedBody } = participationRules;
+const { participationOf, participationFor, participationLockedBody, countingReportRows, reporterParticipates } = participationRules;
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const {
   URGENT_REASON,
@@ -226,7 +227,7 @@ function getCommunityAccess(community, post) {
   const canCreateInternalMissions = isMember && missionsDone >= 1;
   const canViewInternalMissions = isMember && (totalDays >= 5 || missionsDone >= 1);
 
-  return {
+  const access = {
     is_member: isMember,
     missions_done: missionsDone,
     total_days: totalDays,
@@ -239,6 +240,9 @@ function getCommunityAccess(community, post) {
     can_create_internal_missions: canCreateInternalMissions,
     mission_requirement: 'Conclui 1 missão nesta categoria para criares missões internas.'
   };
+  if (!community?.hidden_at) return access;
+  const paused = pausedBody();
+  return { ...access, can_post_forum: false, post_code: paused.code, post_requirement: paused.error };
 }
 
 // Pode participar desta comunidade (postar, comentar, apoiar)? Decisão de
@@ -278,30 +282,6 @@ async function participationRefusal(userId, community, deviceTimezone = null) {
   if (access.ok) return null;
   if (access.unavailable) return { status: 503, body: { error: POST_AREAS_UNAVAILABLE_MESSAGE, code: 'unavailable' } };
   return { status: 403, body: access.body };
-}
-
-// Denúncias que contam para ESCONDER (decisão de 01/12, «Sim nas 3»): só as
-// de quem participa da área (7 dias cumpridos). A de quem ainda não participa
-// fica gravada e vai para a fila do admin, mas não esconde sozinha (nem pelo
-// «perigoso») e não entra nas 3 pessoas. A conta é feita na hora de contar.
-// Comunidade sem área (antiga): todas contam, como antes.
-// rows: [{ reporter_id, reason, fast_track, total }]; known: Map id -> bool.
-async function countingReportRows(rows, community, executor, known) {
-  if (!isValidArea(community.area)) return rows;
-  const cache = new Map(known);
-  const counted = [];
-  for (const row of rows) {
-    const id = Number(row.reporter_id);
-    if (!cache.has(id)) cache.set(id, (await participationOf(id, community.area, executor)).allowed);
-    if (cache.get(id)) counted.push(row);
-  }
-  return counted;
-}
-
-// Quem denuncia participa da área? (comunidade sem área: sim, como antes).
-async function reporterParticipates(userId, community, executor) {
-  if (!isValidArea(community.area)) return true;
-  return (await participationOf(userId, community.area, executor)).allowed;
 }
 
 // O post é de quem pede? (is_mine). O user_id serve só dentro do servidor,
@@ -606,6 +586,7 @@ router.delete('/admin/comments/:commentId', auth, async (req, res) => {
 // Sem a confirmação: 403 com code adult_confirmation_required.
 // ============================================
 router.use(adultGate);
+router.param('slug', hiddenCommunityGate);
 
 // ============================================
 // LISTAR COMUNIDADES
@@ -622,10 +603,11 @@ router.get('/', auth, async (req, res) => {
        FROM communities c
        LEFT JOIN community_members cm
          ON cm.community_id = c.id AND cm.user_id = $1
+       WHERE NOT ${hiddenSql('c')} OR cm.user_id IS NOT NULL OR c.created_by = $1
        ORDER BY c.is_default DESC, c.member_count DESC`,
       [userId]
     );
-    res.json(result.rows);
+    res.json(result.rows.map((row) => publicCommunity(row, userId)));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao listar comunidades.' });
   }
@@ -647,6 +629,7 @@ router.get('/suggest/:category', auth, async (req, res) => {
        LEFT JOIN community_members cm
          ON cm.community_id = c.id AND cm.user_id = $1
        WHERE c.category = $2
+         AND NOT ${hiddenSql('c')}
        ORDER BY c.member_count DESC
        LIMIT 3`,
       [req.user.userId, req.params.category]
@@ -654,7 +637,7 @@ router.get('/suggest/:category', auth, async (req, res) => {
 
     res.json({
       category: req.params.category,
-      suggestions: result.rows,
+      suggestions: result.rows.map((row) => publicCommunity(row, req.user.userId)),
       message: result.rows.length > 0
         ? `Encontrámos ${result.rows.length} comunidade(s) para o teu objetivo!`
         : 'Ainda não há comunidades nesta categoria. Sê o primeiro a criar uma!'
@@ -725,6 +708,7 @@ router.get('/smart-suggest/:missionId', auth, async (req, res) => {
        FROM communities c
        LEFT JOIN community_members cm ON cm.community_id = c.id AND cm.user_id = $1
        WHERE c.category = $2
+         AND NOT ${hiddenSql('c')}
        ORDER BY c.member_count DESC LIMIT 1`,
       [userId, mission.category]
     );
@@ -800,7 +784,8 @@ router.get('/recommended/:missionId', auth, async (req, res) => {
        FROM communities c
        LEFT JOIN community_members cm
          ON cm.community_id = c.id AND cm.user_id = $1
-       WHERE c.area = $2`,
+       WHERE c.area = $2
+         AND NOT ${hiddenSql('c')}`,
       [userId, mission.area]
     );
     res.json({
@@ -973,7 +958,7 @@ router.get('/:slug', auth, async (req, res) => {
     }
 
     res.json({
-      community,
+      community: publicCommunity(community, userId),
       ranking,
       posts,
       access,
@@ -1430,6 +1415,9 @@ router.post('/:slug/posts', auth, async (req, res) => {
     const community = commRes.rows[0];
     if (!community) return res.status(404).json({ error: 'Comunidade não encontrada.' });
 
+    // Escondida (migração 035): quem está dentro lê, mas não publica.
+    if (community.hidden_at) return res.status(403).json(pausedBody());
+
     // 7 dias cumpridos numa missão da área (decisão de 30/11). Vem antes de
     // «ser membro»: quem não tem os 7 dias nem consegue entrar, então a
     // resposta útil é quanto falta. Antes da 013: 503 calmo, nada gravado.
@@ -1815,6 +1803,7 @@ router.post('/:slug/posts/:postId/comments', auth, async (req, res) => {
   try {
     const target = await commentPostTarget(req, res);
     if (!target) return;
+    if (target.community.hidden_at) return res.status(403).json(pausedBody());
     if (isReadOnlyCommunity(target.community.slug)) {
       return res.status(403).json({ error: COMMENT_READ_ONLY_MESSAGE, code: 'read_only' });
     }

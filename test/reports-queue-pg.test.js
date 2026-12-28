@@ -139,13 +139,13 @@ test('Postgres: fila de denúncias da equipe', {
   // Inexistente ou número inválido: 404. Sem denúncia: 409.
   for (const id of [999999, 0, 'x', '99999999999']) {
     assert.equal((await call('POST', `/admin/comments/${id}/restore`, 1)).status, 404);
-    assert.equal((await call('DELETE', `/admin/comments/${id}`, 1)).status, 404);
+    assert.equal((await call('DELETE', `/admin/comments/${id}`, 1, { rule: 2 })).status, 404);
   }
   assert.equal((await call('POST', `/admin/comments/${limpo}/restore`, 1)).status, 409);
 
   // Apagar: some com as denúncias; duas vezes, 404. Os outros ficam.
-  assert.deepEqual((await call('DELETE', `/admin/comments/${comum}`, 1)).body, { deleted: true, comment_id: comum });
-  assert.equal((await call('DELETE', `/admin/comments/${comum}`, 1)).status, 404);
+  assert.deepEqual((await call('DELETE', `/admin/comments/${comum}`, 1, { rule: 2 })).body, { deleted: true, comment_id: comum });
+  assert.equal((await call('DELETE', `/admin/comments/${comum}`, 1, { rule: 2 })).status, 404);
   assert.equal((await q('SELECT COUNT(*)::int n FROM community_comment_reports WHERE comment_id = $1', [comum]))[0].n, 0);
   assert.equal((await q('SELECT COUNT(*)::int n FROM community_comments'))[0].n, 2);
 
@@ -236,7 +236,7 @@ test('Postgres: fila de denúncias da equipe', {
     const some = await novoAlvo(comComentario);
     const ultima = denunciar(1043, some.post, some.comentario, 'spam', 'devagar');
     await esperar('PgSleep');
-    assert.equal((await call('DELETE', `/admin/posts/${some.post}`, 1)).status, 200);
+    assert.equal((await call('DELETE', `/admin/posts/${some.post}`, 1, { rule: 2 })).status, 200);
     await ultima;
     assert.equal((await q('SELECT COUNT(*)::int n FROM community_posts WHERE id = $1', [some.post]))[0].n, 0);
   }
@@ -277,6 +277,6 @@ test('Postgres: fila de denúncias da equipe', {
 
   // Sem a migração 018: 503 calmo nas três rotas; os posts seguem funcionando.
   await q('DROP TABLE community_comment_supports, community_comment_reports, community_comments CASCADE');
-  for (const [m, p] of rotas) assert.equal((await call(m, p, 1)).status, 503, `${m} ${p}`);
+  for (const [m, p] of rotas) assert.equal((await call(m, p, 1, m === 'DELETE' ? { rule: 2 } : undefined)).status, 503, `${m} ${p}`);
   assert.equal((await call('GET', '/admin/hidden-posts', 1)).status, 200);
 });

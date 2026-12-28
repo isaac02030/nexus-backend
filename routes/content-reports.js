@@ -7,7 +7,8 @@
 //      em que apareceu (lib/reported-person.js), nunca por um número dela
 // POST /api/content-reports/block                 { from, id, community? }
 // GET  /api/content-reports/admin                 fila da equipe
-// POST /api/content-reports/admin/:kind/:id/hide     esconde
+// POST /api/content-reports/admin/:kind/:id/hide     { rule } esconde; rule: a
+//      regra quebrada, 1 a 4 (lib/moderation-decisions.js)
 // POST /api/content-reports/admin/:kind/:id/restore  volta a aparecer; se está
 //      visível, ignora as denúncias. { seen_reports } como na fila de posts.
 //
@@ -20,7 +21,8 @@
 // Não se denuncia o que é do Nexus nem o que a própria pessoa criou.
 // Pessoa NUNCA se esconde nem se suspende sozinha: só a equipe decide. Na fila
 // ela é o nome público e o número da denúncia mais antiga; só tem «restore»
-// (ignorar) e suspender. Depois de ignorada, a mesma conta pode denunciar a
+// (ignorar) e suspender; as duas fecham as denúncias e dão «reviewed» a quem
+// denunciou. Depois disso, a mesma conta pode denunciar a
 // mesma pessoa de novo. A denúncia guarda de onde a pessoa foi vista, e a fila
 // lê na hora o texto do post ou comentário de origem, ou o nome da comunidade ou
 // maratona, se ainda existe.
@@ -40,10 +42,13 @@ const { ensureAdmin } = require('../lib/admin');
 const { makeAdultGate } = require('../lib/adult-gate');
 const { classifyNote } = require('../lib/crisis-filter');
 const { NOTE_MAX_CHARS, noteLength, tooLongToFilter } = require('../lib/note-limit');
-const { URGENT_REASON, FAST_TRACK_PER_DAY, isValidReason, shouldHide } = require('../lib/post-reports');
+const { URGENT_REASON, FAST_TRACK_PER_DAY, isValidReason, shouldHide, pickHiddenReason } = require('../lib/post-reports');
 const { countingReportRows, reporterParticipates } = require('../lib/community-participation');
 const { isOfficial } = require('../lib/hidden-content');
-const { ACCOUNT_DELETION_LOCK_SQL } = require('../lib/account-deletion');
+const {
+  RULE_REQUIRED, DECISIONS_UNAVAILABLE, parseRule, decisionsReady, teamTransaction,
+  revertHide, recordAutomaticHide, recordOutcomes, recordTeamHide, recordPersonReviewed, OPEN_PERSON_REPORTS_SQL
+} = require('../lib/moderation-decisions');
 const { resolvePerson } = require('../lib/reported-person');
 const { blockAuthor, blockFailed } = require('../lib/community-blocks');
 const { noticeReportAfterResponse } = require('../lib/report-notice');
@@ -82,7 +87,7 @@ const KINDS = {
     table: 'communities',
     column: 'community_id',
     // Área: quem denuncia precisa participar dela para esconder sozinho.
-    find: `SELECT c.id, c.created_by, c.is_default, c.hidden_at, c.restored_at, to_jsonb(c) ->> 'area' AS area
+    find: `SELECT c.id, c.created_by, c.created_at, c.is_default, c.hidden_at, c.restored_at, to_jsonb(c) ->> 'area' AS area
            FROM communities c WHERE c.id = $1 FOR NO KEY UPDATE OF c`,
     fields: 't.name, t.slug, t.category, t.description, t.icon',
     join: ''
@@ -90,7 +95,7 @@ const KINDS = {
   community_mission: {
     table: 'community_missions',
     column: 'community_mission_id',
-    find: `SELECT cm.id, cm.created_by, cm.hidden_at, cm.restored_at, to_jsonb(c) ->> 'area' AS area
+    find: `SELECT cm.id, cm.created_by, cm.created_at, cm.hidden_at, cm.restored_at, to_jsonb(c) ->> 'area' AS area
            FROM community_missions cm JOIN communities c ON c.id = cm.community_id
            WHERE cm.id = $1 AND cm.mode = 'maratona' AND cm.start_day IS NOT NULL
            FOR NO KEY UPDATE OF cm`,
@@ -195,25 +200,22 @@ router.post('/admin/:kind/:id/:action', auth, async (req, res) => {
   if (!(kind || person) || !id || !['hide', 'restore'].includes(req.params.action)) return res.status(404).json({ error: MSG.modNotFound });
   const seen = Number.isInteger(req.body?.seen_reports) && req.body.seen_reports >= 0 ? req.body.seen_reports : null;
   const hide = req.params.action === 'hide';
+  const rule = parseRule(req.body);
+  if (hide && !rule) return res.status(400).json(RULE_REQUIRED);
   try {
-    const out = await inTransaction(async (client) => {
+    const out = await teamTransaction(async (client) => {
       if (person) {
         // Nada para esconder nem travar: só as denúncias lidas aqui se resolvem,
-        // e uma que chegue agora continua na fila. A trava da exclusão de conta
-        // vem antes: apagar posts mexe nas mesmas linhas (origem fica vazia).
-        await client.query(ACCOUNT_DELETION_LOCK_SQL);
-        const pending = (await client.query(
-          `SELECT id FROM content_reports
-           WHERE resolved_at IS NULL AND reported_user_id = (
-             SELECT reported_user_id FROM content_reports WHERE id = $1 AND resolved_at IS NULL)`, [id]
-        )).rows.map((r) => r.id);
+        // e uma que chegue agora continua na fila.
+        const pending = (await client.query(OPEN_PERSON_REPORTS_SQL, [id])).rows.map((r) => r.id);
         if (!pending.length || (seen !== null && pending.length > seen)) {
           return { undo: true, status: 409, body: { error: MSG.modNothing } };
         }
+        if (await decisionsReady(client)) await recordPersonReviewed(client, pending);
         await client.query('UPDATE content_reports SET resolved_at = NOW() WHERE id = ANY($1::int[])', [pending]);
         return { status: 200, body: { restored: true, id } };
       }
-      const item = (await client.query(`SELECT hidden_at FROM ${kind.table} WHERE id = $1 FOR NO KEY UPDATE`, [id])).rows[0];
+      const item = (await client.query(`SELECT hidden_at, created_by, created_at FROM ${kind.table} WHERE id = $1 FOR NO KEY UPDATE`, [id])).rows[0];
       if (!item) return { undo: true, status: 404, body: { error: MSG.modNotFound } };
       const pending = (await client.query(
         `SELECT id FROM content_reports WHERE ${kind.column} = $1 AND resolved_at IS NULL`, [id]
@@ -221,9 +223,19 @@ router.post('/admin/:kind/:id/:action', auth, async (req, res) => {
       if ((!item.hidden_at && !pending.length) || (!hide && seen !== null && pending.length > seen)) {
         return { undo: true, status: 409, body: { error: MSG.modNothing } };
       }
+      const recorded = await decisionsReady(client);
       if (hide) {
+        if (!recorded) return { undo: true, status: 503, body: DECISIONS_UNAVAILABLE };
         await client.query(`UPDATE ${kind.table} SET hidden_at = NOW() WHERE id = $1 AND hidden_at IS NULL`, [id]);
+        await recordTeamHide(client, {
+          userId: item.created_by, kind: req.params.kind, itemId: id, itemDate: item.created_at, rule, fromReport: true
+        }, !!item.hidden_at);
+        await recordOutcomes(client, req.params.kind, 'removed', { itemId: id });
         return { status: 200, body: { hidden: true, id } };
+      }
+      if (recorded) {
+        await recordOutcomes(client, req.params.kind, 'kept', { itemId: id });
+        await revertHide(client, req.params.kind, id);
       }
       await client.query(`UPDATE ${kind.table} SET hidden_at = NULL, restored_at = NOW() WHERE id = $1`, [id]);
       await client.query('UPDATE content_reports SET resolved_at = NOW() WHERE id = ANY($1::int[])', [pending]);
@@ -312,8 +324,12 @@ router.post('/', auth, async (req, res) => {
            WHERE ${kind.column} = $1 AND resolved_at IS NULL`,
           [id]
         )).rows;
-        if (shouldHide(await countingReportRows(rows, item, client, [[userId, participates]]))) {
+        const counted = await countingReportRows(rows, item, client, [[userId, participates]]);
+        if (shouldHide(counted)) {
           await client.query(`UPDATE ${kind.table} SET hidden_at = NOW() WHERE id = $1`, [id]);
+          await recordAutomaticHide(client, {
+            userId: item.created_by, kind: kindName, itemId: id, itemDate: item.created_at, reason: pickHiddenReason(counted)
+          });
         }
       }
       return { status: 201, body: { reported: true, message: MSG.done } };

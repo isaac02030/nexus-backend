@@ -96,7 +96,7 @@ test('Postgres: denunciar maratona e comunidade', {
     return { status: r.status, body: await r.json() };
   };
   const report = (user, kind, id, more = {}) => call('POST', '/content-reports', user, { kind, id, reason: 'ofensa', ...more });
-  const act = (kind, id, action, body, who = 1) => call('POST', `/content-reports/admin/${kind}/${id}/${action}`, who, body);
+  const act = (kind, id, action, body, who = 1) => call('POST', `/content-reports/admin/${kind}/${id}/${action}`, who, { rule: 2, ...body });
   const fila = async () => (await call('GET', '/content-reports/admin', 1)).body;
   const slugs = async (user) => (await call('GET', '/communities', user)).body.map((c) => c.slug);
   const titles = async (user) => (await call('GET', '/community-missions/leitura', user)).body.marathons.map((m) => m.title);
@@ -113,7 +113,7 @@ test('Postgres: denunciar maratona e comunidade', {
   assert.deepEqual([crisisNow.status, crisisNow.body.crisis, crisisNow.body.reported], [200, true, false]);
   assert.equal((await call('GET', '/content-reports/admin', 1)).status, 503);
   assert.equal((await act('community', turma, 'hide')).status, 503);
-  assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind: 'community', id: turma })).status, 503);
+  assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind: 'community', id: turma, rule: 1 })).status, 503);
   assert.ok((await slugs(N)).includes('turma'));
   assert.equal((await call('GET', '/communities/turma', N)).status, 200);
   assert.deepEqual(await titles(N), ['Maratona', 'Da equipe']);
@@ -126,6 +126,7 @@ test('Postgres: denunciar maratona e comunidade', {
   // A 035 duas vezes, sem reaplicar o papel do app.
   psqlFile(MIGRATION);
   psqlFile(MIGRATION);
+  psqlFile(path.join(repoRoot, 'migrations', '036_moderation_decisions.sql'));
   assert.equal((await q(`SELECT COUNT(*)::int n FROM schema_migrations WHERE version = '035_content_reports'`))[0].n, 1);
 
   // ---------- Negados ----------
@@ -242,13 +243,13 @@ test('Postgres: denunciar maratona e comunidade', {
     assert.equal((await act(kind, id, 'hide')).status, 200);
     assert.equal(await hidden(), true);
     // Suspender a partir do item: acha quem criou, sem dizer quem é.
-    const s = await call('POST', '/users/admin/suspensions', 1, { kind, id });
+    const s = await call('POST', '/users/admin/suspensions', 1, { kind, id, rule: 1 });
     assert.equal(s.status, 200, JSON.stringify(s.body));
     assert.doesNotMatch(JSON.stringify(s.body), /apelido|user_id/);
     assert.deepEqual((await q('SELECT id FROM users WHERE suspended_at IS NOT NULL')).map((u) => u.id), [C]);
     await q('UPDATE users SET suspended_at = NULL');
     await reset();
-    assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind, id })).status, 404, 'sem denúncia');
+    assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind, id, rule: 1 })).status, 404, 'sem denúncia');
   }
 
   // A mesma regra da conta suspensa em posts e comentários.
@@ -430,7 +431,7 @@ test('Postgres: denunciar maratona e comunidade', {
   await q('DELETE FROM community_members WHERE user_id = $1', [C]);
   assert.equal((await call('DELETE', '/users/me', C, { password: 'senha-de-teste' })).body.deleted, true);
   assert.equal((await fila()).communities.length, 1);
-  assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind: 'community', id: turma })).status, 404);
+  assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind: 'community', id: turma, rule: 1 })).status, 404);
   assert.equal((await report(B, 'community', turma)).status, 201, 'sem autor não é do Nexus');
   // Quem denunciou exclui a conta: a denúncia sai; o escondido continua na fila.
   assert.equal((await act('community', turma, 'hide')).status, 200);

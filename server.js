@@ -73,6 +73,8 @@ const userRoutes    = require('./routes/users');
 app.use('/api/users', userRoutes);
 // Suspender conta (só a equipe, migração 034).
 app.use('/api/users/admin/suspensions', require('./routes/suspensions'));
+// Decisões sobre a própria conta e resultado das próprias denúncias (036).
+app.use('/api/users/me', require('./routes/decisions'));
 // POST /api/users/register  → criar conta
 // POST /api/users/login     → entrar
 

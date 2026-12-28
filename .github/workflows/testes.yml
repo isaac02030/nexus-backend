@@ -73,8 +73,12 @@ jobs:
           DUO_ASSISTANT_TEST_DATABASE_URL nexus_duo_assistant_test
           DUO_EXIT_TEST_DATABASE_URL nexus_duo_exit_test
           MARATHON_TEST_DATABASE_URL nexus_marathon_test
+          DECISIONS_TEST_DATABASE_URL nexus_decisions_test
           MERIT_TEST_DATABASE_URL nexus_merit_test
           MISSION_CONTEXT_TEST_DATABASE_URL nexus_mission_context_test
+          MISSION_VIEW_TEST_DATABASE_URL nexus_mission_view_test
+          OWN_CHECKIN_TEST_DATABASE_URL nexus_own_checkin_test
+          PAIR_CONTACT_TEST_DATABASE_URL nexus_pair_contact_test
           OWNER_ONLY_TEST_DATABASE_URL nexus_owner_only_test
           PAIR_WINDOW_TEST_DATABASE_URL nexus_pair_window_test
           PERSON_REPORTS_TEST_DATABASE_URL nexus_person_reports_test

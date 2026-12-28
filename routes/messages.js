@@ -12,7 +12,9 @@ const { NOTE_MAX_CHARS, noteLength, validateNoteLimit, tooLongToFilter } = requi
 const { messagesAllowedSql } = require('../lib/notification-preferences');
 const { sendNotification } = require('./notifications');
 const { endMatchInTransaction } = require('./missions');
-const { ACCOUNT_DELETION_LOCK_SQL, ACCOUNT_DELETION_TIMEOUT_SQL } = require('../lib/account-deletion');
+const {
+  RULE_REQUIRED, DECISIONS_UNAVAILABLE, parseRule, decisionsReady, teamTransaction, recordDecision, recordOutcomes
+} = require('../lib/moderation-decisions');
 const { clearPairTexts } = require('../lib/duo-exit');
 const { ensureAdmin } = require('../lib/admin');
 const { REPORT_REASONS, isValidReason, reasonLabel } = require('../lib/post-reports');
@@ -348,7 +350,8 @@ router.post('/:missionId/block', auth, async (req, res) => {
       // Duo na mesma missão: a missão fica com o dono, em Solo.
       await client.query(
         `UPDATE missions
-         SET mode = 'solo', partner_id = NULL, partner_contact = NULL, match_preference = NULL, pair_started_at = NULL
+         SET mode = 'solo', partner_id = NULL, match_preference = NULL, pair_started_at = NULL,
+             user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE user_contact END, partner_contact = NULL
          WHERE id = $1`,
         [mission.id]
       );
@@ -530,8 +533,9 @@ router.get('/admin/reports', auth, async (req, res) => {
 // AGIR NUMA DENÚNCIA DO CHAT (só admin). As duas não têm volta.
 // POST /api/messages/admin/reports/:id/dismiss        → apaga só esta denúncia;
 //      a mensagem fica. Outra denúncia da mesma mensagem continua na fila.
-// POST /api/messages/admin/reports/:id/delete-message → apaga a mensagem para
-//      os dois (ela some da conversa) e as denúncias dela (ON DELETE CASCADE).
+// POST /api/messages/admin/reports/:id/delete-message { rule } → apaga a mensagem
+//      para os dois (ela some da conversa) e as denúncias dela (ON DELETE CASCADE).
+//      rule: a regra quebrada, 1 a 4 (lib/moderation-decisions.js).
 //
 // O id é o da DENÚNCIA: mensagem sem denúncia não tem como ser apagada aqui.
 // Par encerrado ou bloqueado não muda nada: a denúncia continua valendo.
@@ -542,32 +546,38 @@ router.get('/admin/reports', auth, async (req, res) => {
 // depois as mensagens; aqui, o contrário. Sem ela, uma esperaria pela outra.
 // Cada DELETE vem depois da trava, para enxergar o que a espera deixou gravado.
 // ============================================
-async function deleteFromQueue(sql, reportId) {
-  const client = await db.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query(ACCOUNT_DELETION_TIMEOUT_SQL);
-    await client.query(ACCOUNT_DELETION_LOCK_SQL);
-    const result = await client.query(sql, [reportId]);
-    await client.query('COMMIT');
-    return result.rowCount === 1;
-  } catch (err) {
-    try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
-    throw err;
-  } finally {
-    client.release();
-  }
+const REPORTED_MESSAGE_SQL = `
+  SELECT m.id, m.sender_id, m.created_at FROM message_reports r
+  JOIN messages m ON m.id = r.message_id WHERE r.id = $1 FOR UPDATE OF m`;
+
+async function dismissReport(client, reportId) {
+  if (await decisionsReady(client)) await recordOutcomes(client, 'message', 'kept', { reportId });
+  const gone = await client.query('DELETE FROM message_reports WHERE id = $1', [reportId]);
+  return gone.rowCount === 1 ? {} : { undo: true, status: 404, body: { error: MOD_REPORT_NOT_FOUND_MESSAGE } };
 }
 
-function queueAction(sql, done) {
+async function deleteReportedMessage(client, reportId, rule) {
+  if (!await decisionsReady(client)) return { undo: true, status: 503, body: DECISIONS_UNAVAILABLE };
+  const message = (await client.query(REPORTED_MESSAGE_SQL, [reportId])).rows[0];
+  if (!message) return { undo: true, status: 404, body: { error: MOD_REPORT_NOT_FOUND_MESSAGE } };
+  await recordDecision(client, {
+    userId: message.sender_id, measure: 'deleted', kind: 'message', itemId: message.id, itemDate: message.created_at, rule, fromReport: true
+  });
+  await recordOutcomes(client, 'message', 'removed', { itemId: message.id });
+  await client.query('DELETE FROM messages WHERE id = $1', [message.id]);
+  return {};
+}
+
+function queueAction(action, done, { needsRule = false } = {}) {
   return async (req, res) => {
     if (!ensureAdmin(req, res)) return;
     const reportId = parseId(req.params.id);
     if (!reportId) return res.status(404).json({ error: MOD_REPORT_NOT_FOUND_MESSAGE });
+    const rule = parseRule(req.body);
+    if (needsRule && !rule) return res.status(400).json(RULE_REQUIRED);
     try {
-      if (!await deleteFromQueue(sql, reportId)) {
-        return res.status(404).json({ error: MOD_REPORT_NOT_FOUND_MESSAGE });
-      }
+      const out = await teamTransaction((client) => action(client, reportId, rule));
+      if (out.undo) return res.status(out.status).json(out.body);
       res.json({ [done]: true, report_id: reportId });
     } catch (err) {
       // Sem log: nada da conversa vai para o console.
@@ -577,11 +587,8 @@ function queueAction(sql, done) {
   };
 }
 
-router.post('/admin/reports/:id/dismiss', auth, queueAction(
-  'DELETE FROM message_reports WHERE id = $1', 'dismissed'));
-
-router.post('/admin/reports/:id/delete-message', auth, queueAction(
-  'DELETE FROM messages WHERE id = (SELECT message_id FROM message_reports WHERE id = $1)', 'deleted'));
+router.post('/admin/reports/:id/dismiss', auth, queueAction(dismissReport, 'dismissed'));
+router.post('/admin/reports/:id/delete-message', auth, queueAction(deleteReportedMessage, 'deleted', { needsRule: true }));
 
 // ============================================
 // VER CONVERSA DE UMA MISSAO

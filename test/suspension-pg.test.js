@@ -109,14 +109,14 @@ test('Postgres: conta suspensa', {
   };
   const suspended = (r) => r.status === 403 && r.body.code === 'account_suspended';
   const ADM = '/api/users/admin/suspensions';
-  const suspend = (kind, id, who = 1) => call('POST', ADM, who, { kind, id });
+  const suspend = (kind, id, who = 1) => call('POST', ADM, who, { kind, id, rule: 1 });
 
   // ---------- Servidor novo, banco SEM a 034 ----------
   assert.equal((await call('POST', '/api/users/login', null, { email: `falso${S}@exemplo.test`, password: 'senha-de-teste' })).status, 200);
   assert.equal((await call('GET', '/api/users/me', S)).status, 200);
   assert.equal((await call('GET', '/api/communities/leitura', S)).body.ranking.top.length, 2);
   assert.equal((await call('POST', '/api/communities/leitura/posts', S, { content: 'Antes da migração' })).status, 201);
-  for (const [m, p, b] of [['POST', ADM, { kind: 'message_report', id: 1 }], ['GET', ADM], ['DELETE', `${ADM}/AAAA-BBBB-CCCC`]]) {
+  for (const [m, p, b] of [['POST', ADM, { kind: 'message_report', id: 1, rule: 1 }], ['GET', ADM], ['DELETE', `${ADM}/AAAA-BBBB-CCCC`]]) {
     const r = await call(m, p, 1, b);
     assert.ok(m === 'POST' ? r.status === 404 : r.status === 503, `${m} sem a 034: ${r.status}`);
   }
@@ -127,6 +127,9 @@ test('Postgres: conta suspensa', {
   // A 034 duas vezes, sem reaplicar o papel do app.
   psqlFile(MIGRATION);
   psqlFile(MIGRATION);
+  assert.equal((await suspend('message_report', report)).body.error, 'Esta ação ainda não está disponível: falta aplicar a migração 036.');
+  assert.equal((await q('SELECT COUNT(*)::int n FROM users WHERE suspended_at IS NOT NULL'))[0].n, 0, 'sem a 036, nada muda');
+  psqlFile(path.join(repoRoot, 'migrations', '036_moderation_decisions.sql'));
   assert.equal((await q(`SELECT COUNT(*)::int n FROM schema_migrations WHERE version = '034_suspended_at'`))[0].n, 1);
   assert.equal((await q('SELECT COUNT(*)::int n FROM users WHERE suspended_at IS NOT NULL'))[0].n, 0);
   await q(`DELETE FROM community_posts WHERE content = 'Antes da migração'`);

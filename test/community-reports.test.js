@@ -40,6 +40,7 @@ function resetDb() {
   db.clock = 1000;
   db.queries = [];
   db.missingSchema = false;
+  db.decisions = false;
   db.notAdult = new Set();
 }
 
@@ -162,6 +163,13 @@ function handle(sql, params = []) {
   if (/^SELECT id FROM community_posts WHERE id = \$1 FOR UPDATE$/i.test(text)) {
     const p = db.posts.find((item) => item.id === params[0]);
     return { rows: p ? [{ id: p.id }] : [] };
+  }
+
+  // Apagar pela equipe (migração 036 aplicada só neste caso).
+  if (/^SELECT to_regclass\('moderation_decisions'\)/i.test(text)) return { rows: [{ ready: db.decisions }] };
+  if (/^SELECT i\.user_id, i\.created_at, .* FROM community_posts i WHERE i\.id = \$1 FOR UPDATE OF i$/i.test(text)) {
+    const p = db.posts.find((item) => item.id === params[0]);
+    return { rows: p ? [{ user_id: p.user_id, created_at: p.created_at, reported: true }] : [] };
   }
 
   if (/^DELETE FROM community_posts WHERE id = \$1/i.test(text)) {
@@ -706,12 +714,20 @@ describe('comunidade: denúncia, post escondido e moderação', { concurrency: 1
     addMember(5);
     await report(5);
     const t = tokenFor(ADMIN);
-    const del = await request('DELETE', '/api/communities/admin/posts/10', { token: t });
+    const apagar = (body) => request('DELETE', '/api/communities/admin/posts/10', { token: t, body });
+    for (const body of [undefined, {}, { rule: 0 }, { rule: 5 }, { rule: '2' }, { rule: 1.5 }, { rule: null }, { rule: [2] }, { regra: 2 }]) {
+      const semRegra = await apagar(body);
+      assert.deepEqual([semRegra.status, semRegra.body.code], [400, 'rule_required'], JSON.stringify(body));
+    }
+    assert.equal((await apagar({ rule: 2 })).status, 503, 'sem a 036, não apaga sem registrar o motivo');
+    assert.equal(db.posts.some((p) => p.id === 10), true);
+    db.decisions = true;
+    const del = await apagar({ rule: 2 });
     assert.equal(del.status, 200);
     assert.equal(del.body.deleted, true);
     assert.equal(db.posts.some((p) => p.id === 10), false);
     assert.equal(db.reports.length, 0);
-    const again = await request('DELETE', '/api/communities/admin/posts/10', { token: t });
+    const again = await apagar({ rule: 2 });
     assert.equal(again.status, 404);
   });
 

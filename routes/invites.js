@@ -247,7 +247,8 @@ router.post('/preview', auth, async (req, res) => {
         kind: invite.kind,
         owner_name: invite.owner_name,
         title: invite.title,
-        category: invite.category,
+        // A tela do convite não mostra a categoria; no Rival ela não sai.
+        ...(invite.kind === 'rival' ? {} : { category: invite.category }),
         expires_at: invite.expires_at
       }
     });

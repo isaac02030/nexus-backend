@@ -40,10 +40,14 @@ router.post('/', auth, async (req, res) => {
     const isUser = mission.user_id === userId;
     const field  = isUser ? 'user_contact' : 'partner_contact';
 
-    await db.query(
-      `UPDATE missions SET ${field} = $1 WHERE id = $2`,
-      [contact.trim(), mission_id]
+    // Confere de novo ao gravar: o par pode ter acabado neste meio tempo.
+    const saved = await db.query(
+      `UPDATE missions SET ${field} = $1
+       WHERE id = $2 AND ${isUser ? 'user_id' : 'partner_id'} = $3 AND status = 'completed'
+       RETURNING id`,
+      [contact.trim(), mission_id, userId]
     );
+    if (!saved.rows[0]) return res.status(404).json({ error: 'Missão não encontrada.' });
 
     // Verificar se o outro também já abriu a porta
     const updated = await db.query(

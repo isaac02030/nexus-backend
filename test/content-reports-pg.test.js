@@ -174,12 +174,15 @@ test('Postgres: denunciar maratona e comunidade', {
     for (let i = 0; i < 100 && !mails.length; i += 1) await new Promise((r) => setTimeout(r, 10));
     assert.equal(mails.length, 1, 'aviso à equipe');
     assert.doesNotMatch(mails[0], /perigoso|Observação|turma|Maratona|apelido/);
+    // A comum que vem depois tem a sua própria vez na hora (lib/report-notice.js).
     const again = await report(N, kind, id);
     assert.deepEqual([again.status, again.body.already_reported], [409, true]);
     // Crise na observação: a denúncia vale, o texto não fica.
     const crisis = await report(A, kind, id, { details: CRISIS });
     assert.deepEqual([crisis.status, crisis.body.crisis, crisis.body.reported], [201, true, true]);
     assert.equal((await q(`SELECT details FROM content_reports WHERE reporter_id = $1 AND ${column} = $2`, [A, id]))[0].details, null);
+    for (let i = 0; i < 100 && mails.length < 2; i += 1) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(mails.length, 2, 'o motivo chega ao aviso');
     assert.equal((await report(B, kind, id)).status, 201);
     assert.equal(await hidden(), false, '2 que participam e 1 que não');
     assert.equal((await report(D, kind, id)).status, 201);

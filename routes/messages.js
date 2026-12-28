@@ -421,7 +421,10 @@ router.post('/:messageId/report', auth, async (req, res) => {
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
 
     // A mensagem tem de estar numa conversa de quem denuncia: na missão dela
-    // (dona ou parceira) ou na missão do par ativo dela.
+    // (dona ou parceira) ou na missão do par ativo dela. Par que já acabou (sair
+    // ou bloquear não livra da denúncia): só as mensagens do tempo em que os dois
+    // eram par. No Duo na mesma missão, quem diz isso é o último convite usado
+    // antes da mensagem; as da dupla seguinte não entram.
     const msgRes = await client.query(
       `SELECT msg.id, msg.sender_id
        FROM messages msg
@@ -432,9 +435,18 @@ router.post('/:messageId/report', auth, async (req, res) => {
            OR EXISTS (
              SELECT 1 FROM mission_matches mm
              JOIN missions mine ON mine.id IN (mm.mission_a_id, mm.mission_b_id)
-             WHERE mm.status = 'active'
+             WHERE (mm.status = 'active' OR msg.created_at BETWEEN mm.created_at AND mm.ended_at)
                AND mi.id IN (mm.mission_a_id, mm.mission_b_id)
                AND mine.user_id = $2
+           )
+           OR EXISTS (
+             SELECT 1 FROM mission_invites i
+             WHERE i.mission_id = mi.id AND i.kind = 'duo' AND i.used_at <= msg.created_at
+               AND $2 IN (i.created_by, i.used_by) AND msg.sender_id IN (i.created_by, i.used_by)
+               AND NOT EXISTS (
+                 SELECT 1 FROM mission_invites later
+                 WHERE later.mission_id = mi.id AND later.used_at > i.used_at AND later.used_at <= msg.created_at
+               )
            )
          )`,
       [messageId, userId]

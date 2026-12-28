@@ -208,11 +208,12 @@ test('Postgres: denunciar e bloquear pessoa', {
   await q('DELETE FROM content_reports');
 
   // ---------- De onde veio ----------
-  const origin = async () => (await people()).flatMap((x) => x.reports.map((r) => [r.source, r.source_text]));
-  for (const [where, text] of [[{ from: 'post', id: post }, 'Um post'], [{ from: 'comment', id: comment }, 'Oi'], [{ from: 'community', id: daPessoa }, null],
-    [{ from: 'community_mission', id: mPessoa }, null], [await byRanking(A), null]]) {
+  const origin = async () => (await people()).flatMap((x) => x.reports.map((r) => [r.source, r.source_text, r.source_name]));
+  for (const [where, text, name] of [[{ from: 'post', id: post }, 'Um post', null], [{ from: 'comment', id: comment }, 'Oi', null],
+    [{ from: 'community', id: daPessoa }, null, 'da-pessoa'], [{ from: 'community_mission', id: mPessoa }, null, 'Da pessoa'],
+    [await byRanking(A), null, 'Leitura']]) {
     assert.equal((await report(A, where)).status, 201);
-    assert.deepEqual(await origin(), [[where.from, text]]);
+    assert.deepEqual(await origin(), [[where.from, text, name]]);
     await q('DELETE FROM content_reports');
   }
   // Lido na hora, sem cópia; apagado o conteúdo, a denúncia fica e o texto some.
@@ -223,11 +224,23 @@ test('Postgres: denunciar e bloquear pessoa', {
   assert.equal((await report(B, { from: 'comment', id: c2 })).status, 201);
   assert.doesNotMatch(JSON.stringify(await reports()), /texto-de-origem/);
   await q(`UPDATE community_posts SET content = 'mudou' WHERE id = $1`, [p2]);
-  assert.deepEqual(await origin(), [['post', 'mudou'], ['comment', 'texto-de-origem']]);
+  assert.deepEqual(await origin(), [['post', 'mudou', null], ['comment', 'texto-de-origem', null]]);
   assert.equal((await call('DELETE', `/communities/admin/posts/${p2}`, 1)).status, 200);
   await q('DELETE FROM community_posts WHERE id = $1', [postQ]); // leva junto o comentário
-  assert.deepEqual(await origin(), [['post', null], ['comment', null]]);
+  assert.deepEqual(await origin(), [['post', null, null], ['comment', null, null]]);
   assert.ok((await reports()).every((r) => r.source_post_id === null && r.source_comment_id === null));
+  await q('DELETE FROM content_reports');
+
+  // Nome lido na hora; apagada a comunidade (e a maratona dentro dela), vira null.
+  const breve = await criar('breve', P);
+  const mBreve = await maratona(P, 'Maratona breve');
+  await q('UPDATE community_missions SET community_id = $2 WHERE id = $1', [mBreve, breve]);
+  assert.equal((await report(A, { from: 'community', id: breve })).status, 201);
+  assert.equal((await report(B, { from: 'community_mission', id: mBreve })).status, 201);
+  await q(`UPDATE communities SET name = 'outro-nome' WHERE id = $1`, [breve]);
+  assert.deepEqual(await origin(), [['community', null, 'outro-nome'], ['community_mission', null, 'Maratona breve']]);
+  await q('DELETE FROM communities WHERE id = $1', [breve]);
+  assert.deepEqual(await origin(), [['community', null, null], ['community_mission', null, null]]);
   await q('DELETE FROM content_reports');
 
   // Só o que quem denuncia consegue ver.
@@ -249,14 +262,60 @@ test('Postgres: denunciar e bloquear pessoa', {
   await q('UPDATE communities SET hidden_at = NULL');
   await q('UPDATE community_missions SET hidden_at = NULL');
   await q('DELETE FROM communities WHERE id = $1', [fechada]);
-  // Bloqueio em qualquer sentido: posts, comentários e ranking somem dos dois.
+  // Bloqueio, em qualquer sentido, não livra da denúncia nem aparece na resposta.
   const seenRef = await byRanking(A);
-  for (const pair of [[A, P], [P, A]]) {
+  for (const pair of [[P, A], [A, P]]) {
     await q('INSERT INTO user_blocks (blocker_id, blocked_id) VALUES ($1, $2)', pair);
-    for (const where of [{ from: 'post', id: post }, { from: 'comment', id: comment }, seenRef]) assert.equal((await report(A, where)).status, 404);
+    assert.equal(await refOf(A, P), undefined, 'some da tela');
+    for (const where of [{ from: 'post', id: post }, { from: 'comment', id: comment }, seenRef]) {
+      const r = await report(A, where);
+      assert.deepEqual([r.status, r.body], [201, { reported: true, message: 'Obrigado. Sua denúncia foi registrada.' }]);
+      await q('DELETE FROM content_reports');
+    }
+    // As outras regras continuam: escondido segue 404.
+    assert.equal((await report(A, { from: 'post', id: oculto })).status, 404);
+    // As denúncias do próprio post e comentário também não olham o bloqueio.
+    for (const url of [`/communities/leitura/posts/${post}/report`, `/communities/leitura/posts/${post}/comments/${comment}/report`]) {
+      assert.equal((await call('POST', url, A, { reason: 'ofensa' })).status, 201);
+    }
+    await q('DELETE FROM community_post_reports');
+    await q('DELETE FROM community_comment_reports');
     assert.equal((await block(A, { from: 'post', id: post })).status, 200, 'bloquear de novo é igual');
     await q('DELETE FROM user_blocks');
   }
+
+  // Chat: quem ofende e bloqueia (ou sai) não escapa. Só o tempo do par conta.
+  const chat = async (m, u, text, when = '1 minute') => (await q(`INSERT INTO messages (mission_id, sender_id, content, created_at)
+    VALUES ($1, $2, $3, NOW() - $4::interval) RETURNING id`, [m, u, text, when]))[0].id;
+  const reportChat = (id, who) => call('POST', `/messages/${id}/report`, who, { reason: 'ofensa' });
+  const convite = (m, by, used, when) => q(`INSERT INTO mission_invites (mission_id, created_by, kind, token_hash, expires_at, used_at, used_by)
+    VALUES ($1, $2, 'duo', md5(random()::text) || md5(random()::text), NOW(), NOW() - $4::interval, $3)`, [m, by, used, when]);
+  // Duo na mesma missão: P é a dona, A entrou pelo convite; P bloqueia.
+  const dupla = await mission(P, 'active', A);
+  await convite(dupla, P, A, '1 day');
+  const antes = await chat(dupla, P, 'antes do par', '2 days');
+  const ofensa = await chat(dupla, P, 'ofensa');
+  assert.equal((await call('POST', `/messages/${dupla}/block`, P)).status, 200);
+  assert.equal((await reportChat(ofensa, A)).status, 201);
+  assert.equal((await reportChat(antes, A)).status, 404, 'de antes do par');
+  assert.equal((await reportChat(ofensa, B)).status, 404, 'quem nunca esteve');
+  // A dupla seguinte na mesma missão é outra conversa.
+  await convite(dupla, P, B, '10 seconds');
+  await q('UPDATE missions SET partner_id = $2 WHERE id = $1', [dupla, B]);
+  const nova = await chat(dupla, P, 'para a nova dupla', '1 second');
+  assert.equal((await reportChat(nova, A)).status, 404);
+  assert.equal((await reportChat(nova, B)).status, 201);
+  // Rival: cada um na sua missão; P bloqueia e o par acaba.
+  const [mP, mA] = [await mission(P, 'active', A), await mission(A, 'active', P)];
+  await q(`INSERT INTO mission_matches (mission_a_id, mission_b_id, mode, created_at) VALUES ($1, $2, 'rival', NOW() - INTERVAL '1 day')`, [mP, mA]);
+  const rival = await chat(mP, P, 'ofensa rival');
+  assert.equal((await call('POST', `/messages/${mP}/block`, P)).status, 200);
+  assert.equal((await q('SELECT COUNT(*)::int n FROM mission_matches WHERE status = $1', ['ended']))[0].n, 1);
+  assert.equal((await reportChat(rival, A)).status, 201);
+  assert.equal((await reportChat(await chat(mP, P, 'depois do fim', '-1 minute'), A)).status, 404);
+  assert.equal((await reportChat(await chat(mP, P, 'antes', '3 days'), A)).status, 404);
+  await q('DELETE FROM missions WHERE id = ANY($1)', [[dupla, mP, mA]]);
+  await q('DELETE FROM user_blocks');
   assert.deepEqual(await reports(), []);
 
   // ---------- Bloquear quem criou ----------

@@ -156,7 +156,11 @@ function handle(sql, params = []) {
     const uid = Number(params[1]);
     const mm = activeMatchOf(mi.id);
     const viaMatch = mm && [mm.mission_a_id, mm.mission_b_id].some((id) => mission(id).user_id === uid);
-    const ok = mi.user_id === uid || mi.partner_id === uid || viaMatch;
+    // Par encerrado: a consulta aceita as mensagens do tempo do par (o tempo e o
+    // convite de Duo são provados no Postgres, em person-reports-pg).
+    const past = /BETWEEN mm\.created_at AND mm\.ended_at/.test(text) && db.matches.some((x) => x.status === 'ended'
+      && [x.mission_a_id, x.mission_b_id].includes(mi.id) && [x.mission_a_id, x.mission_b_id].some((id) => mission(id).user_id === uid));
+    const ok = mi.user_id === uid || mi.partner_id === uid || viaMatch || past;
     return { rows: ok ? [{ id: msg.id, sender_id: msg.sender_id }] : [] };
   }
   if (/FROM message_reports WHERE reporter_id = \$1 AND created_at/.test(text)) {
@@ -442,9 +446,9 @@ describe('chat do Duo/Rival: bloquear e denunciar', { concurrency: 1 }, () => {
     assert.equal(db.reports.length, 0);
   });
 
-  test('negado: depois do bloqueio, a mensagem do outro lado já não é desta conversa', async () => {
+  test('depois do bloqueio, a mensagem do tempo do par ainda pode ser denunciada', async () => {
     await block(100, 10);
-    assert.equal((await report(2, 10)).status, 404);
+    assert.equal((await report(2, 10)).status, 201);
   });
 
   test('negado: motivo fora da lista, comentário que não é texto ou longo demais', async () => {

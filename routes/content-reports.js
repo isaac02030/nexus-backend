@@ -22,7 +22,8 @@
 // ela é o nome público e o número da denúncia mais antiga; só tem «restore»
 // (ignorar) e suspender. Depois de ignorada, a mesma conta pode denunciar a
 // mesma pessoa de novo. A denúncia guarda de onde a pessoa foi vista, e a fila
-// lê na hora o texto do post ou comentário de origem, se ele ainda existe.
+// lê na hora o texto do post ou comentário de origem, ou o nome da comunidade ou
+// maratona, se ainda existe.
 //
 // A fila mostra o texto denunciado, os motivos e as observações. Nunca quem
 // criou nem quem denunciou. Suspender a partir do item: routes/suspensions.js.
@@ -43,7 +44,7 @@ const { URGENT_REASON, FAST_TRACK_PER_DAY, isValidReason, shouldHide } = require
 const { countingReportRows, reporterParticipates } = require('../lib/community-participation');
 const { isOfficial } = require('../lib/hidden-content');
 const { ACCOUNT_DELETION_LOCK_SQL } = require('../lib/account-deletion');
-const { resolvePerson, hiddenByBlock } = require('../lib/reported-person');
+const { resolvePerson } = require('../lib/reported-person');
 const { blockAuthor, blockFailed } = require('../lib/community-blocks');
 const { noticeReportAfterResponse } = require('../lib/report-notice');
 
@@ -152,13 +153,16 @@ async function peopleQueue() {
   const result = await db.query(
     `SELECT MIN(r.id)::int AS id, u.username, false AS hidden,
             json_agg(json_build_object('reason', r.reason, 'details', r.details, 'created_at', r.created_at,
-              'source', r.source, 'source_text', COALESCE(p.content, k.content))
+              'source', r.source, 'source_text', COALESCE(p.content, k.content),
+              'source_name', COALESCE(c.name, cm.title))
               ORDER BY r.created_at) AS reports,
             COUNT(*)::int AS report_count,
             CASE WHEN bool_or(r.reason = $1) THEN 'alta' ELSE 'normal' END AS priority
      FROM content_reports r JOIN users u ON u.id = r.reported_user_id
      LEFT JOIN community_posts p ON p.id = r.source_post_id
      LEFT JOIN community_comments k ON k.id = r.source_comment_id
+     LEFT JOIN communities c ON c.id = r.source_community_id
+     LEFT JOIN community_missions cm ON cm.id = r.source_community_mission_id
      WHERE r.resolved_at IS NULL
      GROUP BY u.id
      ORDER BY bool_or(r.reason = $1) DESC, MIN(r.created_at), MIN(r.id)
@@ -269,7 +273,7 @@ router.post('/', auth, async (req, res) => {
       const item = person
         ? await resolvePerson(client, userId, req.body)
         : (await client.query(kind.find, [id])).rows[0];
-      if (!item || (person && await hiddenByBlock(client, userId, item))) return refuse(404, { error: MSG.notFound });
+      if (!item) return refuse(404, { error: MSG.notFound });
       if (item.created_by != null && Number(item.created_by) === userId) return refuse(400, { error: MSG.own, code: 'own_content' });
       if (person && item.id === userId) return refuse(400, { error: MSG.ownPerson, code: 'own_content' });
       if (isOfficial(item)) return refuse(400, { error: MSG.official, code: 'official' });
@@ -282,14 +286,16 @@ router.post('/', auth, async (req, res) => {
 
       const participates = !person && await reporterParticipates(userId, item, client);
       const inserted = await client.query(
-        `INSERT INTO content_reports (${kind.column}, reporter_id, reason, details, fast_track, created_at, source, source_post_id, source_comment_id)
+        `INSERT INTO content_reports (${kind.column}, reporter_id, reason, details, fast_track, created_at,
+           source, source_post_id, source_comment_id, source_community_id, source_community_mission_id)
          SELECT $1, $2, $3::varchar, $4, $3::varchar = $5 AND $6 AND (
            SELECT COUNT(*) FROM content_reports
            WHERE reporter_id = $2 AND fast_track AND created_at > NOW() - INTERVAL '24 hours'
-         ) < $7, clock_timestamp(), $8, $9, $10
+         ) < $7, clock_timestamp(), $8, $9, $10, $11, $12
          ON CONFLICT DO NOTHING`,
         [item.id, userId, reason, text || null, URGENT_REASON, participates && !item.restored_at, FAST_TRACK_PER_DAY,
-          item.source || null, item.source === 'post' ? item.source_id : null, item.source === 'comment' ? item.source_id : null]
+          item.source || null, ...[['post'], ['comment'], ['community', 'ranking'], ['community_mission']]
+            .map((from) => (from.includes(item.source) ? item.source_id : null))]
       );
       if (inserted.rowCount !== 1) return refuse(409, { error: MSG.duplicate, already_reported: true });
       const today = await client.query(

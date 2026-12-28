@@ -180,7 +180,7 @@ describe('rotas de mérito e ranking', { concurrency: 1 }, () => {
   test('o SQL do ranking: só membros, só quem tem missão que conta, desempate pela entrada e pelo id', async () => {
     await call('/api/communities/foco/ranking');
     const q = db.queries.find((item) => /^WITH members AS/.test(item.text));
-    assert.match(q.text, /FROM community_members cm JOIN users u ON u\.id = cm\.user_id LEFT JOIN missions mm ON \(mm\.user_id = cm\.user_id OR \(mm\.partner_id = cm\.user_id AND COALESCE\(mm\.mode, ''\) <> 'rival'/);
+    assert.match(q.text, /FROM community_members cm JOIN users u ON u\.id = cm\.user_id AND NOT \(\(to_jsonb\(u\) ->> 'suspended_at'\) IS NOT NULL\) LEFT JOIN missions mm ON \(mm\.user_id = cm\.user_id OR \(mm\.partner_id = cm\.user_id AND COALESCE\(mm\.mode, ''\) <> 'rival'/);
     assert.match(q.text, /WHERE cm\.community_id = \$1 GROUP BY cm\.id, cm\.user_id, cm\.created_at, u\.username/);
     assert.doesNotMatch(q.text, /SELECT COUNT\(\*\)::int FROM missions mm/);
     assert.match(q.text, /WHERE missions > 0/);

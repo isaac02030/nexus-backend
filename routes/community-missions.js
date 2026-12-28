@@ -34,6 +34,7 @@ const { isReadOnlyCommunity, READ_ONLY_MESSAGE } = require('../lib/community-acc
 const { participationOf, participationLockedBody } = require('../lib/community-participation');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { awardDayCoin } = require('../lib/coins');
+const { denySuspended } = require('../lib/suspension');
 const router   = express.Router();
 
 // Portão 18+ (lib/adult-gate.js): todas as rotas deste arquivo exigem login
@@ -233,6 +234,7 @@ router.post('/:slug', auth, async (req, res) => {
       return res.status(200).json({ saved: false, crisis: true, crisis_level: level, message: T.crisis });
     }
   }
+  if (await denySuspended(req, res)) return;
   const title = cleanText(body.title);
   const minimum = cleanText(body.description);
   if (!title.ok || !minimum.ok) return res.status(400).json({ error: T.text, code: 'invalid_text' });
@@ -266,6 +268,7 @@ router.post('/:slug', auth, async (req, res) => {
     client = await db.connect();
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    if (await denySuspended(req, res, client)) return;
     const openRes = await client.query(
       `SELECT COUNT(*)::int AS total FROM community_missions
        WHERE community_id = $1 AND created_by = $2
@@ -394,6 +397,7 @@ router.get('/:slug/:missionId', auth, async (req, res) => {
 // POST /api/community-missions/:slug/:missionId/join
 // ============================================
 router.post('/:slug/:missionId/join', auth, async (req, res) => {
+  if (await denySuspended(req, res)) return;
   const userId = req.user.userId;
   const missionId = parseId(req.params.missionId);
   if (!missionId) return res.status(404).json({ error: T.notFound });

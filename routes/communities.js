@@ -23,6 +23,7 @@ const { MERIT_RULE, meritCountSql, meritConditionSql, titleFor, nextTitle } = re
 const { ownOrDuoMissionSql } = require('../lib/mission-participation');
 const { andNotBlocked, blockedEitherWay, activePairBetween } = require('../lib/community-blocks');
 const { avatarSql, cleanAvatar } = require('../lib/avatars');
+const { denySuspended, suspendedSql } = require('../lib/suspension');
 // A regra da denúncia é lida no módulo a cada pedido (os testes trocam).
 const participationRules = require('../lib/community-participation');
 const { participationOf, participationFor, participationLockedBody } = participationRules;
@@ -849,7 +850,8 @@ router.get('/merit/me', auth, async (req, res) => {
 // pessoas que quem pede pode ver: o top 3 é completado pelo seguinte e não
 // fica buraco na numeração que denuncie o bloqueio. Por isso a posição de
 // cada um é «a sua posição entre quem você vê», e pode mudar de pessoa para
-// pessoa. Falha fechada, como posts e comentários: erro ao conferir a
+// pessoa. Conta suspensa também sai antes da numeração, para todos.
+// Falha fechada, como posts e comentários: erro ao conferir a
 // tabela sobe (500); só «a tabela não existe» vale como sem bloqueio.
 async function communityRanking(communityId, userId) {
   const semBloqueio = await andNotBlocked(db, 'cm.user_id', '$2');
@@ -861,7 +863,7 @@ async function communityRanking(communityId, userId) {
               ${avatarSql('u')} AS avatar,
               COUNT(mm.id)::int AS missions
        FROM community_members cm
-       JOIN users u ON u.id = cm.user_id
+       JOIN users u ON u.id = cm.user_id AND NOT ${suspendedSql('u')}
        LEFT JOIN missions mm ON ${meritConditionSql('cm.user_id')}
        WHERE cm.community_id = $1
          ${semBloqueio}
@@ -1107,7 +1109,8 @@ router.get('/:slug/highlights', auth, async (req, res) => {
     const commRes = await db.query('SELECT id, slug FROM communities WHERE slug = $1', [req.params.slug]);
     const community = commRes.rows[0];
     if (!community) return res.status(404).json({ error: 'Comunidade não encontrada.' });
-    // Post escondido não entra, nem para o autor. Só apoios dos últimos 7 dias.
+    // Post escondido não entra, nem para o autor. Nem o de conta suspensa: ele
+    // continua na lista de posts, mas não é destaque. Só apoios dos últimos 7 dias.
     const result = await db.query(
       `SELECT cp.id, cp.community_id, cp.user_id, cp.content, cp.created_at, u.username,
               ${avatarSql('u')} AS avatar,
@@ -1123,6 +1126,7 @@ router.get('/:slug/highlights', auth, async (req, res) => {
        JOIN community_post_supports s
          ON s.post_id = cp.id AND s.created_at > NOW() - ($3::int * INTERVAL '1 day')
        WHERE cp.community_id = $1
+         AND NOT ${suspendedSql('u')}
          AND (to_jsonb(cp) ->> 'hidden_at') IS NULL
          ${await andNotBlocked(db, 'cp.user_id', '$2')}
        GROUP BY cp.id, u.username, ${avatarSql('u')}
@@ -1178,6 +1182,7 @@ async function supportTotal(postId) {
 }
 
 router.post('/:slug/posts/:postId/support', auth, async (req, res) => {
+  if (await denySuspended(req, res)) return;
   const userId = req.user.userId;
   try {
     const post = await supportTarget(req, res);
@@ -1230,6 +1235,7 @@ router.delete('/:slug/posts/:postId/support', auth, async (req, res) => {
 // POST /api/communities/:slug/join
 // ============================================
 router.post('/:slug/join', auth, async (req, res) => {
+  if (await denySuspended(req, res)) return;
   const userId = req.user.userId;
 
   try {
@@ -1402,6 +1408,7 @@ router.post('/:slug/posts', auth, async (req, res) => {
       message: POST_CRISIS_MESSAGE
     });
   }
+  if (await denySuspended(req, res)) return;
 
   if (content != null && typeof content !== 'string') {
     return res.status(400).json({ error: POST_NOT_TEXT_MESSAGE });
@@ -1448,6 +1455,7 @@ router.post('/:slug/posts', auth, async (req, res) => {
     client = await db.connect();
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    if (await denySuspended(req, res, client)) return;
     const countRes = await client.query(
       `SELECT COUNT(*) AS total FROM community_posts
        WHERE user_id = $1
@@ -1792,6 +1800,7 @@ router.post('/:slug/posts/:postId/comments', auth, async (req, res) => {
       message: COMMENT_CRISIS_MESSAGE
     });
   }
+  if (await denySuspended(req, res)) return;
 
   if (content != null && typeof content !== 'string') {
     return res.status(400).json({ error: COMMENT_NOT_TEXT_MESSAGE });
@@ -1830,6 +1839,7 @@ router.post('/:slug/posts/:postId/comments', auth, async (req, res) => {
     client = await db.connect();
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    if (await denySuspended(req, res, client)) return;
     const countRes = await client.query(
       `SELECT COUNT(*) AS total FROM community_comments
        WHERE user_id = $1 AND created_at > NOW() - INTERVAL '24 hours'`,
@@ -2077,6 +2087,7 @@ async function commentSupportTotal(commentId) {
 }
 
 router.post('/:slug/posts/:postId/comments/:commentId/support', auth, async (req, res) => {
+  if (await denySuspended(req, res)) return;
   const userId = req.user.userId;
   try {
     const comment = await commentSupportTarget(req, res);
@@ -2242,6 +2253,7 @@ router.post('/', auth, async (req, res) => {
       });
     }
   }
+  if (await denySuspended(req, res)) return;
 
   if (!name.ok || !topic.ok || !description.ok) {
     return res.status(400).json({ error: CREATE_TEXT_MESSAGE, code: 'invalid_text' });
@@ -2296,6 +2308,7 @@ router.post('/', auth, async (req, res) => {
     client = await db.connect();
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    if (await denySuspended(req, res, client)) return;
     const recentRes = await client.query(
       `SELECT COUNT(*) AS total FROM communities
        WHERE created_by = $1

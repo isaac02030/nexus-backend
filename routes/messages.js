@@ -17,6 +17,7 @@ const { clearPairTexts } = require('../lib/duo-exit');
 const { ensureAdmin } = require('../lib/admin');
 const { REPORT_REASONS, isValidReason, reasonLabel } = require('../lib/post-reports');
 const { noticeReportAfterResponse } = require('../lib/report-notice');
+const { denySuspended } = require('../lib/suspension');
 const router = express.Router();
 
 // ---------- PR D: bloquear e denunciar (migração 011, decisão de 23/11) ----------
@@ -186,6 +187,7 @@ router.post('/', auth, async (req, res) => {
       message: MESSAGE_CRISIS_MESSAGE
     });
   }
+  if (await denySuspended(req, res)) return;
   if (tooBig) {
     return res.status(400).json({ error: MESSAGE_TOO_LONG_MESSAGE });
   }
@@ -227,6 +229,7 @@ router.post('/', auth, async (req, res) => {
     client = await db.connect();
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    if (await denySuspended(req, res, client)) return;
 
     const duplicateRes = await client.query(
       `SELECT m.*, u.username AS sender_name

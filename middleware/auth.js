@@ -71,6 +71,8 @@ async function auth(req, res, next) {
   // A versão da senha que este pedido conferiu. Rota que assina sessão nova
   // ou lê o hash usa ESTA, nunca uma lida depois (troca no meio do pedido).
   req.passwordVersion = normalizarVersao(row.password_changed_ms);
+  // Conta suspensa entra e usa o próprio app; quem nega é lib/suspension.js.
+  req.suspended = row.suspended === true;
   next();             // Continua para a rota seguinte
 }
 

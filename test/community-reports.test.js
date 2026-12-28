@@ -159,7 +159,7 @@ function handle(sql, params = []) {
     return { rows: p ? [{ id: p.id }] : [], rowCount: p ? 1 : 0 };
   }
 
-  if (/^SELECT id FROM community_posts WHERE id = \$1$/i.test(text)) {
+  if (/^SELECT id FROM community_posts WHERE id = \$1 FOR UPDATE$/i.test(text)) {
     const p = db.posts.find((item) => item.id === params[0]);
     return { rows: p ? [{ id: p.id }] : [] };
   }

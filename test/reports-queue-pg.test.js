@@ -17,7 +17,7 @@ const psqlFile = (file) => execFileSync('psql', [dbUrl, '--no-psqlrc', '-v', 'ON
 
 test('Postgres: fila de denúncias da equipe', {
   skip: localTestDb ? false : 'Defina REPORTS_QUEUE_TEST_DATABASE_URL para um Postgres local descartável (nexus_reports_queue_test).',
-  timeout: 60000
+  timeout: 120000
 }, async (t) => {
   const { Client } = require('pg');
   const admin = new Client({ connectionString: dbUrl });
@@ -164,6 +164,105 @@ test('Postgres: fila de denúncias da equipe', {
   assert.deepEqual([escondido.id, escondido.reports.length], [post, 3]);
   assert.equal((await call('POST', `/admin/posts/${post}/restore`, 1, { seen_reports: 2 })).status, 409);
   assert.equal((await call('POST', `/admin/posts/${post}/restore`, 1, { seen_reports: 3 })).status, 200);
+
+  // ---------- Pedidos ao mesmo tempo ----------
+  // 1046 também participa da área; 1047 escreve e exclui a conta.
+  for (const id of [1046, 1047]) {
+    await q(`INSERT INTO users (id, username, email, password, adult_confirmed_at)
+             VALUES ($1, $2, $3, 'x', NOW())`, [id, `apelido${id}`, `falso${id}@exemplo.test`]);
+  }
+  const missao2 = (await q(`INSERT INTO missions (user_id, title, category, status, area, started_at)
+    VALUES (1046, 't', 'c', 'active', 'mente', NOW() - INTERVAL '10 days') RETURNING id`))[0].id;
+  await q(`INSERT INTO checkins (mission_id, user_id, day_number, completed)
+    SELECT $1, 1046, dia, true FROM generate_series(1, 7) dia`, [missao2]);
+  // Denúncia com «devagar» na observação fica 1,5 s no meio da gravação.
+  await q(`CREATE FUNCTION devagar() RETURNS trigger LANGUAGE plpgsql AS
+    $f$ BEGIN IF NEW.details = 'devagar' THEN PERFORM pg_sleep(1.5); END IF; RETURN NEW; END $f$`);
+  for (const tabela of ['community_post_reports', 'community_comment_reports']) {
+    await q(`CREATE TRIGGER devagar BEFORE INSERT ON ${tabela} FOR EACH ROW EXECUTE FUNCTION devagar()`);
+  }
+  const esperar = async (evento) => {
+    for (let i = 0; i < 200; i += 1) {
+      const n = (await q(`SELECT COUNT(*)::int n FROM pg_stat_activity
+        WHERE datname = current_database() AND (wait_event = $1 OR wait_event_type = $1)`, [evento]))[0].n;
+      if (n) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.fail(`ninguém chegou a esperar por ${evento}`);
+  };
+  const caminho = (alvo) => (alvo.comentario ? `/admin/comments/${alvo.comentario}` : `/admin/posts/${alvo.post}`);
+  const naFila = async (alvo) => {
+    if (alvo.comentario) return (await fila()).find((c) => c.id === alvo.comentario);
+    const { posts, pending } = (await call('GET', '/admin/hidden-posts', 1)).body;
+    const p = posts.concat(pending).find((x) => x.id === alvo.post);
+    return p && { hidden: p.hidden !== false, report_count: p.reports.length };
+  };
+  const novoAlvo = async (comComentario) => {
+    const p = await novoPost('Corrida');
+    return { post: p, comentario: comComentario ? await novoComentario(p, 'Corrida') : null };
+  };
+
+  for (const comComentario of [false, true]) {
+    const nome = comComentario ? 'comentário' : 'post';
+    // Denúncia no meio, ignorar chega: ignorar espera, vê a nova e responde 409.
+    for (const [quem, motivo, escondido2] of [[1045, 'perigoso', true], [1043, 'spam', false]]) {
+      const alvo = await novoAlvo(comComentario);
+      await denunciar(1042, alvo.post, alvo.comentario, 'spam');
+      const emAndamento = denunciar(quem, alvo.post, alvo.comentario, motivo, 'devagar');
+      await esperar('PgSleep');
+      const r = await call('POST', `${caminho(alvo)}/restore`, 1, { seen_reports: 1 });
+      await emAndamento;
+      assert.equal(r.status, 409, `${nome}: ignorar durante a denúncia (${motivo})`);
+      const item = await naFila(alvo);
+      assert.deepEqual([item.hidden, item.report_count], [escondido2, 2], `${nome}: a denúncia nova fica na fila`);
+    }
+    // A denúncia começou antes, mas só grava depois de ignorar: volta para a fila.
+    const alvo = await novoAlvo(comComentario);
+    await denunciar(1042, alvo.post, alvo.comentario, 'spam');
+    await q('BEGIN');
+    await q('SELECT id FROM users WHERE id = 1043 FOR UPDATE');
+    const atrasada = denunciar(1043, alvo.post, alvo.comentario, 'ofensa');
+    await esperar('Lock');
+    assert.equal((await call('POST', `${caminho(alvo)}/restore`, 1, { seen_reports: 1 })).status, 200);
+    await q('COMMIT');
+    await atrasada;
+    const tabela = comComentario ? 'community_comment_reports WHERE comment_id' : 'community_post_reports WHERE post_id';
+    assert.equal((await q(`SELECT COUNT(*)::int n FROM ${tabela} = $1`, [alvo.comentario || alvo.post]))[0].n, 2);
+    const volta = await naFila(alvo);
+    assert.ok(volta, `${nome}: a denúncia atrasada não pode sumir da fila`);
+    assert.equal(volta.hidden, false);
+
+    // Apagar durante a denúncia: as duas terminam, sem travar uma à outra.
+    const some = await novoAlvo(comComentario);
+    const ultima = denunciar(1043, some.post, some.comentario, 'spam', 'devagar');
+    await esperar('PgSleep');
+    assert.equal((await call('DELETE', `/admin/posts/${some.post}`, 1)).status, 200);
+    await ultima;
+    assert.equal((await q('SELECT COUNT(*)::int n FROM community_posts WHERE id = $1', [some.post]))[0].n, 0);
+  }
+
+  // Quem escreveu exclui a conta durante a denúncia que esconde: sem impasse
+  // (antes, uma segurava as denúncias e a outra o comentário ou o post).
+  const { deleteAccountData } = require('../lib/account-deletion');
+  await q('DELETE FROM community_post_reports WHERE reporter_id = 1045');
+  await q('DELETE FROM community_comment_reports WHERE reporter_id = 1045');
+  for (const comComentario of [false, true]) {
+    await q(`INSERT INTO users (id, username, email, password, adult_confirmed_at)
+             VALUES (1047, 'apelido1047', 'falso1047@exemplo.test', 'x', NOW()) ON CONFLICT DO NOTHING`);
+    const alvo = await novoAlvo(comComentario);
+    await q(`UPDATE ${comComentario ? 'community_comments' : 'community_posts'} SET user_id = 1047 WHERE id = $1`,
+      [alvo.comentario || alvo.post]);
+    await denunciar(1046, alvo.post, alvo.comentario, 'spam');
+    const esconde = denunciar(1045, alvo.post, alvo.comentario, 'perigoso', 'devagar');
+    await esperar('PgSleep');
+    await q('BEGIN');
+    const [saida, denuncia] = await Promise.allSettled([deleteAccountData(admin, 1047), esconde]);
+    await q(saida.status === 'fulfilled' ? 'COMMIT' : 'ROLLBACK');
+    assert.deepEqual([saida.status, denuncia.status], ['fulfilled', 'fulfilled'], String(saida.reason || denuncia.reason || ''));
+    assert.equal((await q('SELECT COUNT(*)::int n FROM users WHERE id = 1047'))[0].n, 0);
+  }
+
+  await q("DELETE FROM community_posts WHERE content = 'Corrida'");
 
   // Limite: no máximo 100 por vez, como nos posts, com «perigoso» na frente.
   await q(`INSERT INTO community_comments (post_id, user_id, content)

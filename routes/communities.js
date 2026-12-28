@@ -422,6 +422,30 @@ function seenReports(body) {
   return Number.isInteger(n) && n >= 0 && n <= 1000000 ? n : null;
 }
 
+// Restaurar ou ignorar, com o item travado ANTES de contar as denúncias.
+// Uma denúncia em andamento segura a mesma trava: ou ela termina antes e entra
+// na conta (409, a equipe lê de novo), ou começa depois e fica com hora
+// posterior a restored_at (clock_timestamp() no INSERT), e volta para a fila.
+// O UPDATE vem num comando separado para enxergar o que a espera deixou gravado.
+// Ordem das travas na Comunidade: pessoa -> post OU comentário -> denúncias.
+// Aqui só o item, um por vez; excluir conta trava os itens antes das denúncias.
+async function restoreLocked(lockSql, updateSql, id, seen) {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query(lockSql, [id]);
+    const done = locked.rows[0] ? await client.query(updateSql, [id, seen]) : null;
+    await client.query('COMMIT');
+    if (!done) return 'missing';
+    return done.rowCount === 1 ? 'restored' : 'nothing';
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 router.post('/admin/posts/:postId/restore', auth, async (req, res) => {
   if (!ensureAdmin(req, res)) return;
   const postId = parsePostId(req.params.postId);
@@ -429,7 +453,8 @@ router.post('/admin/posts/:postId/restore', auth, async (req, res) => {
   try {
     // restored_at: daqui em diante só contam denúncias novas. A contagem é a
     // mesma que a lista mostra: no escondido, todas; no visível, só as novas.
-    const result = await db.query(
+    const outcome = await restoreLocked(
+      'SELECT id FROM community_posts WHERE id = $1 FOR UPDATE',
       `UPDATE community_posts
        SET hidden_at = NULL, hidden_reason = NULL, restored_at = NOW()
        WHERE id = $1
@@ -446,14 +471,11 @@ router.post('/admin/posts/:postId/restore', auth, async (req, res) => {
                OR r.created_at > community_posts.restored_at)
          ) <= $2::int)
        RETURNING id`,
-      [postId, seenReports(req.body)]
+      postId, seenReports(req.body)
     );
-    if (result.rowCount === 1) {
-      return res.json({ restored: true, post_id: postId });
-    }
-    const exists = await db.query('SELECT id FROM community_posts WHERE id = $1', [postId]);
-    if (!exists.rows[0]) return res.status(404).json({ error: MOD_POST_NOT_FOUND_MESSAGE });
-    res.status(409).json({ error: MOD_NOTHING_PENDING_MESSAGE });
+    if (outcome === 'missing') return res.status(404).json({ error: MOD_POST_NOT_FOUND_MESSAGE });
+    if (outcome === 'nothing') return res.status(409).json({ error: MOD_NOTHING_PENDING_MESSAGE });
+    res.json({ restored: true, post_id: postId });
   } catch (err) {
     if (isMissingSchema(err)) return res.status(503).json({ error: MOD_UNAVAILABLE_MESSAGE });
     res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
@@ -531,7 +553,8 @@ router.post('/admin/comments/:commentId/restore', auth, async (req, res) => {
   const commentId = parsePostId(req.params.commentId);
   if (!commentId) return res.status(404).json({ error: MOD_COMMENT_NOT_FOUND_MESSAGE });
   try {
-    const result = await db.query(
+    const outcome = await restoreLocked(
+      'SELECT id FROM community_comments WHERE id = $1 FOR UPDATE',
       `UPDATE community_comments
        SET hidden_at = NULL, hidden_reason = NULL, restored_at = NOW()
        WHERE id = $1
@@ -546,14 +569,11 @@ router.post('/admin/comments/:commentId/restore', auth, async (req, res) => {
              AND (community_comments.restored_at IS NULL OR r.created_at > community_comments.restored_at)
          ) <= $2::int)
        RETURNING id`,
-      [commentId, seenReports(req.body)]
+      commentId, seenReports(req.body)
     );
-    if (result.rowCount === 1) {
-      return res.json({ restored: true, comment_id: commentId });
-    }
-    const exists = await db.query('SELECT id FROM community_comments WHERE id = $1', [commentId]);
-    if (!exists.rows[0]) return res.status(404).json({ error: MOD_COMMENT_NOT_FOUND_MESSAGE });
-    res.status(409).json({ error: MOD_COMMENT_NOTHING_PENDING_MESSAGE });
+    if (outcome === 'missing') return res.status(404).json({ error: MOD_COMMENT_NOT_FOUND_MESSAGE });
+    if (outcome === 'nothing') return res.status(409).json({ error: MOD_COMMENT_NOTHING_PENDING_MESSAGE });
+    res.json({ restored: true, comment_id: commentId });
   } catch (err) {
     if (isMissingSchema(err)) return res.status(503).json({ error: MOD_COMMENTS_UNAVAILABLE_MESSAGE });
     res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
@@ -1580,9 +1600,11 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
       fastTrack = parseInt(quotaRes.rows[0].total) < FAST_TRACK_PER_DAY;
     }
 
+    // created_at é a hora real, depois da trava (NOW() seria o começo da
+    // transação, que pode ser anterior a uma restauração já concluída).
     const insertRes = await client.query(
-      `INSERT INTO community_post_reports (post_id, reporter_id, reason, details, fast_track)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO community_post_reports (post_id, reporter_id, reason, details, fast_track, created_at)
+       VALUES ($1, $2, $3, $4, $5, clock_timestamp())
        ON CONFLICT (post_id, reporter_id) DO NOTHING
        RETURNING id`,
       [postId, userId, reason, cleanDetails, fastTrack]
@@ -1905,12 +1927,14 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
 
+    // Só o comentário (OF cc): apagar o post trava post e depois comentários;
+    // travar o post aqui também seria a ordem contrária.
     const commentRes = await client.query(
       `SELECT cc.id, cc.user_id, cc.hidden_at, cc.restored_at
        FROM community_comments cc
        JOIN community_posts cp ON cp.id = cc.post_id
        WHERE cc.id = $1 AND cp.id = $2 AND cp.community_id = $3
-       FOR UPDATE`,
+       FOR UPDATE OF cc`,
       [commentId, postId, community.id]
     );
     const comment = commentRes.rows[0];
@@ -1938,8 +1962,8 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
     }
 
     const insertRes = await client.query(
-      `INSERT INTO community_comment_reports (comment_id, reporter_id, reason, details, fast_track)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO community_comment_reports (comment_id, reporter_id, reason, details, fast_track, created_at)
+       VALUES ($1, $2, $3, $4, $5, clock_timestamp())
        ON CONFLICT (comment_id, reporter_id) DO NOTHING
        RETURNING id`,
       [commentId, userId, reason, cleanDetails, fastTrack]

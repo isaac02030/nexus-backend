@@ -192,9 +192,15 @@ describe('excluir a conta', { concurrency: 1 }, () => {
     assert.match(texts[2], /^SELECT pg_advisory_xact_lock\(/);
     assert.match(texts[3], /^SELECT id, password FROM users .* FOR UPDATE$/);
     assert.equal(texts[texts.length - 1], 'COMMIT');
-    const steps = state.queries.filter(item => /^(DELETE|UPDATE)/.test(item.text));
+    const steps = state.queries.filter(item => /^(DELETE|UPDATE|SELECT id FROM community_)/.test(item.text));
     assert.deepEqual(steps.map(item => item.text), ACCOUNT_DELETION_STEPS.map(step => normalize(step.sql)));
     for (const step of steps) assert.deepEqual(step.params, [2]);
+    // Os posts e comentários são travados antes das denúncias e dos apoios.
+    const ordem = ACCOUNT_DELETION_STEPS.map(step => step.name);
+    assert.ok(ordem.indexOf('trava_dos_posts') < ordem.indexOf('trava_dos_comentarios'));
+    for (const nome of ['apoios_dados_e_recebidos', 'comentarios_apoiados_e_feitos', 'comentarios_denunciados_e_feitos', 'denuncias_feitas_e_recebidas']) {
+      assert.ok(ordem.indexOf('trava_dos_comentarios') < ordem.indexOf(nome), nome);
+    }
     assert.equal(state.users.has(2), false);
     assert.equal(state.users.has(3), true);
     assert.equal(state.released, 1);

@@ -328,12 +328,26 @@ test('Postgres: denunciar maratona e comunidade', {
     assert.equal((await call('GET', `/communities/turma${p}`, A)).status, 200);
   }
   assert.equal(await written(), texts);
+  // Criar maratona também; entrar numa que já existe e apoiar continuam.
+  const nova = { title: 'Nova', description: 'Ler', duration_days: 5 };
+  const marathons = async () => (await q('SELECT COUNT(*)::int n FROM community_missions'))[0].n;
+  const had = await marathons();
+  const paused = await call('POST', '/community-missions/turma', A, nova);
+  assert.deepEqual([paused.status, paused.body.code], [403, 'community_hidden']);
+  const help = await call('POST', '/community-missions/turma', A, { ...nova, title: CRISIS });
+  assert.deepEqual([help.status, help.body.crisis], [200, true]);
+  assert.equal(await marathons(), had);
+  const open = (await call('GET', '/community-missions/turma', A)).body;
+  assert.deepEqual([open.can_create, open.can_join], [false, true]);
+  assert.equal((await call('POST', `/community-missions/turma/${interna}/join`, B)).status, 201);
+  assert.equal((await call('POST', `/communities/turma/posts/${post}/support`, B)).status, 201);
   const access = (await call('GET', '/communities/turma', A)).body.access;
   assert.deepEqual([access.can_read_forum, access.can_post_forum, access.post_code], [true, false, 'community_hidden']);
   assert.equal((await call('DELETE', '/communities/turma/members/me', B)).body.left, true);
   assert.equal((await call('GET', '/communities/turma', B)).status, 404, 'saiu, não volta');
   await reset();
   assert.equal((await call('POST', '/communities/turma/posts', A, { content: 'Voltou' })).status, 201);
+  assert.equal((await call('POST', '/community-missions/turma', A, { ...nova, title: 'Depois' })).status, 201);
   await q('DELETE FROM community_marathon_checkins');
 
   // ---------- Maratona escondida ----------

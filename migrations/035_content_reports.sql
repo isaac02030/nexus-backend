@@ -10,8 +10,8 @@
 --   UM item (maratona, comunidade ou pessoa). resolved_at: quando a equipe
 --   ignorou ou restaurou; só contam as que ainda estão sem ele.
 --   Sai com a conta de quem denunciou e com o item (ou a pessoa) denunciado.
---   Pessoa: guarda de onde ela foi vista (source) e o post ou comentário, sem
---   copiar o texto. Se o post ou comentário sai, a ligação fica vazia. Depois de
+--   Pessoa: guarda de onde ela foi vista (source) e o item de origem, sem
+--   copiar o texto. Se o item sai, a ligação fica vazia. Depois de
 --   resolvida, a mesma conta pode denunciar a mesma pessoa de novo.
 -- communities e community_missions: hidden_at (escondida; NULL = visível) e
 --   restored_at (última vez que a equipe restaurou ou ignorou). Nada é apagado.
@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS content_reports (
     CHECK (source IN ('post', 'comment', 'community', 'community_mission', 'ranking')),
   source_post_id INTEGER REFERENCES community_posts(id) ON DELETE SET NULL,
   source_comment_id INTEGER REFERENCES community_comments(id) ON DELETE SET NULL,
+  -- Comunidade: a denunciada como origem, ou a do ranking.
+  source_community_id INTEGER REFERENCES communities(id) ON DELETE SET NULL,
+  source_community_mission_id INTEGER REFERENCES community_missions(id) ON DELETE SET NULL,
   reason VARCHAR(20) NOT NULL
     CHECK (reason IN ('perigoso', 'ofensa', 'improprio', 'spam', 'outro')),
   details TEXT CHECK (details IS NULL OR char_length(details) <= 280),
@@ -68,6 +71,8 @@ CREATE TABLE IF NOT EXISTS content_reports (
   CHECK ((source IS NULL) = (reported_user_id IS NULL)),
   CHECK (source_post_id IS NULL OR source = 'post'),
   CHECK (source_comment_id IS NULL OR source = 'comment'),
+  CHECK (source_community_id IS NULL OR source IN ('community', 'ranking')),
+  CHECK (source_community_mission_id IS NULL OR source = 'community_mission'),
   UNIQUE (community_id, reporter_id),
   UNIQUE (community_mission_id, reporter_id)
 );

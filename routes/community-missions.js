@@ -36,7 +36,7 @@ const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { awardDayCoin } = require('../lib/coins');
 const { andCreatorNotBlocked } = require('../lib/community-blocks');
 const { denySuspended } = require('../lib/suspension');
-const { HIDDEN_MARATHON_MESSAGE, hiddenSql, isOfficial, hiddenCommunityGate } = require('../lib/hidden-content');
+const { HIDDEN_MARATHON_MESSAGE, hiddenSql, isOfficial, pausedBody, hiddenCommunityGate } = require('../lib/hidden-content');
 const router   = express.Router();
 
 // Portão 18+ (lib/adult-gate.js): todas as rotas deste arquivo exigem login
@@ -123,7 +123,7 @@ async function onMarathonDayDone(client, event) {
 
 async function findCommunity(slug, userId) {
   const result = await db.query(
-    `SELECT c.id, c.slug, c.name, to_jsonb(c) ->> 'area' AS area,
+    `SELECT c.id, c.slug, c.name, to_jsonb(c) ->> 'area' AS area, ${hiddenSql('c')} AS hidden,
             EXISTS (
               SELECT 1 FROM community_members m
               WHERE m.community_id = c.id AND m.user_id = $2
@@ -222,11 +222,12 @@ router.get('/:slug', auth, async (req, res) => {
     // Olhar é livre; criar e entrar pedem ser membro + 7 dias na área.
     const access = await participationAccess(userId, community, deviceTimezoneFromRequest(req));
     const canParticipate = community.is_member && access.ok;
+    const canCreate = canParticipate && !community.hidden;
     res.json({
       marathons: result.rows.map(({ created_by, hidden, ...m }) => ({
         ...m, phase: phase(m), ...reportFields({ created_by, hidden }, userId)
       })),
-      can_create: canParticipate,
+      can_create: canCreate,
       can_join: canParticipate,
       participation: access.participation || null
     });
@@ -280,6 +281,8 @@ router.post('/:slug', auth, async (req, res) => {
   try {
     const community = await findCommunity(req.params.slug, userId);
     if (!community) return res.status(404).json({ error: T.communityNotFound });
+    // Escondida: nada novo. Entrar numa que já existe e registrar o dia continuam.
+    if (community.hidden) return res.status(403).json(pausedBody());
     if (!community.is_member) return res.status(403).json({ error: T.notMemberCreate, code: 'not_member' });
     const access = await participationAccess(userId, community, deviceTimezoneFromRequest(req));
     if (!access.ok) return res.status(403).json(access.body);

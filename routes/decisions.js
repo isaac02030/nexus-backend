@@ -7,13 +7,17 @@
 //       next_before, contact }
 // GET /api/users/me/report-results?before=<id>
 //     { results: [{ id, kind, outcome, reported_at, decided_at }], next_before }
+//     Pessoa: kind 'user', outcome 'reviewed', e decided_at só com o dia
+//     (AAAA-MM-DD, em Lisboa). Igual com ou sem suspensão.
 //
 // Só as próprias. Conta suspensa e conta sem 18+ também abrem: é aqui que a
 // pessoa entende o que houve. Da mais nova para a mais antiga, PAGE por vez.
 //
 // Conversa do Duo ou Rival: só a outra pessoa pode ter denunciado. Por isso a
 // mensagem apagada vem com from_report vazio, e a suspensão que nasceu numa
-// mensagem vem sem item. Quem denunciou não aparece em lugar nenhum.
+// mensagem vem sem item e com from_report vazio. A que nasceu da denúncia de uma
+// pessoa vem igual: se fosse diferente, o vazio diria «foi a conversa».
+// Quem denunciou não aparece em lugar nenhum.
 // ============================================
 const express = require('express');
 const { db } = require('../lib/db');
@@ -30,17 +34,16 @@ const MSG = {
 };
 
 function publicDecision(row) {
-  const message = row.item_kind === 'message';
   const suspended = row.measure === 'suspended';
-  const hideItem = row.item_kind === 'account' || (message && suspended);
+  const discreet = row.item_kind === 'message' || row.item_kind === 'account';
   return {
     id: row.id,
     measure: row.measure,
-    item: hideItem ? null : { kind: row.item_kind, created_at: row.item_created_at },
+    item: discreet && suspended ? null : { kind: row.item_kind, created_at: row.item_created_at },
     rule: row.rule,
     rule_text: row.rule == null ? null : RULES[row.rule],
     with_post: row.with_post,
-    from_report: message && !suspended ? null : row.from_report,
+    from_report: discreet ? null : row.from_report,
     automatic: row.automatic,
     decided_at: row.decided_at,
     reverted_at: row.reverted_at,
@@ -80,11 +83,13 @@ router.get('/decisions', auth, list(
 ));
 
 router.get('/report-results', auth, list(
-  `SELECT id, item_kind AS kind, outcome, reported_at, decided_at
+  `SELECT id, item_kind AS kind, outcome, reported_at,
+          CASE WHEN item_kind = 'user' THEN to_jsonb(to_char(decided_at AT TIME ZONE 'Europe/Lisbon', 'YYYY-MM-DD'))
+               ELSE to_jsonb(decided_at) END AS decided_at
    FROM report_outcomes
    WHERE reporter_id = $1 AND ($2::int IS NULL OR id < $2::int)
    ORDER BY id DESC LIMIT $3`,
-  'results', (row) => row
+  'results', (row) => (row.kind === 'user' ? row : { ...row, decided_at: new Date(row.decided_at) })
 ));
 
 module.exports = router;

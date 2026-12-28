@@ -106,6 +106,9 @@ function connection() {
     if (/adult_confirmed_at/.test(text)) return { rows: [{ adult_confirmed: db.adult.has(Number(params[0])) }] };
     if (/^SELECT id FROM users WHERE id = \$1 FOR UPDATE$/.test(text)) { await lock(`user:${params[0]}`); return { rows: [{ id: params[0] }] }; }
 
+    // Conta suspensa (lib/suspension): aqui, ninguém. O real está em suspension-pg.test.js.
+    if (/^SELECT \(\(to_jsonb\(users\) ->> 'suspended_at'\) IS NOT NULL\) AS suspended FROM users WHERE id = \$1$/.test(text)) return { rows: [{ suspended: false }] };
+
     // Limite de 3 missões ativas (lib/mission-limit): só as da própria pessoa.
     if (/^SELECT COUNT\(\*\)::int AS total FROM missions WHERE user_id = \$1 AND status IN \('active', 'waiting'\)$/.test(text)) {
       return { rows: [{ total: db.missions.filter((m) => m.user_id === Number(params[0]) && ['active', 'waiting'].includes(m.status)).length }] };

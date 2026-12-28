@@ -6,6 +6,7 @@
 const express  = require('express');
 const { db } = require('../lib/db');
 const auth     = require('../middleware/auth');
+const { denySuspended } = require('../lib/suspension');
 const router   = express.Router();
 
 // ============================================
@@ -14,6 +15,7 @@ const router   = express.Router();
 // Body: { mission_id, contact } (email, instagram, telefone, etc)
 // ============================================
 router.post('/', auth, async (req, res) => {
+  if (await denySuspended(req, res)) return;
   const { mission_id, contact } = req.body;
   const userId = req.user.userId;
 

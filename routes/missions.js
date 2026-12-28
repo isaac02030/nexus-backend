@@ -15,6 +15,7 @@ const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { parseArea, parseSubject, SUBJECT_TOO_LONG_MESSAGE } = require('../lib/community-access');
 const { tooLongToFilter } = require('../lib/note-limit');
 const { classifyNote } = require('../lib/crisis-filter');
+const { denySuspended, suspendedSql } = require('../lib/suspension');
 const { publicMission, hideCommitmentWindow } = require('../lib/mission-public');
 const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { healthConsentState, URGE_PLAN_CONSENT_MESSAGE } = require('../lib/health-consent');
@@ -580,7 +581,8 @@ router.post('/', auth, async (req, res) => {
 
     let mission = activated.rows[0];
     const matchingEnabled = isMatchingEnabled();
-    const match = matchingEnabled && mission.match_preference
+    // Suspensa cria a missão e segue sozinha.
+    const match = matchingEnabled && mission.match_preference && !req.suspended
       ? await tryMatchMission(mission, userId, db)
       : null;
     if (match) mission = match.currentMission;
@@ -926,6 +928,11 @@ router.post('/:id/direction', auth, async (req, res) => {
     if (locked.mode === 'rival' || locked.match_preference === 'rival') {
       return deny(409, SWITCH_RIVAL_MESSAGE, 'rival_no_switch');
     }
+    // Em dupla, a troca e o limite escrito aparecem para o parceiro.
+    if (locked.partner_id != null && await denySuspended(req, res, client)) {
+      finished = true;
+      return;
+    }
     if (locked.has_direction_columns !== true) return deny(503, DIRECTION_UNAVAILABLE_MESSAGE, 'direction_unavailable');
     if (locked.direction_switched_at) return deny(409, SWITCH_ALREADY_MESSAGE, 'already_switched');
     if (locked.direction === 'menos') return deny(409, SWITCH_ALREADY_STOP_MESSAGE, 'already_stop');
@@ -1028,6 +1035,11 @@ router.post('/:id/weekdays', auth, async (req, res) => {
     if (!locked) return await deny('not_found');
     if (locked.status !== 'active') return await deny('mission_not_active');
     if (locked.mode === 'rival' || locked.match_preference === 'rival') return await deny('rival_no_change');
+    // Em dupla, os dias mudam para os dois.
+    if (locked.partner_id != null && await denySuspended(req, res, client)) {
+      finished = true;
+      return;
+    }
     if (locked.has_history_column !== true) return await deny('weekdays_unavailable');
     if (locked.weekday_history != null) return await deny('already_changed');
 
@@ -1107,6 +1119,7 @@ async function noticePartner(partnerId, missionId, { kind, title, body }) {
 }
 
 router.post('/:id/match', auth, async (req, res) => {
+  if (await denySuspended(req, res)) return;
   try {
     const missionRes = await db.query(
       `SELECT * FROM missions
@@ -1325,6 +1338,9 @@ async function tryMatchMission(currentMission, currentUserId, pool) {
          AND m.partner_id IS NULL
          AND COALESCE(m.duration_days, 30) = $5
          ${blockClause}
+         AND NOT EXISTS (
+           SELECT 1 FROM users su WHERE su.id = m.user_id AND ${suspendedSql('su')}
+         )
          AND NOT EXISTS (
            SELECT 1 FROM mission_matches mm
            WHERE mm.status = 'active'

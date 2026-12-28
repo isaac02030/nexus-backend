@@ -48,6 +48,7 @@ const auth = require('../middleware/auth');
 const { checkCheckinNote, crisisResponseFields } = require('../lib/eating-filter');
 const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { tooLongToFilter } = require('../lib/note-limit');
+const { denySuspended } = require('../lib/suspension');
 const { missionDayContext, isFreeDay } = require('../lib/mission-today');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { hideCommitmentWindow } = require('../lib/mission-public');
@@ -337,6 +338,7 @@ router.post('/:missionId/ask', auth, async (req, res) => {
     // Os campos livres do contrato passam pelo filtro.
     const fieldsCheck = worstCheck(MISSION_FREE_TEXT_FIELDS.map((f) => mission[f]));
     if (fieldsCheck) return crisisReply(res, fieldsCheck, userId);
+    if (await denySuspended(req, res)) return;
 
     const problem = duoProblem(mission);
     if (problem) return res.status(problem.status).json(problem.body);
@@ -391,6 +393,9 @@ router.post('/:missionId/ask', auth, async (req, res) => {
       await pausarAvisosPorCrise(db, userId);
       return crisisReply(res, answerCheck, userId, assistant.ASSISTANT_ANSWER_CRISIS_MESSAGE);
     }
+
+    // Suspensa durante a chamada: a nota não aparece para a dupla.
+    if (await denySuspended(req, res, db)) return;
 
     // Grava conferindo de novo, na mesma instrução, o par, a missão e o
     // aceite (alguém pode ter saído durante a chamada).

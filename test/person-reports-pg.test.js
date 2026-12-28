@@ -169,8 +169,8 @@ test('Postgres: denunciar e bloquear pessoa', {
   assert.equal((await restore(item.id, { seen_reports: 2 })).status, 409);
   assert.equal((await call('POST', `/content-reports/admin/person/${item.id}/hide`, 1)).status, 404, 'pessoa não se esconde');
   // Suspender pelo item, com o mesmo código de sempre; depois resolver.
-  const nova = await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: item.id, rule: 1, seen_reports: 2 });
-  assert.deepEqual([nova.status, (await q('SELECT id FROM users WHERE suspended_at IS NOT NULL')).length], [409, 0], 'chegou uma que a equipe não leu');
+  const outraNova = await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: item.id, rule: 1, seen_reports: 2 });
+  assert.deepEqual([outraNova.status, (await q('SELECT id FROM users WHERE suspended_at IS NOT NULL')).length], [409, 0], 'chegou uma que a equipe não leu');
   const s = await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: item.id, rule: 1, seen_reports: 3 });
   assert.equal(s.status, 200);
   assert.deepEqual((await q('SELECT id FROM users WHERE suspended_at IS NOT NULL')).map((u) => u.id), [P]);

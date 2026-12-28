@@ -43,7 +43,7 @@ test('só muda os seis campos e só apaga linha do registro de avisos', () => {
     const sql = norm(s.sql);
     assert.equal((sql.match(/\b(UPDATE \w+ SET|DELETE FROM|INSERT|TRUNCATE)\b/g) || []).length, 1, s.name);
     assert.match(sql, /LIMIT \$1 FOR (NO KEY )?UPDATE OF \w+ SKIP LOCKED/, s.name);
-    if (s.name !== 'avisos') assert.match(sql, /m\.status IN \('completed', 'abandoned'\) AND m\.ends_at <= /, s.name);
+    if (s.name !== 'avisos') assert.match(sql, /m\.status IN \('completed', 'abandoned', 'active'\) AND m\.ends_at <= /, s.name);
   }
   assert.deepEqual([...KEPT_NOTICES], ['volta', 'direction_switch']);
 });

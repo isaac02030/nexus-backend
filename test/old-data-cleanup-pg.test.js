@@ -40,6 +40,7 @@ test('Postgres: limpeza dos dados antigos', {
   const { db } = require('../lib/db');
   const { sweepOldData } = require('../lib/old-data-cleanup');
   const { runMissionContextSweep, deliverRuleReminders } = require('../routes/notifications');
+  const { endLinkedMissionMatch } = require('../routes/missions');
   t.after(async () => { try { await db.end(); } catch (_) { /* nada */ } });
   assert.equal((await db.query('SELECT current_user AS u')).rows[0].u, 'nexus_app');
   const logs = [];
@@ -113,13 +114,18 @@ test('Postgres: limpeza dos dados antigos', {
     'data final antiga, último registro há 11 meses': [await mission(A, { last: '11 months' }), FULL],
     'concluída sem data final': [await mission(A, { ago: null }), FULL],
     'encerrada sem data final': [await mission(A, { status: 'abandoned', ago: null }), FULL],
-    'ativa com o prazo vencido há 2 anos': [await mission(A, { status: 'active', ago: '2 years' }), FULL],
+    'ativa, data final há 12 meses e 1 dia': [await mission(A, { status: 'active' }), EMPTY],
+    'ativa, data final há 2 anos': [await mission(A, { status: 'active', ago: '2 years' }), EMPTY],
+    'ativa, data final há 11 meses': [await mission(A, { status: 'active', ago: '11 months' }), FULL],
+    'ativa, data final antiga, último registro há 11 meses': [await mission(A, { status: 'active', last: '11 months' }), FULL],
+    'ativa, no prazo': [await mission(A, { status: 'active', ago: '-10 days' }), FULL],
     'ativa sem data': [await mission(A, { status: 'active', ago: null }), FULL],
     'esperando': [await mission(A, { status: 'waiting', ago: '2 years' }), FULL],
     'pausada (estado que não existe hoje)': [await mission(A, { status: 'paused', ago: '2 years' }), FULL],
     'Duo há 12 meses e 1 dia': [await mission(B, { partner: C, mode: 'parceiro' }), EMPTY],
     'Duo há 11 meses': [await mission(B, { partner: C, mode: 'parceiro', ago: '11 months' }), DUO_FULL],
-    'Duo ativo': [await mission(B, { partner: C, mode: 'parceiro', status: 'active', ago: '2 years' }), DUO_FULL]
+    'Duo ativo, data final há 2 anos': [await mission(B, { partner: C, mode: 'parceiro', status: 'active', ago: '2 years' }), EMPTY],
+    'Duo ativo, no prazo': [await mission(B, { partner: C, mode: 'parceiro', status: 'active', ago: '-10 days' }), DUO_FULL]
   };
   // Rival: a missão de D acabou há mais de 12 meses; a de E, não (ou acabou).
   // Os dois contatos esperam a última; o resto segue a missão de cada um.
@@ -133,7 +139,8 @@ test('Postgres: limpeza dos dados antigos', {
   };
   const R_FULL = { ...FULL, par: true };
   for (const [name, other, status] of [
-    ['a do outro está ativa', { status: 'active', ago: null }],
+    ['a do outro está ativa, no prazo', { status: 'active', ago: '-10 days' }],
+    ['a do outro não tem data final', { status: 'active', ago: null }],
     ['a do outro acabou há 11 meses', { ago: '11 months' }],
     ['par desfeito, a do outro acabou há 11 meses', { ago: '11 months' }, 'ended']
   ]) {
@@ -144,6 +151,14 @@ test('Postgres: limpeza dos dados antigos', {
   const [bothA, bothB] = await rival({});
   cases['Rival, as duas acabaram: a minha'] = [bothA, EMPTY];
   cases['Rival, as duas acabaram: a dele'] = [bothB, EMPTY];
+  const [nuncaA, nuncaB] = await rival({ status: 'active', ago: '2 years' });
+  cases['Rival, o outro nunca encerrou e a data dele passou: a minha'] = [nuncaA, EMPTY];
+  cases['Rival, o outro nunca encerrou e a data dele passou: a dele'] = [nuncaB, EMPTY];
+  // Um par vencido, desfeito depois pela rota: «seguir solo» não muda as datas.
+  const [soloA, soloB] = await rival({ status: 'active' });
+  assert.equal(await endLinkedMissionMatch(soloB, E), true);
+  cases['par vencido, desfeito pela rota: a minha'] = [soloA, EMPTY];
+  cases['par vencido, desfeito pela rota: a dele'] = [soloB, EMPTY];
   // Par antigo com outra pessoa não segura o Duo que veio depois.
   const later = await mission(B, { partner: C, mode: 'parceiro' });
   await pairUp(later, await mission(E, { status: 'active', ago: null }), 'ended');
@@ -201,6 +216,7 @@ test('Postgres: limpeza dos dados antigos', {
     await runMissionContextSweep();
     assert.deepEqual(await skeleton(), rows);
     assert.deepEqual(await screens(), seen);
+    await q(`UPDATE missions SET status = 'waiting' WHERE id = $1`, [cases['esperando'][0]]);
   });
 
   await t.test('cada caso: só sai o que terminou há mais de 12 meses', async () => {
@@ -237,6 +253,28 @@ test('Postgres: limpeza dos dados antigos', {
     // Na hora seguinte, o que faltou sai.
     await sweepOldData(db);
     assert.deepEqual(await marks(id), EMPTY);
+  });
+
+  await t.test('missão vencida há mais de 12 meses: não aceita registro, e o texto novo sai na rodada seguinte', async () => {
+    const H = await person();
+    const id = await mission(H, { status: 'active' });
+    const send = async (method, p, body) => (await fetch(`http://127.0.0.1:${server.address().port}/api${p}`, {
+      method, body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwt.sign({ userId: H, pv: 0 }, process.env.JWT_SECRET)}` }
+    })).status;
+    await sweepOldData(db);
+    assert.equal(await send('POST', '/checkins', { mission_id: id, note: 'li dez paginas', relapse: false }), 400);
+    assert.equal(await send('POST', '/porta-aberta', { mission_id: id, contact: 'contato' }), 400);
+    assert.deepEqual(await marks(id), EMPTY);
+    assert.equal(await send('PATCH', `/missions/${id}/commitment-window`, { commitment_window: 'de noite' }), 200);
+    assert.deepEqual(await marks(id), { ...EMPTY, quando: true });
+    await sweepOldData(db);
+    assert.deepEqual(await marks(id), EMPTY);
+    // Encerrar depois da data final grava a hora da saída: os 12 meses contam dela.
+    const late = await mission(H, { status: 'active' });
+    assert.equal(await send('POST', `/missions/${late}/abandon`, {}), 200);
+    await sweepOldData(db);
+    assert.deepEqual(await marks(late), FULL);
   });
 
   await t.test('nenhum aviso é reenviado depois da limpeza', async () => {

@@ -505,7 +505,7 @@ async function runMissionContextSweep() {
     // O prazo de 180 dias das opiniões (Parte 8, 14/12): a Política promete,
     // então a limpeza também corre de hora em hora, sem depender de envios.
     await sweepFeedback(db);
-    // ⚠️ Sem volta: textos de missões terminadas há 12 meses e avisos com mais
+    // ⚠️ Sem volta: textos de missões cuja data final passou há 12 meses e avisos com mais
     // de 90 dias (lib/old-data-cleanup.js). Só com OLD_DATA_CLEANUP=on.
     await sweepOldData(db);
   } catch (err) {

@@ -13,6 +13,7 @@ const { pausarAvisosPorCrise } = require('../lib/reminder-pause');
 const { checkCommunityText, crisisResponseFields, noticeResponseFields } = require('../lib/eating-filter');
 const { NOTE_MAX_CHARS, noteLength, tooLongToFilter } = require('../lib/note-limit');
 const { ensureAdmin } = require('../lib/admin');
+const { noticeReportAfterResponse } = require('../lib/report-notice');
 const { makeAdultGate, adultRequiredBody } = require('../lib/adult-gate');
 const {
   rankBySubject, areaLabel, isValidArea, AREA_INVALID_MESSAGE,
@@ -1645,6 +1646,7 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
     }
 
     await client.query('COMMIT');
+    noticeReportAfterResponse();
 
     if (crisisLevel) {
       return res.status(201).json({
@@ -2003,6 +2005,7 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
     }
 
     await client.query('COMMIT');
+    noticeReportAfterResponse();
 
     if (crisisLevel) {
       return res.status(201).json({

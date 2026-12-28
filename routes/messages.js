@@ -16,6 +16,7 @@ const { ACCOUNT_DELETION_LOCK_SQL, ACCOUNT_DELETION_TIMEOUT_SQL } = require('../
 const { clearPairTexts } = require('../lib/duo-exit');
 const { ensureAdmin } = require('../lib/admin');
 const { REPORT_REASONS, isValidReason, reasonLabel } = require('../lib/post-reports');
+const { noticeReportAfterResponse } = require('../lib/report-notice');
 const router = express.Router();
 
 // ---------- PR D: bloquear e denunciar (migração 011, decisão de 23/11) ----------
@@ -469,6 +470,7 @@ router.post('/:messageId/report', auth, async (req, res) => {
       return refuse(409, { error: MREPORT_DUPLICATE_MESSAGE, already_reported: true });
     }
     await client.query('COMMIT');
+    noticeReportAfterResponse();
 
     if (crisisLevel) {
       return res.status(201).json({

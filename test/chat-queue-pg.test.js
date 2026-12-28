@@ -1,5 +1,5 @@
 // Agir nas denúncias do chat no Postgres real: ignorar, apagar a mensagem para
-// os dois, casos negados e pedidos ao mesmo tempo (denúncia nova, exclusão de conta).
+// os dois, aviso por e-mail, casos negados e pedidos ao mesmo tempo (denúncia nova, exclusão de conta).
 // Pulado sem CHAT_QUEUE_TEST_DATABASE_URL apontando para um banco LOCAL e
 // descartável (nexus_chat_queue_test; o esquema é recriado).
 const { test } = require('node:test');
@@ -59,6 +59,7 @@ test('Postgres: agir nas denúncias do chat', {
   const app = express();
   app.use(express.json());
   app.use('/api/messages', require('../routes/messages'));
+  app.use('/api/communities', require('../routes/communities'));
   const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
   t.after(() => new Promise((r) => server.close(r)));
   const call = async (method, p, user, body) => {
@@ -234,6 +235,77 @@ test('Postgres: agir nas denúncias do chat', {
   await q('ROLLBACK');
   assert.deepEqual([presa.status, presa.body], [500, { error: 'Não deu para concluir agora. Tente de novo daqui a pouco.' }]);
   assert.equal(await n('messages WHERE id = $1', [c.id]), 1);
+
+  // ---------- Aviso por e-mail (lib/report-notice.js; envio simulado) ----------
+  const { resetReportNotice } = require('../lib/report-notice');
+  const { RESEND_URL } = require('../lib/email');
+  const fetchReal = globalThis.fetch;
+  const emails = [];
+  let soltar = null;
+  let responder = async () => ({ ok: true, status: 200 });
+  globalThis.fetch = (url, init) => {
+    if (url !== RESEND_URL) return fetchReal(url, init);
+    emails.push(JSON.parse(init.body));
+    return responder();
+  };
+  t.after(() => { globalThis.fetch = fetchReal; delete process.env.RESEND_API_KEY; delete process.env.MODERATION_ALERT_EMAIL; });
+  process.env.RESEND_API_KEY = 'chave-falsa';
+  const chegar = async (quantos) => {
+    for (let i = 0; i < 100 && emails.length < quantos; i += 1) await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(emails.length, quantos);
+  };
+  const area = (await q("SELECT id FROM communities WHERE slug = 'leitura'"))[0].id;
+  const post = (await q('INSERT INTO community_posts (community_id, user_id, content) VALUES ($1, $2, $3) RETURNING id',
+    [area, ANA, 'Texto do post']))[0].id;
+  const comentario = (await q('INSERT INTO community_comments (post_id, user_id, content) VALUES ($1, $2, $3) RETURNING id',
+    [post, ANA, 'Texto do comentário']))[0].id;
+  const lugares = [
+    ['chat', `/${await nova(ANA, 'Texto do chat')}/report`],
+    ['post', `/../communities/leitura/posts/${post}/report`],
+    ['comentário', `/../communities/leitura/posts/${post}/comments/${comentario}/report`]
+  ];
+  const limpar = async () => {
+    await q('DELETE FROM message_reports');
+    await q('DELETE FROM community_post_reports');
+    await q('DELETE FROM community_comment_reports');
+    resetReportNotice();
+    emails.length = 0;
+  };
+  const corpo = { reason: 'ofensa', details: 'Texto da observação' };
+
+  // Sem a variável: a denúncia vale e nada é enviado.
+  await limpar();
+  for (const [nome, p] of lugares) assert.equal((await call('POST', p, BIA, corpo)).status, 201, nome);
+  await chegar(0);
+
+  process.env.MODERATION_ALERT_EMAIL = 'equipe@exemplo.test';
+  for (const [nome, p] of lugares) {
+    await limpar();
+    // O Resend não responde: a pessoa recebe a resposta do mesmo jeito.
+    responder = () => new Promise((r) => { soltar = () => r({ ok: true, status: 200 }); });
+    assert.equal((await call('POST', p, BIA, corpo)).status, 201, nome);
+    await chegar(1);
+    assert.deepEqual(emails[0], { from: 'Nexus <ola@mail.nexusnew.lol>', to: ['equipe@exemplo.test'],
+      subject: 'Nexus: há denúncia na fila', html: '<p>Abra a área da equipe.</p>', text: 'Abra a área da equipe.' }, nome);
+    soltar();
+    // Denúncia recusada (repetida ou de item que não existe) não avisa.
+    resetReportNotice();
+    assert.equal((await call('POST', p, BIA, corpo)).status, 409, nome);
+    assert.equal((await call('POST', p.replace(/\/\d+\/report$/, '/999999/report'), BIA, corpo)).status, 404, nome);
+    await chegar(1);
+  }
+  // As três na mesma hora: um e-mail só.
+  await limpar();
+  responder = async () => ({ ok: true, status: 200 });
+  for (const [nome, p] of lugares) assert.equal((await call('POST', p, BIA, corpo)).status, 201, nome);
+  await chegar(1);
+  // O envio falha: a denúncia fica gravada.
+  await limpar();
+  responder = async () => { throw new TypeError('fetch failed'); };
+  assert.equal((await call('POST', lugares[0][1], BIA, corpo)).status, 201);
+  await chegar(1);
+  assert.equal(await n('message_reports'), 1);
 
   // Sem a migração 011: 503 calmo.
   await q('DROP TABLE message_reports');

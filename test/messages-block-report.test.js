@@ -76,6 +76,20 @@ function handle(sql, params = []) {
   const text = normalize(sql);
   db.queries.push({ text, params });
   if (!db.migrated && /user_blocks|message_reports/.test(text) && !/to_regclass/.test(text)) throw missing();
+  // Denúncia.
+  if (/^SELECT msg\.id, msg\.sender_id FROM messages msg JOIN missions mi/.test(text)) {
+    const msg = db.messages.find((m) => m.id === Number(params[0]));
+    if (!msg) return { rows: [] };
+    const mi = mission(msg.mission_id);
+    const uid = Number(params[1]);
+    const mm = activeMatchOf(mi.id);
+    const viaMatch = mm && [mm.mission_a_id, mm.mission_b_id].some((id) => mission(id).user_id === uid);
+    // Par encerrado: a janela de cada par se prova em pair-window-pg.
+    const past = /GREATEST\(p\.a, p\.b\)/.test(text) && db.matches.some((x) => x.status === 'ended'
+      && [x.mission_a_id, x.mission_b_id].includes(mi.id) && [x.mission_a_id, x.mission_b_id].some((id) => mission(id).user_id === uid));
+    const ok = mi.user_id === uid || mi.partner_id === uid || viaMatch || past;
+    return { rows: ok ? [{ id: msg.id, sender_id: msg.sender_id }] : [] };
+  }
   // Transação de verdade no simulador: ROLLBACK desfaz tudo desde o BEGIN.
   if (text === 'BEGIN') {
     db.snapshot = JSON.stringify({ missions: db.missions, matches: db.matches, blocks: db.blocks, reports: db.reports });
@@ -148,17 +162,6 @@ function handle(sql, params = []) {
     return { rows: rows.map((m) => ({ ...m, sender_name: `pessoa${m.sender_id}` })) };
   }
 
-  // Denúncia.
-  if (/^SELECT msg\.id, msg\.sender_id FROM messages msg JOIN missions mi/.test(text)) {
-    const msg = db.messages.find((m) => m.id === Number(params[0]));
-    if (!msg) return { rows: [] };
-    const mi = mission(msg.mission_id);
-    const uid = Number(params[1]);
-    const mm = activeMatchOf(mi.id);
-    const viaMatch = mm && [mm.mission_a_id, mm.mission_b_id].some((id) => mission(id).user_id === uid);
-    const ok = mi.user_id === uid || mi.partner_id === uid || viaMatch;
-    return { rows: ok ? [{ id: msg.id, sender_id: msg.sender_id }] : [] };
-  }
   if (/FROM message_reports WHERE reporter_id = \$1 AND created_at/.test(text)) {
     return { rows: [{ total: String(db.reports.filter((r) => r.reporter_id === Number(params[0])).length) }] };
   }
@@ -442,9 +445,9 @@ describe('chat do Duo/Rival: bloquear e denunciar', { concurrency: 1 }, () => {
     assert.equal(db.reports.length, 0);
   });
 
-  test('negado: depois do bloqueio, a mensagem do outro lado já não é desta conversa', async () => {
+  test('depois do bloqueio, a mensagem do tempo do par ainda pode ser denunciada', async () => {
     await block(100, 10);
-    assert.equal((await report(2, 10)).status, 404);
+    assert.equal((await report(2, 10)).status, 201);
   });
 
   test('negado: motivo fora da lista, comentário que não é texto ou longo demais', async () => {

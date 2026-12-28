@@ -122,7 +122,7 @@ app.use('/api/porta-aberta', portaRoutes);
 const communityRoutes = require('./routes/communities');
 app.use('/api/communities', communityRoutes);
 
-// Denunciar maratona e comunidade, e a fila da equipe (migração 035).
+// Denunciar maratona, comunidade e pessoa, e a fila da equipe (migração 035).
 app.use('/api/content-reports', require('./routes/content-reports'));
 
 // --- NOTIFICAÇÕES ---

@@ -16,6 +16,7 @@ const { ACCOUNT_DELETION_LOCK_SQL, ACCOUNT_DELETION_TIMEOUT_SQL } = require('../
 const { clearPairTexts } = require('../lib/duo-exit');
 const { ensureAdmin } = require('../lib/admin');
 const { REPORT_REASONS, isValidReason, reasonLabel } = require('../lib/post-reports');
+const { inPairWindowSql } = require('../lib/pair-window');
 const { noticeReportAfterResponse } = require('../lib/report-notice');
 const { denySuspended } = require('../lib/suspension');
 const router = express.Router();
@@ -420,23 +421,15 @@ router.post('/:messageId/report', auth, async (req, res) => {
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
 
-    // A mensagem tem de estar numa conversa de quem denuncia: na missão dela
-    // (dona ou parceira) ou na missão do par ativo dela.
+    // Só mensagem do tempo em que quem denuncia ERA o par de quem escreveu
+    // (lib/pair-window.js). Sair ou bloquear não livra da denúncia; a conversa
+    // com outro par, de antes ou de depois, não existe para esta pessoa.
     const msgRes = await client.query(
       `SELECT msg.id, msg.sender_id
        FROM messages msg
        JOIN missions mi ON mi.id = msg.mission_id
        WHERE msg.id = $1
-         AND (
-           mi.user_id = $2 OR mi.partner_id = $2
-           OR EXISTS (
-             SELECT 1 FROM mission_matches mm
-             JOIN missions mine ON mine.id IN (mm.mission_a_id, mm.mission_b_id)
-             WHERE mm.status = 'active'
-               AND mi.id IN (mm.mission_a_id, mm.mission_b_id)
-               AND mine.user_id = $2
-           )
-         )`,
+         AND ${inPairWindowSql('msg', '$2::int')}`,
       [messageId, userId]
     );
     const message = msgRes.rows[0];

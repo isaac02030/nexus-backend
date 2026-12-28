@@ -115,7 +115,7 @@ Quando a pessoa exclui a conta, na mesma transação fica uma linha em `acceptan
 - **Trocar a chave:** guarde a antiga. **Perder a chave:** as provas feitas com ela não se conferem mais.
 - **O app não lê a prova.** Só insere, apaga as vencidas (o banco recusa apagar uma no prazo) e lê `apagar_em`. Quem confere é o usuário das migrações.
 - **Se falhar**, a conta é apagada mesmo assim. O log diz só `Acceptance proof error:` e o código (`proof_key_missing` = falta a chave, ou ela é fraca ou igual ao `JWT_SECRET` ou ao `VERTICE_SECRET`; `42P01` = falta a `037`). Ao subir sem a chave, o servidor também avisa.
-- **Apagar as vencidas** ainda não é automático.
+- **Apagar as vencidas:** a rotina de hora em hora apaga, só com `OLD_DATA_CLEANUP=on` (`lib/old-data-cleanup.js`). A mesma rotina apaga as decisões da equipe e os resultados de denúncias com mais de 12 meses; a decisão de uma suspensão fica enquanto ela vale e por mais 12 meses depois de desfeita.
 
 Conferir um e-mail (só lê):
 

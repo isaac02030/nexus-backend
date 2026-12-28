@@ -12,6 +12,8 @@
 // observação não é guardada, 1 denúncia por pessoa por item, esconde com 3
 // pessoas que participam da área ou com 1 «perigoso» dentro da cota. A mais:
 // no máximo REPORTS_PER_DAY por pessoa em 24 horas.
+// Conta suspensa: a denúncia só entra na fila. Depois que a equipe restaura ou
+// ignora, um «perigoso» não basta mais: só 3 denúncias novas de contas diferentes.
 // Não se denuncia o que é do Nexus nem o que a própria pessoa criou.
 //
 // A fila mostra o texto denunciado, os motivos e as observações. Nunca quem
@@ -66,7 +68,7 @@ const KINDS = {
     table: 'communities',
     column: 'community_id',
     // Área: quem denuncia precisa participar dela para esconder sozinho.
-    find: `SELECT c.id, c.created_by, c.is_default, c.hidden_at, to_jsonb(c) ->> 'area' AS area
+    find: `SELECT c.id, c.created_by, c.is_default, c.hidden_at, c.restored_at, to_jsonb(c) ->> 'area' AS area
            FROM communities c WHERE c.id = $1 FOR NO KEY UPDATE OF c`,
     fields: 't.name, t.slug, t.category, t.description, t.icon',
     join: ''
@@ -74,7 +76,7 @@ const KINDS = {
   community_mission: {
     table: 'community_missions',
     column: 'community_mission_id',
-    find: `SELECT cm.id, cm.created_by, cm.hidden_at, to_jsonb(c) ->> 'area' AS area
+    find: `SELECT cm.id, cm.created_by, cm.hidden_at, cm.restored_at, to_jsonb(c) ->> 'area' AS area
            FROM community_missions cm JOIN communities c ON c.id = cm.community_id
            WHERE cm.id = $1 AND cm.mode = 'maratona' AND cm.start_day IS NOT NULL
            FOR NO KEY UPDATE OF cm`,
@@ -165,7 +167,7 @@ router.post('/admin/:kind/:id/:action', auth, async (req, res) => {
         await client.query(`UPDATE ${kind.table} SET hidden_at = NOW() WHERE id = $1 AND hidden_at IS NULL`, [id]);
         return { status: 200, body: { hidden: true, id } };
       }
-      await client.query(`UPDATE ${kind.table} SET hidden_at = NULL WHERE id = $1`, [id]);
+      await client.query(`UPDATE ${kind.table} SET hidden_at = NULL, restored_at = NOW() WHERE id = $1`, [id]);
       await client.query('UPDATE content_reports SET resolved_at = NOW() WHERE id = ANY($1::int[])', [pending]);
       return { status: 200, body: { restored: true, id } };
     });
@@ -222,7 +224,7 @@ router.post('/', auth, async (req, res) => {
            WHERE reporter_id = $2 AND fast_track AND created_at > NOW() - INTERVAL '24 hours'
          ) < $7, clock_timestamp()
          ON CONFLICT DO NOTHING`,
-        [id, userId, reason, text || null, URGENT_REASON, participates, FAST_TRACK_PER_DAY]
+        [id, userId, reason, text || null, URGENT_REASON, participates && !item.restored_at, FAST_TRACK_PER_DAY]
       );
       if (inserted.rowCount !== 1) return refuse(409, { error: MSG.duplicate, already_reported: true });
       const today = await client.query(
@@ -234,6 +236,7 @@ router.post('/', auth, async (req, res) => {
 
       if (!item.hidden_at) {
         const rows = (await client.query(
+          // fast_track já nasce falso num item que a equipe conferiu.
           `SELECT reporter_id, reason, fast_track, 1 AS total FROM content_reports
            WHERE ${kind.column} = $1 AND resolved_at IS NULL`,
           [id]

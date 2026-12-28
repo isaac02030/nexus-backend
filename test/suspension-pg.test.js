@@ -220,7 +220,20 @@ test('Postgres: conta suspensa', {
     const r = await call('POST', url(route), S, { ...bodyOf(route, blocked[route]), [field]: CRISIS });
     assert.deepEqual([r.status, r.body.crisis], [200, true], `${route}: ${JSON.stringify(r.body)}`);
   }
+  // Nome e contato: o texto nunca foi filtrado para quem não está suspenso.
+  const quiet = await snapshot();
+  for (const [route, field] of [['PUT /api/users/profile', 'username'], ['POST /api/porta-aberta/', 'contact']]) {
+    await q('UPDATE users SET reminders_paused_until = NULL');
+    const r = await call(route.split(' ')[0], url(route), S, { ...bodyOf(route, blocked[route]), [field]: CRISIS });
+    assert.deepEqual([r.status, r.body.crisis, r.body.saved], [200, true, false], `${route}: ${JSON.stringify(r.body)}`);
+    assert.doesNotMatch(JSON.stringify(r.body), /suspen|quero morrer/);
+    assert.equal((await q('SELECT reminders_paused_until > NOW() AS p FROM users WHERE id = $1', [S]))[0].p, true);
+    assert.ok(suspended(await call(route.split(' ')[0], url(route), S, { ...bodyOf(route, blocked[route]), [field]: 'x'.repeat(3000) })));
+  }
   await q('UPDATE users SET reminders_paused_until = NULL');
+  const after = await snapshot();
+  for (const table of TABLES.filter((x) => x !== 'users')) assert.equal(after[table], quiet[table], `crise: ${table}`);
+  assert.equal((await q('SELECT username FROM users WHERE id = $1', [S]))[0].username, `apelido${S}`);
 
   // ---------- O que continua, de verdade ----------
   const login = await call('POST', '/api/users/login', null, { email: `falso${S}@exemplo.test`, password: 'senha-de-teste' });

@@ -753,7 +753,7 @@ router.put('/profile', auth, async (req, res) => {
 
     // Suspensa não muda o nome (os outros veem). Confirmar a idade continua.
     const trocaNome = usernameFinal !== linha.username;
-    if (trocaNome && await denySuspended(req, res)) return;
+    if (trocaNome && await denySuspended(req, res, null, { texts: [username] })) return;
 
     // Verificar se username já está em uso por outro utilizador
     const existing = await db.query(
@@ -801,7 +801,7 @@ router.put('/profile', auth, async (req, res) => {
 
     const user = result.rows[0];
     // Suspensa no meio do pedido: o próprio UPDATE recusou.
-    if (!user && await denySuspended(req, res, db)) return;
+    if (!user && await denySuspended(req, res, db, { texts: [username] })) return;
 
     // Gerar novo token com username atualizado. Mantém a versão da senha
     // que o auth conferiu neste pedido: troca no meio não deixa sessão viva.

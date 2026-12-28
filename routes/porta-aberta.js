@@ -15,8 +15,8 @@ const router   = express.Router();
 // Body: { mission_id, contact } (email, instagram, telefone, etc)
 // ============================================
 router.post('/', auth, async (req, res) => {
-  if (await denySuspended(req, res)) return;
   const { mission_id, contact } = req.body;
+  if (await denySuspended(req, res, null, { texts: [contact] })) return;
   const userId = req.user.userId;
 
   if (!mission_id || !contact?.trim()) {

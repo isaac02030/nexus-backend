@@ -307,7 +307,7 @@ test('Postgres: denunciar e bloquear pessoa', {
   assert.equal((await reportChat(nova, B)).status, 201);
   // Rival: cada um na sua missão; P bloqueia e o par acaba.
   const [mP, mA] = [await mission(P, 'active', A), await mission(A, 'active', P)];
-  await q(`INSERT INTO mission_matches (mission_a_id, mission_b_id, mode, created_at) VALUES ($1, $2, 'rival', NOW() - INTERVAL '1 day')`, [mP, mA]);
+  await q(`INSERT INTO mission_matches (mission_a_id, mission_b_id, mode, started_at) VALUES ($1, $2, 'rival', NOW() - INTERVAL '1 day')`, [mP, mA]);
   const rival = await chat(mP, P, 'ofensa rival');
   assert.equal((await call('POST', `/messages/${mP}/block`, P)).status, 200);
   assert.equal((await q('SELECT COUNT(*)::int n FROM mission_matches WHERE status = $1', ['ended']))[0].n, 1);

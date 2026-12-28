@@ -40,6 +40,7 @@ const { clearEndedMissionContext, FINAL_MISSION_STATUSES } = require('../lib/mis
 const { turnOnMessageNoticeForPair } = require('../lib/message-notice-default');
 // O que cada pessoa do par recebe da missão (lista do permitido).
 const { missionForViewer } = require('../lib/mission-public');
+const { isOtherSideMission } = require('../lib/mission-participation');
 
 // Todo texto livre do contrato e da missão fica no banco e passa pelo filtro
 // de crise antes de tudo (decisão de 27/11; antes, só o assunto do PR 45).
@@ -1169,7 +1170,8 @@ router.post('/:id/abandon', auth, async (req, res) => {
 
     const mission = result.rows[0];
 
-    if (!mission) {
+    // Num par de duas missões, cada pessoa encerra pela própria.
+    if (!mission || await isOtherSideMission(db, mission, userId)) {
       return res.status(404).json({ error: 'Missao ativa nao encontrada.' });
     }
 
@@ -1232,7 +1234,8 @@ router.post('/:id/continue-solo', auth, async (req, res) => {
 
     const mission = result.rows[0];
 
-    if (!mission) {
+    // Num par de duas missões, cada pessoa encerra pela própria.
+    if (!mission || await isOtherSideMission(db, mission, userId)) {
       return res.status(404).json({ error: 'Missao ativa nao encontrada.' });
     }
 

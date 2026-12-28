@@ -79,6 +79,7 @@ const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { clearEndedMissionContext } = require('../lib/mission-context-cleanup');
 const { awardDayCoin, previousDateKey } = require('../lib/coins');
 const { canSeeField } = require('../lib/mission-public');
+const { isOtherSideMission } = require('../lib/mission-participation');
 
 // Recaída na missão de parar (Parte 5, 18/12; migração 026): a pessoa
 // registra o dia dizendo que passou do limite. O dia conta e a sequência não
@@ -202,7 +203,10 @@ router.post('/', auth, async (req, res) => {
     );
 
     const mission = missionRes.rows[0];
-    if (!mission) return reply(404, { error: 'Missão não encontrada.' });
+    // Cada pessoa registra na própria missão. Fica antes das outras conferências.
+    if (!mission || await isOtherSideMission(db, mission, userId)) {
+      return reply(404, { error: 'Missão não encontrada.' });
+    }
     if (mission.status !== 'active') return reply(400, { error: 'Missão não está ativa.' });
     // Recaída: só missão de parar (direction vem do SELECT *; antes da 026 não
     // existe, então nenhuma missão é de parar) e nunca no Rival.
@@ -534,7 +538,7 @@ async function recordCheckin({ mission, userId, note, wantsDifficult, wantsRelap
     const participates = locked && (
       sameId(locked.user_id, userId) || sameId(locked.partner_id, userId)
     );
-    if (!participates) {
+    if (!participates || await isOtherSideMission(client, locked, userId)) {
       await client.query('ROLLBACK');
       return { status: 404, body: { error: 'Missão não encontrada.' } };
     }

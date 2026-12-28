@@ -101,11 +101,12 @@ test('Postgres: denunciar e bloquear pessoa', {
 
   // ---------- Sem a 035: denunciar 503; bloquear e o ranking funcionam ----------
   assert.equal((await report(A, await byRanking(A))).status, 503);
-  assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: 1 })).status, 503);
+  assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: 1, rule: 1 })).status, 503);
   assert.equal((await block(A, await byRanking(A))).body.blocked, true);
   assert.deepEqual(await blocks(), [{ blocker_id: A, blocked_id: P }]);
   await q('DELETE FROM user_blocks');
   psqlFile(MIGRATION);
+  psqlFile(path.join(repoRoot, 'migrations', '036_moderation_decisions.sql'));
 
   // ---------- O código do ranking ----------
   const [refA, refB] = [await refOf(A, P), await refOf(B, P)];
@@ -168,7 +169,7 @@ test('Postgres: denunciar e bloquear pessoa', {
   assert.equal((await restore(item.id, { seen_reports: 2 })).status, 409);
   assert.equal((await call('POST', `/content-reports/admin/person/${item.id}/hide`, 1)).status, 404, 'pessoa não se esconde');
   // Suspender pelo item, com o mesmo código de sempre; depois resolver.
-  const s = await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: item.id });
+  const s = await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: item.id, rule: 1 });
   assert.equal(s.status, 200);
   assert.deepEqual((await q('SELECT id FROM users WHERE suspended_at IS NOT NULL')).map((u) => u.id), [P]);
   assert.equal((await call('GET', '/users/me', P)).body.user.suspension.reference, s.body.reference);
@@ -182,12 +183,12 @@ test('Postgres: denunciar e bloquear pessoa', {
   assert.equal((await restore(item.id, { seen_reports: 3 })).body.restored, true);
   assert.deepEqual(await people(), []);
   assert.equal((await restore(item.id)).status, 409);
-  assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: item.id })).status, 404, 'resolvida: fora da fila');
+  assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: item.id, rule: 1 })).status, 404, 'resolvida: fora da fila');
   await q('DELETE FROM content_reports');
   // A equipe pode ser denunciada, mas não suspensa.
   const postEquipe = (await q('INSERT INTO community_posts (community_id, user_id, content) VALUES ($1, 1, $2) RETURNING id', [leitura, 'Da equipe']))[0].id;
   assert.equal((await report(A, { from: 'post', id: postEquipe })).status, 201);
-  assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: (await people())[0].id })).body.code, 'admin_account');
+  assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: (await people())[0].id, rule: 1 })).body.code, 'admin_account');
   await q('DELETE FROM content_reports');
 
   // ---------- Depois de decidida, a mesma conta pode denunciar de novo ----------
@@ -225,7 +226,7 @@ test('Postgres: denunciar e bloquear pessoa', {
   assert.doesNotMatch(JSON.stringify(await reports()), /texto-de-origem/);
   await q(`UPDATE community_posts SET content = 'mudou' WHERE id = $1`, [p2]);
   assert.deepEqual(await origin(), [['post', 'mudou', null], ['comment', 'texto-de-origem', null]]);
-  assert.equal((await call('DELETE', `/communities/admin/posts/${p2}`, 1)).status, 200);
+  assert.equal((await call('DELETE', `/communities/admin/posts/${p2}`, 1, { rule: 3 })).status, 200);
   await q('DELETE FROM community_posts WHERE id = $1', [postQ]); // leva junto o comentário
   assert.deepEqual(await origin(), [['post', null, null], ['comment', null, null]]);
   assert.ok((await reports()).every((r) => r.source_post_id === null && r.source_comment_id === null));

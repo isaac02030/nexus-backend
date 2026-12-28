@@ -76,7 +76,7 @@ test('Postgres: agir nas denúncias do chat', {
   const denunciar = (quem, mensagem, reason, details) => call('POST', `/${mensagem}/report`, quem, { reason, details });
   const fila = async () => (await call('GET', '/admin/reports', 1)).body.reports;
   const daMensagem = async (id) => (await fila()).filter((r) => r.message_id === id).map((r) => r.id);
-  const agir = (id, acao, quem = 1) => call('POST', `/admin/reports/${id}/${acao}`, quem);
+  const agir = (id, acao, quem = 1) => call('POST', `/admin/reports/${id}/${acao}`, quem, { rule: 2 });
   const conversa = async (quem) => (await call('GET', `/${missao}`, quem)).body.messages.map((m) => m.id);
   const n = async (sql, p) => (await q(`SELECT COUNT(*)::int n FROM ${sql}`, p))[0].n;
   const denunciada = async (texto) => {

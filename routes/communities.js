@@ -26,6 +26,10 @@ const { rankingRef } = require('../lib/reported-person');
 const { avatarSql, cleanAvatar } = require('../lib/avatars');
 const { hiddenSql, pausedBody, publicCommunity, hiddenCommunityGate } = require('../lib/hidden-content');
 const { denySuspended, suspendedSql } = require('../lib/suspension');
+const {
+  RULE_REQUIRED, DECISIONS_UNAVAILABLE, parseRule, decisionsReady, teamTransaction,
+  recordDecision, revertHide, recordAutomaticHide, recordCommentsWithPost, recordOutcomes
+} = require('../lib/moderation-decisions');
 // A regra da denúncia é lida no módulo a cada pedido (os testes trocam).
 const participationRules = require('../lib/community-participation');
 const { participationOf, participationFor, participationLockedBody, countingReportRows, reporterParticipates } = participationRules;
@@ -291,12 +295,13 @@ function isMine(authorId, userId) {
 // GET    /api/communities/admin/hidden-posts           → posts escondidos
 // POST   /api/communities/admin/posts/:postId/restore  → volta a aparecer; se
 //        o post ainda está visível, ignora as denúncias que ele tem
-// DELETE /api/communities/admin/posts/:postId          → apaga de vez
+// DELETE /api/communities/admin/posts/:postId   { rule } → apaga de vez
 // GET    /api/communities/admin/comments               → comentários denunciados
 // POST   /api/communities/admin/comments/:commentId/restore → restaura ou ignora
-// DELETE /api/communities/admin/comments/:commentId    → apaga de vez
+// DELETE /api/communities/admin/comments/:commentId { rule } → apaga de vez
 // Ficam antes do portão 18+ e de /:slug. Quem denunciou não aparece: só
-// motivo, comentário e alertas.
+// motivo, comentário e alertas. rule: a regra quebrada, 1 a 4, obrigatória ao
+// apagar (lib/moderation-decisions.js).
 // ============================================
 router.get('/admin/hidden-posts', auth, async (req, res) => {
   if (!ensureAdmin(req, res)) return;
@@ -407,21 +412,49 @@ function seenReports(body) {
 // O UPDATE vem num comando separado para enxergar o que a espera deixou gravado.
 // Ordem das travas na Comunidade: pessoa -> post OU comentário -> denúncias.
 // Aqui só o item, um por vez; excluir conta trava os itens antes das denúncias.
-async function restoreLocked(lockSql, updateSql, id, seen) {
-  const client = await db.connect();
-  try {
-    await client.query('BEGIN');
-    const locked = await client.query(lockSql, [id]);
-    const done = locked.rows[0] ? await client.query(updateSql, [id, seen]) : null;
-    await client.query('COMMIT');
-    if (!done) return 'missing';
-    return done.rowCount === 1 ? 'restored' : 'nothing';
-  } catch (err) {
-    try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
-    throw err;
-  } finally {
-    client.release();
-  }
+// Junto: a decisão de esconder fica «desfeita» e quem denunciou recebe «kept»
+// (antes do UPDATE, que fecha as denúncias). Sem a 036, só restaura.
+async function restoreLocked(kind, lockSql, updateSql, id, seen) {
+  const out = await teamTransaction(async (client) => {
+    if (!(await client.query(lockSql, [id])).rows[0]) return { undo: true, outcome: 'missing' };
+    const recorded = await decisionsReady(client);
+    if (recorded) await recordOutcomes(client, kind, 'kept', { itemId: id });
+    if ((await client.query(updateSql, [id, seen])).rowCount !== 1) return { undo: true, outcome: 'nothing' };
+    if (recorded) await revertHide(client, kind, id);
+    return { outcome: 'restored' };
+  });
+  return out.outcome;
+}
+
+// Apagar de vez, com a regra que a equipe escolheu. Denúncias e apoios (e, no
+// post, os comentários) saem por ON DELETE CASCADE: o que fica para cada pessoa
+// se grava antes. Ordem das travas: post -> comentários dele, por número.
+async function deleteLocked(kind, id, rule) {
+  const { table, reports, column } = kind === 'post'
+    ? { table: 'community_posts', reports: 'community_post_reports', column: 'post_id' }
+    : { table: 'community_comments', reports: 'community_comment_reports', column: 'comment_id' };
+  const out = await teamTransaction(async (client) => {
+    if (!await decisionsReady(client)) return { undo: true, outcome: 'unavailable' };
+    const item = (await client.query(
+      `SELECT i.user_id, i.created_at,
+              i.hidden_at IS NOT NULL OR EXISTS (SELECT 1 FROM ${reports} r WHERE r.${column} = i.id) AS reported
+       FROM ${table} i WHERE i.id = $1 FOR UPDATE OF i`,
+      [id]
+    )).rows[0];
+    if (!item) return { undo: true, outcome: 'missing' };
+    await recordDecision(client, {
+      userId: item.user_id, measure: 'deleted', kind, itemId: id, itemDate: item.created_at, rule, fromReport: item.reported
+    });
+    await recordOutcomes(client, kind, 'removed', { itemId: id });
+    if (kind === 'post') {
+      await client.query('SELECT id FROM community_comments WHERE post_id = $1 ORDER BY id FOR UPDATE', [id]);
+      await recordOutcomes(client, 'comment', 'removed', { postId: id });
+      await recordCommentsWithPost(client, id);
+    }
+    await client.query(`DELETE FROM ${table} WHERE id = $1`, [id]);
+    return { outcome: 'deleted' };
+  });
+  return out.outcome;
 }
 
 router.post('/admin/posts/:postId/restore', auth, async (req, res) => {
@@ -432,6 +465,7 @@ router.post('/admin/posts/:postId/restore', auth, async (req, res) => {
     // restored_at: daqui em diante só contam denúncias novas. A contagem é a
     // mesma que a lista mostra: no escondido, todas; no visível, só as novas.
     const outcome = await restoreLocked(
+      'post',
       'SELECT id FROM community_posts WHERE id = $1 FOR UPDATE',
       `UPDATE community_posts
        SET hidden_at = NULL, hidden_reason = NULL, restored_at = NOW()
@@ -464,13 +498,12 @@ router.delete('/admin/posts/:postId', auth, async (req, res) => {
   if (!ensureAdmin(req, res)) return;
   const postId = parsePostId(req.params.postId);
   if (!postId) return res.status(404).json({ error: MOD_POST_NOT_FOUND_MESSAGE });
+  const rule = parseRule(req.body);
+  if (!rule) return res.status(400).json(RULE_REQUIRED);
   try {
-    // As denúncias do post saem junto (ON DELETE CASCADE da migração 005).
-    const result = await db.query(
-      'DELETE FROM community_posts WHERE id = $1 RETURNING id',
-      [postId]
-    );
-    if (result.rowCount !== 1) return res.status(404).json({ error: MOD_POST_NOT_FOUND_MESSAGE });
+    const outcome = await deleteLocked('post', postId, rule);
+    if (outcome === 'unavailable') return res.status(503).json(DECISIONS_UNAVAILABLE);
+    if (outcome === 'missing') return res.status(404).json({ error: MOD_POST_NOT_FOUND_MESSAGE });
     res.json({ deleted: true, post_id: postId });
   } catch (err) {
     res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
@@ -532,6 +565,7 @@ router.post('/admin/comments/:commentId/restore', auth, async (req, res) => {
   if (!commentId) return res.status(404).json({ error: MOD_COMMENT_NOT_FOUND_MESSAGE });
   try {
     const outcome = await restoreLocked(
+      'comment',
       'SELECT id FROM community_comments WHERE id = $1 FOR UPDATE',
       `UPDATE community_comments
        SET hidden_at = NULL, hidden_reason = NULL, restored_at = NOW()
@@ -562,13 +596,12 @@ router.delete('/admin/comments/:commentId', auth, async (req, res) => {
   if (!ensureAdmin(req, res)) return;
   const commentId = parsePostId(req.params.commentId);
   if (!commentId) return res.status(404).json({ error: MOD_COMMENT_NOT_FOUND_MESSAGE });
+  const rule = parseRule(req.body);
+  if (!rule) return res.status(400).json(RULE_REQUIRED);
   try {
-    // Denúncias e apoios do comentário saem junto (ON DELETE CASCADE, migração 018).
-    const result = await db.query(
-      'DELETE FROM community_comments WHERE id = $1 RETURNING id',
-      [commentId]
-    );
-    if (result.rowCount !== 1) return res.status(404).json({ error: MOD_COMMENT_NOT_FOUND_MESSAGE });
+    const outcome = await deleteLocked('comment', commentId, rule);
+    if (outcome === 'unavailable') return res.status(503).json(DECISIONS_UNAVAILABLE);
+    if (outcome === 'missing') return res.status(404).json({ error: MOD_COMMENT_NOT_FOUND_MESSAGE });
     res.json({ deleted: true, comment_id: commentId });
   } catch (err) {
     if (isMissingSchema(err)) return res.status(503).json({ error: MOD_COMMENTS_UNAVAILABLE_MESSAGE });
@@ -1569,7 +1602,7 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
     // Trava o post: duas denúncias ao mesmo tempo não passam do número
     // sem esconder, nem escondem duas vezes.
     const postRes = await client.query(
-      `SELECT id, user_id, hidden_at, restored_at
+      `SELECT id, user_id, created_at, hidden_at, restored_at
        FROM community_posts
        WHERE id = $1 AND community_id = $2
        FOR UPDATE`,
@@ -1629,12 +1662,16 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
       );
       const counted = await countingReportRows(countRes.rows, community, client, [[Number(userId), participates]]);
       if (shouldHide(counted)) {
+        const hiddenReason = pickHiddenReason(counted);
         await client.query(
           `UPDATE community_posts
            SET hidden_at = NOW(), hidden_reason = $2
            WHERE id = $1 AND hidden_at IS NULL`,
-          [postId, pickHiddenReason(counted)]
+          [postId, hiddenReason]
         );
+        await recordAutomaticHide(client, {
+          userId: post.user_id, kind: 'post', itemId: postId, itemDate: post.created_at, reason: hiddenReason
+        });
         // Marca as denúncias que contaram, para o alerta do admin.
         await client.query(
           `UPDATE community_post_reports
@@ -1937,7 +1974,7 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
     // Só o comentário (OF cc): apagar o post trava post e depois comentários;
     // travar o post aqui também seria a ordem contrária.
     const commentRes = await client.query(
-      `SELECT cc.id, cc.user_id, cc.hidden_at, cc.restored_at
+      `SELECT cc.id, cc.user_id, cc.created_at, cc.hidden_at, cc.restored_at
        FROM community_comments cc
        JOIN community_posts cp ON cp.id = cc.post_id
        WHERE cc.id = $1 AND cp.id = $2 AND cp.community_id = $3
@@ -1992,12 +2029,16 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
       );
       const counted = await countingReportRows(countRes.rows, community, client, [[Number(userId), participates]]);
       if (shouldHide(counted)) {
+        const hiddenReason = pickHiddenReason(counted);
         await client.query(
           `UPDATE community_comments
            SET hidden_at = NOW(), hidden_reason = $2
            WHERE id = $1 AND hidden_at IS NULL`,
-          [commentId, pickHiddenReason(counted)]
+          [commentId, hiddenReason]
         );
+        await recordAutomaticHide(client, {
+          userId: comment.user_id, kind: 'comment', itemId: commentId, itemDate: comment.created_at, reason: hiddenReason
+        });
         await client.query(
           `UPDATE community_comment_reports
            SET hid_comment_at = NOW()

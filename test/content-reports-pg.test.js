@@ -103,8 +103,8 @@ test('Postgres: denunciar maratona e comunidade', {
   const count = async () => (await q('SELECT COUNT(*)::int n FROM content_reports'))[0].n;
   const reset = async () => {
     await q('DELETE FROM content_reports');
-    await q('UPDATE communities SET hidden_at = NULL');
-    await q('UPDATE community_missions SET hidden_at = NULL');
+    await q('UPDATE communities SET hidden_at = NULL, restored_at = NULL');
+    await q('UPDATE community_missions SET hidden_at = NULL, restored_at = NULL');
   };
 
   // ---------- Servidor novo, banco SEM a 035 ----------
@@ -161,7 +161,7 @@ test('Postgres: denunciar maratona e comunidade', {
   const list = (await call('GET', '/community-missions/leitura', A)).body.marathons;
   assert.deepEqual(list.map((m) => m.can_report), [true, false]);
   assert.equal((await call('GET', `/community-missions/leitura/${corrida}`, C)).body.marathon.can_report, false);
-  assert.doesNotMatch(JSON.stringify([await seenBy(A, 'turma'), list, (await call('GET', '/communities/turma', A)).body.community]), /created_by|hidden/);
+  assert.doesNotMatch(JSON.stringify([await seenBy(A, 'turma'), list, (await call('GET', '/communities/turma', A)).body.community]), /created_by|hidden|restored/);
 
   // ---------- Regras dos posts, nos dois tipos ----------
   for (const [kind, id, column] of [['community', turma, 'community_id'], ['community_mission', corrida, 'community_mission_id']]) {
@@ -202,6 +202,34 @@ test('Postgres: denunciar maratona e comunidade', {
     assert.deepEqual(await fila(), { communities: [], community_missions: [], people: [] });
     assert.equal((await report(A, kind, id)).status, 409, 'uma por pessoa, mesmo depois');
     await reset();
+    // Conferida pela equipe: um «perigoso» novo não esconde, 3 contas novas sim.
+    // Vale também quando a equipe só ignorou (item visível).
+    for (const first of ['perigoso', 'ofensa']) {
+      const table = kind === 'community' ? 'communities' : 'community_missions';
+      await q(`UPDATE ${table} SET restored_at = NULL`);
+      await q('DELETE FROM content_reports');
+      assert.equal((await report(D, kind, id, { reason: first })).status, 201);
+      assert.equal(await hidden(), first === 'perigoso');
+      assert.equal((await act(kind, id, 'restore', { seen_reports: 1 })).status, 200);
+      await q('DELETE FROM content_reports'); // as contas antigas podem ter saído: quem conferiu fica marcado no item
+      assert.equal((await report(A, kind, id, { reason: 'perigoso' })).status, 201);
+      assert.equal(await hidden(), false, 'depois de conferida, 1 «perigoso» não basta');
+      assert.equal((await report(B, kind, id, { reason: 'perigoso' })).status, 201);
+      assert.equal(await hidden(), false);
+      assert.equal((await report(D, kind, id)).status, 201);
+      assert.equal(await hidden(), true, '3 novas de contas diferentes');
+      await q(`UPDATE ${table} SET hidden_at = NULL, restored_at = NULL`);
+      await q('DELETE FROM content_reports');
+    }
+    // Conta suspensa: entra na fila, não esconde com «perigoso» nem entra nas 3.
+    await q('UPDATE users SET suspended_at = NOW() WHERE id = $1', [D]);
+    assert.equal((await report(D, kind, id, { reason: 'perigoso' })).status, 201);
+    assert.equal(await hidden(), false, 'suspensa não esconde');
+    assert.equal((await fila())[kind === 'community' ? 'communities' : 'community_missions'][0].priority, 'alta');
+    for (const u of [A, B]) assert.equal((await report(u, kind, id)).status, 201);
+    assert.equal(await hidden(), false, '2 mais a suspensa não somam 3');
+    await q('UPDATE users SET suspended_at = NULL');
+    await reset();
     // Uma «perigoso» de quem participa esconde; ignorar uma visível; esconder pela equipe.
     assert.equal((await report(A, kind, id, { reason: 'perigoso' })).status, 201);
     assert.equal(await hidden(), true);
@@ -222,6 +250,24 @@ test('Postgres: denunciar maratona e comunidade', {
     await reset();
     assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind, id })).status, 404, 'sem denúncia');
   }
+
+  // A mesma regra da conta suspensa em posts e comentários.
+  const alvo = (await q('INSERT INTO community_posts (community_id, user_id, content) VALUES ($1, $2, $3) RETURNING id', [leitura, C, 'Post de C']))[0].id;
+  const alvoC = (await q('INSERT INTO community_comments (post_id, user_id, content) VALUES ($1, $2, $3) RETURNING id', [alvo, C, 'Comentário de C']))[0].id;
+  for (const [url, table, row] of [[`/communities/leitura/posts/${alvo}/comments/${alvoC}/report`, 'community_comments', alvoC],
+    [`/communities/leitura/posts/${alvo}/report`, 'community_posts', alvo]]) {
+    const gone = async () => (await q(`SELECT hidden_at IS NOT NULL AS h FROM ${table} WHERE id = $1`, [row]))[0].h;
+    // Uma denúncia de antes da suspensão também deixa de contar.
+    assert.equal((await call('POST', url, B, { reason: 'ofensa' })).status, 201);
+    await q('UPDATE users SET suspended_at = NOW() WHERE id = ANY($1)', [[B, D]]);
+    assert.equal((await call('POST', url, D, { reason: 'perigoso' })).status, 201);
+    assert.equal(await gone(), false, `${table}: suspensa não esconde`);
+    await q('UPDATE users SET suspended_at = NULL WHERE id = $1', [D]);
+    assert.equal((await call('POST', url, A, { reason: 'spam' })).status, 201);
+    assert.equal(await gone(), false, `${table}: 2 ativas e 1 suspensa`);
+    await q('UPDATE users SET suspended_at = NULL');
+  }
+  await q('DELETE FROM community_posts WHERE id = $1', [alvo]);
 
   // ---------- Cotas ----------
   const extra = [];
@@ -271,9 +317,23 @@ test('Postgres: denunciar maratona e comunidade', {
     assert.equal((await call('GET', '/communities/turma', u)).body.community.hidden, true);
   }
   assert.equal((await call('POST', `/community-missions/turma/${interna}/checkin`, A)).status, 201, 'a maratona da pessoa continua');
+  // Publicar e comentar ficam pausados; ler continua; crise antes da recusa.
+  const written = async () => (await q('SELECT (SELECT COUNT(*) FROM community_posts)::int + (SELECT COUNT(*) FROM community_comments)::int AS n'))[0].n;
+  const texts = await written();
+  for (const p of ['/posts', `/posts/${post}/comments`]) {
+    const r = await call('POST', `/communities/turma${p}`, A, { content: 'Texto comum' });
+    assert.deepEqual([r.status, r.body.code], [403, 'community_hidden'], p);
+    const c = await call('POST', `/communities/turma${p}`, A, { content: CRISIS });
+    assert.deepEqual([c.status, c.body.crisis], [200, true], p);
+    assert.equal((await call('GET', `/communities/turma${p}`, A)).status, 200);
+  }
+  assert.equal(await written(), texts);
+  const access = (await call('GET', '/communities/turma', A)).body.access;
+  assert.deepEqual([access.can_read_forum, access.can_post_forum, access.post_code], [true, false, 'community_hidden']);
   assert.equal((await call('DELETE', '/communities/turma/members/me', B)).body.left, true);
   assert.equal((await call('GET', '/communities/turma', B)).status, 404, 'saiu, não volta');
   await reset();
+  assert.equal((await call('POST', '/communities/turma/posts', A, { content: 'Voltou' })).status, 201);
   await q('DELETE FROM community_marathon_checkins');
 
   // ---------- Maratona escondida ----------

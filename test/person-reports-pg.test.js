@@ -190,6 +190,75 @@ test('Postgres: denunciar e bloquear pessoa', {
   assert.equal((await call('POST', '/users/admin/suspensions', 1, { kind: 'person', id: (await people())[0].id })).body.code, 'admin_account');
   await q('DELETE FROM content_reports');
 
+  // ---------- Depois de decidida, a mesma conta pode denunciar de novo ----------
+  assert.equal((await report(A, { from: 'post', id: post })).status, 201);
+  assert.equal((await report(A, { from: 'comment', id: comment })).status, 409, 'aberta: uma só, por qualquer lugar');
+  const first = (await people())[0].id;
+  assert.equal((await restore(first)).status, 200);
+  assert.equal((await report(A, { from: 'comment', id: comment })).status, 201);
+  assert.equal((await report(A, { from: 'post', id: post })).status, 409);
+  assert.equal((await restore(first)).status, 409, 'número velho não resolve a denúncia nova');
+  assert.equal((await people())[0].report_count, 1);
+  // A cota do dia conta também as já decididas.
+  await q(`INSERT INTO content_reports (reported_user_id, reporter_id, reason, source, resolved_at)
+           SELECT $1, $2, 'spam', 'ranking', NOW() FROM generate_series(1, 8)`, [B, A]);
+  assert.equal((await reports()).length, 10);
+  assert.equal((await report(A, { from: 'community', id: daEquipe })).body.code, 'official');
+  assert.equal((await report(A, { from: 'post', id: postEquipe })).body.code, 'report_limit');
+  await q('DELETE FROM content_reports');
+
+  // ---------- De onde veio ----------
+  const origin = async () => (await people()).flatMap((x) => x.reports.map((r) => [r.source, r.source_text]));
+  for (const [where, text] of [[{ from: 'post', id: post }, 'Um post'], [{ from: 'comment', id: comment }, 'Oi'], [{ from: 'community', id: daPessoa }, null],
+    [{ from: 'community_mission', id: mPessoa }, null], [await byRanking(A), null]]) {
+    assert.equal((await report(A, where)).status, 201);
+    assert.deepEqual(await origin(), [[where.from, text]]);
+    await q('DELETE FROM content_reports');
+  }
+  // Lido na hora, sem cópia; apagado o conteúdo, a denúncia fica e o texto some.
+  const p2 = (await q('INSERT INTO community_posts (community_id, user_id, content) VALUES ($1, $2, $3) RETURNING id', [leitura, P, 'texto-de-origem']))[0].id;
+  const postQ = (await q('INSERT INTO community_posts (community_id, user_id, content) VALUES ($1, $2, $3) RETURNING id', [leitura, Q, 'Post de Q']))[0].id;
+  const c2 = (await q('INSERT INTO community_comments (post_id, user_id, content) VALUES ($1, $2, $3) RETURNING id', [postQ, P, 'texto-de-origem']))[0].id;
+  assert.equal((await report(A, { from: 'post', id: p2 })).status, 201);
+  assert.equal((await report(B, { from: 'comment', id: c2 })).status, 201);
+  assert.doesNotMatch(JSON.stringify(await reports()), /texto-de-origem/);
+  await q(`UPDATE community_posts SET content = 'mudou' WHERE id = $1`, [p2]);
+  assert.deepEqual(await origin(), [['post', 'mudou'], ['comment', 'texto-de-origem']]);
+  assert.equal((await call('DELETE', `/communities/admin/posts/${p2}`, 1)).status, 200);
+  await q('DELETE FROM community_posts WHERE id = $1', [postQ]); // leva junto o comentário
+  assert.deepEqual(await origin(), [['post', null], ['comment', null]]);
+  assert.ok((await reports()).every((r) => r.source_post_id === null && r.source_comment_id === null));
+  await q('DELETE FROM content_reports');
+
+  // Só o que quem denuncia consegue ver.
+  const fechada = await criar('fechada', B);
+  const pf = (await q('INSERT INTO community_posts (community_id, user_id, content) VALUES ($1, $2, $3) RETURNING id', [fechada, P, 'Lá dentro']))[0].id;
+  const co = (await q('INSERT INTO community_comments (post_id, user_id, content) VALUES ($1, $2, $3) RETURNING id', [oculto, P, 'Em post oculto']))[0].id;
+  const ch = (await q('INSERT INTO community_comments (post_id, user_id, content, hidden_at) VALUES ($1, $2, $3, NOW()) RETURNING id', [post, P, 'Oculto']))[0].id;
+  await q('UPDATE communities SET hidden_at = NOW() WHERE id = ANY($1)', [[fechada, daPessoa]]);
+  await q('UPDATE community_missions SET hidden_at = NOW() WHERE id = $1', [mPessoa]);
+  for (const where of [{ from: 'post', id: pf }, { from: 'comment', id: co }, { from: 'comment', id: ch }, { from: 'community', id: daPessoa },
+    { from: 'community_mission', id: mPessoa }]) {
+    assert.equal((await report(A, where)).status, 404, JSON.stringify(where));
+  }
+  // Quem está dentro vê, e pode denunciar.
+  for (const where of [{ from: 'community', id: daPessoa }, { from: 'community_mission', id: mPessoa }, { from: 'post', id: pf }]) {
+    assert.equal((await report(B, where)).status, 201, JSON.stringify(where));
+    await q('DELETE FROM content_reports');
+  }
+  await q('UPDATE communities SET hidden_at = NULL');
+  await q('UPDATE community_missions SET hidden_at = NULL');
+  await q('DELETE FROM communities WHERE id = $1', [fechada]);
+  // Bloqueio em qualquer sentido: posts, comentários e ranking somem dos dois.
+  const seenRef = await byRanking(A);
+  for (const pair of [[A, P], [P, A]]) {
+    await q('INSERT INTO user_blocks (blocker_id, blocked_id) VALUES ($1, $2)', pair);
+    for (const where of [{ from: 'post', id: post }, { from: 'comment', id: comment }, seenRef]) assert.equal((await report(A, where)).status, 404);
+    assert.equal((await block(A, { from: 'post', id: post })).status, 200, 'bloquear de novo é igual');
+    await q('DELETE FROM user_blocks');
+  }
+  assert.deepEqual(await reports(), []);
+
   // ---------- Bloquear quem criou ----------
   assert.ok((await slugs(A)).includes('da-pessoa'));
   assert.deepEqual(await titles(A), ['Da pessoa', 'Da equipe']);
@@ -247,13 +316,28 @@ test('Postgres: denunciar e bloquear pessoa', {
     const X = 4200 + i;
     await q(`INSERT INTO users (id, username, email, password, adult_confirmed_at) VALUES ($1, $2, $3, $4, NOW())`, [X, `x${X}`, `x${X}@exemplo.test`, hash]);
     const xp = (await q('INSERT INTO community_posts (community_id, user_id, content) VALUES ($1, $2, $3) RETURNING id', [leitura, X, 'X']))[0].id;
-    await q(`INSERT INTO content_reports (reported_user_id, reporter_id, reason) VALUES ($1, $2, 'spam')`, [X, B]);
+    await q(`INSERT INTO content_reports (reported_user_id, reporter_id, reason, source) VALUES ($1, $2, 'spam', 'ranking')`, [X, B]);
     const id = (await people())[0].id;
     const all = await Promise.all([call('DELETE', '/users/me', X, { password: 'senha-de-teste' }), report(A, { from: 'post', id: xp }),
       restore(id), report(X, { from: 'post', id: post })]);
     assert.equal(all[0].status, 200, JSON.stringify(all[0].body));
     assert.ok(all.every((r) => r.status < 500), JSON.stringify(all.map((r) => [r.status, r.body])));
     assert.deepEqual(await reports(), []);
+  }
+  // Origem em post de outra pessoa que sai: sem impasse com a equipe ignorando.
+  for (let i = 0; i < 10; i += 1) {
+    const X = 4400 + i;
+    await q(`INSERT INTO users (id, username, email, password, adult_confirmed_at) VALUES ($1, $2, $3, $4, NOW())`, [X, `z${X}`, `z${X}@exemplo.test`, hash]);
+    const xp = (await q('INSERT INTO community_posts (community_id, user_id, content) VALUES ($1, $2, $3) RETURNING id', [leitura, X, 'X']))[0].id;
+    const cs = [];
+    for (let n = 0; n < 2; n += 1) cs.push((await q('INSERT INTO community_comments (post_id, user_id, content) VALUES ($1, $2, $3) RETURNING id', [xp, P, `c${n}`]))[0].id);
+    assert.equal((await report(A, { from: 'comment', id: cs[1] })).status, 201);
+    const id = (await people())[0].id;
+    const all = await Promise.all([call('DELETE', '/users/me', X, { password: 'senha-de-teste' }), restore(id), report(B, { from: 'comment', id: cs[0] })]);
+    assert.equal(all[0].status, 200, JSON.stringify(all[0].body));
+    assert.ok(all.every((r) => r.status < 500), JSON.stringify(all.map((r) => [r.status, r.body])));
+    assert.ok((await reports()).every((r) => r.source_comment_id === null && r.reported_user_id === P));
+    await q('DELETE FROM content_reports');
   }
   // Conta excluída no meio, de forma controlada: a denúncia espera e recebe 404.
   await q(`INSERT INTO users (id, username, email, password) VALUES (4300, 'y', 'y@exemplo.test', $1)`, [hash]);

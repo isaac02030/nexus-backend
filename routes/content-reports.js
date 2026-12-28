@@ -15,10 +15,14 @@
 // observação não é guardada, 1 denúncia por pessoa por item, esconde com 3
 // pessoas que participam da área ou com 1 «perigoso» dentro da cota. A mais:
 // no máximo REPORTS_PER_DAY por pessoa em 24 horas.
+// Conta suspensa: a denúncia só entra na fila. Depois que a equipe restaura ou
+// ignora, um «perigoso» não basta mais: só 3 denúncias novas de contas diferentes.
 // Não se denuncia o que é do Nexus nem o que a própria pessoa criou.
 // Pessoa NUNCA se esconde nem se suspende sozinha: só a equipe decide. Na fila
 // ela é o nome público e o número da denúncia mais antiga; só tem «restore»
-// (ignorar) e suspender.
+// (ignorar) e suspender. Depois de ignorada, a mesma conta pode denunciar a
+// mesma pessoa de novo. A denúncia guarda de onde a pessoa foi vista, e a fila
+// lê na hora o texto do post ou comentário de origem, se ele ainda existe.
 //
 // A fila mostra o texto denunciado, os motivos e as observações. Nunca quem
 // criou nem quem denunciou. Suspender a partir do item: routes/suspensions.js.
@@ -38,7 +42,8 @@ const { NOTE_MAX_CHARS, noteLength, tooLongToFilter } = require('../lib/note-lim
 const { URGENT_REASON, FAST_TRACK_PER_DAY, isValidReason, shouldHide } = require('../lib/post-reports');
 const { countingReportRows, reporterParticipates } = require('../lib/community-participation');
 const { isOfficial } = require('../lib/hidden-content');
-const { resolvePerson } = require('../lib/reported-person');
+const { ACCOUNT_DELETION_LOCK_SQL } = require('../lib/account-deletion');
+const { resolvePerson, hiddenByBlock } = require('../lib/reported-person');
 const { blockAuthor, blockFailed } = require('../lib/community-blocks');
 const { noticeReportAfterResponse } = require('../lib/report-notice');
 
@@ -76,7 +81,7 @@ const KINDS = {
     table: 'communities',
     column: 'community_id',
     // Área: quem denuncia precisa participar dela para esconder sozinho.
-    find: `SELECT c.id, c.created_by, c.is_default, c.hidden_at, to_jsonb(c) ->> 'area' AS area
+    find: `SELECT c.id, c.created_by, c.is_default, c.hidden_at, c.restored_at, to_jsonb(c) ->> 'area' AS area
            FROM communities c WHERE c.id = $1 FOR NO KEY UPDATE OF c`,
     fields: 't.name, t.slug, t.category, t.description, t.icon',
     join: ''
@@ -84,7 +89,7 @@ const KINDS = {
   community_mission: {
     table: 'community_missions',
     column: 'community_mission_id',
-    find: `SELECT cm.id, cm.created_by, cm.hidden_at, to_jsonb(c) ->> 'area' AS area
+    find: `SELECT cm.id, cm.created_by, cm.hidden_at, cm.restored_at, to_jsonb(c) ->> 'area' AS area
            FROM community_missions cm JOIN communities c ON c.id = cm.community_id
            WHERE cm.id = $1 AND cm.mode = 'maratona' AND cm.start_day IS NOT NULL
            FOR NO KEY UPDATE OF cm`,
@@ -146,11 +151,14 @@ async function queue(kind) {
 async function peopleQueue() {
   const result = await db.query(
     `SELECT MIN(r.id)::int AS id, u.username, false AS hidden,
-            json_agg(json_build_object('reason', r.reason, 'details', r.details, 'created_at', r.created_at)
+            json_agg(json_build_object('reason', r.reason, 'details', r.details, 'created_at', r.created_at,
+              'source', r.source, 'source_text', COALESCE(p.content, k.content))
               ORDER BY r.created_at) AS reports,
             COUNT(*)::int AS report_count,
             CASE WHEN bool_or(r.reason = $1) THEN 'alta' ELSE 'normal' END AS priority
      FROM content_reports r JOIN users u ON u.id = r.reported_user_id
+     LEFT JOIN community_posts p ON p.id = r.source_post_id
+     LEFT JOIN community_comments k ON k.id = r.source_comment_id
      WHERE r.resolved_at IS NULL
      GROUP BY u.id
      ORDER BY bool_or(r.reason = $1) DESC, MIN(r.created_at), MIN(r.id)
@@ -187,10 +195,13 @@ router.post('/admin/:kind/:id/:action', auth, async (req, res) => {
     const out = await inTransaction(async (client) => {
       if (person) {
         // Nada para esconder nem travar: só as denúncias lidas aqui se resolvem,
-        // e uma que chegue agora continua na fila.
+        // e uma que chegue agora continua na fila. A trava da exclusão de conta
+        // vem antes: apagar posts mexe nas mesmas linhas (origem fica vazia).
+        await client.query(ACCOUNT_DELETION_LOCK_SQL);
         const pending = (await client.query(
           `SELECT id FROM content_reports
-           WHERE resolved_at IS NULL AND reported_user_id = (SELECT reported_user_id FROM content_reports WHERE id = $1)`, [id]
+           WHERE resolved_at IS NULL AND reported_user_id = (
+             SELECT reported_user_id FROM content_reports WHERE id = $1 AND resolved_at IS NULL)`, [id]
         )).rows.map((r) => r.id);
         if (!pending.length || (seen !== null && pending.length > seen)) {
           return { undo: true, status: 409, body: { error: MSG.modNothing } };
@@ -210,7 +221,7 @@ router.post('/admin/:kind/:id/:action', auth, async (req, res) => {
         await client.query(`UPDATE ${kind.table} SET hidden_at = NOW() WHERE id = $1 AND hidden_at IS NULL`, [id]);
         return { status: 200, body: { hidden: true, id } };
       }
-      await client.query(`UPDATE ${kind.table} SET hidden_at = NULL WHERE id = $1`, [id]);
+      await client.query(`UPDATE ${kind.table} SET hidden_at = NULL, restored_at = NOW() WHERE id = $1`, [id]);
       await client.query('UPDATE content_reports SET resolved_at = NOW() WHERE id = ANY($1::int[])', [pending]);
       return { status: 200, body: { restored: true, id } };
     });
@@ -258,20 +269,27 @@ router.post('/', auth, async (req, res) => {
       const item = person
         ? await resolvePerson(client, userId, req.body)
         : (await client.query(kind.find, [id])).rows[0];
-      if (!item) return refuse(404, { error: MSG.notFound });
+      if (!item || (person && await hiddenByBlock(client, userId, item))) return refuse(404, { error: MSG.notFound });
       if (item.created_by != null && Number(item.created_by) === userId) return refuse(400, { error: MSG.own, code: 'own_content' });
       if (person && item.id === userId) return refuse(400, { error: MSG.ownPerson, code: 'own_content' });
       if (isOfficial(item)) return refuse(400, { error: MSG.official, code: 'official' });
 
+      // Espera aqui uma exclusão de conta da pessoa denunciada, antes de segurar
+      // o post de origem: na ordem contrária, uma esperaria pela outra.
+      if (person && !(await client.query('SELECT id FROM users WHERE id = $1 FOR KEY SHARE', [item.id])).rows[0]) {
+        return refuse(404, { error: MSG.notFound });
+      }
+
       const participates = !person && await reporterParticipates(userId, item, client);
       const inserted = await client.query(
-        `INSERT INTO content_reports (${kind.column}, reporter_id, reason, details, fast_track, created_at)
+        `INSERT INTO content_reports (${kind.column}, reporter_id, reason, details, fast_track, created_at, source, source_post_id, source_comment_id)
          SELECT $1, $2, $3::varchar, $4, $3::varchar = $5 AND $6 AND (
            SELECT COUNT(*) FROM content_reports
            WHERE reporter_id = $2 AND fast_track AND created_at > NOW() - INTERVAL '24 hours'
-         ) < $7, clock_timestamp()
+         ) < $7, clock_timestamp(), $8, $9, $10
          ON CONFLICT DO NOTHING`,
-        [item.id, userId, reason, text || null, URGENT_REASON, participates, FAST_TRACK_PER_DAY]
+        [item.id, userId, reason, text || null, URGENT_REASON, participates && !item.restored_at, FAST_TRACK_PER_DAY,
+          item.source || null, item.source === 'post' ? item.source_id : null, item.source === 'comment' ? item.source_id : null]
       );
       if (inserted.rowCount !== 1) return refuse(409, { error: MSG.duplicate, already_reported: true });
       const today = await client.query(
@@ -283,6 +301,7 @@ router.post('/', auth, async (req, res) => {
 
       if (!person && !item.hidden_at) {
         const rows = (await client.query(
+          // fast_track já nasce falso num item que a equipe conferiu.
           `SELECT reporter_id, reason, fast_track, 1 AS total FROM content_reports
            WHERE ${kind.column} = $1 AND resolved_at IS NULL`,
           [id]
@@ -297,7 +316,7 @@ router.post('/', auth, async (req, res) => {
     return answer(out.status, out.body);
   } catch (err) {
     // Sem log: nada do pedido vai para o console.
-    // A pessoa denunciada excluiu a conta enquanto este pedido esperava.
+    // O post ou comentário de origem saiu enquanto este pedido esperava.
     if (err && err.code === '23503') return answer(404, { error: MSG.notFound });
     if (isMissingSchema(err)) return answer(503, { error: MSG.unavailable, code: 'unavailable' });
     return answer(500, { error: MSG.error });

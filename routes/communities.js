@@ -24,7 +24,7 @@ const { ownOrDuoMissionSql } = require('../lib/mission-participation');
 const { andNotBlocked, andCreatorNotBlocked, blockedEitherWay, blockAuthor, blockFailed, BLOCK_NOT_FOUND_MESSAGE } = require('../lib/community-blocks');
 const { rankingRef } = require('../lib/reported-person');
 const { avatarSql, cleanAvatar } = require('../lib/avatars');
-const { hiddenSql, publicCommunity, hiddenCommunityGate } = require('../lib/hidden-content');
+const { hiddenSql, pausedBody, publicCommunity, hiddenCommunityGate } = require('../lib/hidden-content');
 const { denySuspended, suspendedSql } = require('../lib/suspension');
 // A regra da denúncia é lida no módulo a cada pedido (os testes trocam).
 const participationRules = require('../lib/community-participation');
@@ -222,7 +222,7 @@ function getCommunityAccess(community, post) {
   const canCreateInternalMissions = isMember && missionsDone >= 1;
   const canViewInternalMissions = isMember && (totalDays >= 5 || missionsDone >= 1);
 
-  return {
+  const access = {
     is_member: isMember,
     missions_done: missionsDone,
     total_days: totalDays,
@@ -235,6 +235,9 @@ function getCommunityAccess(community, post) {
     can_create_internal_missions: canCreateInternalMissions,
     mission_requirement: 'Conclui 1 missão nesta categoria para criares missões internas.'
   };
+  if (!community?.hidden_at) return access;
+  const paused = pausedBody();
+  return { ...access, can_post_forum: false, post_code: paused.code, post_requirement: paused.error };
 }
 
 // Pode participar desta comunidade (postar, comentar, apoiar)? Decisão de
@@ -1414,6 +1417,9 @@ router.post('/:slug/posts', auth, async (req, res) => {
     const community = commRes.rows[0];
     if (!community) return res.status(404).json({ error: 'Comunidade não encontrada.' });
 
+    // Escondida (migração 035): quem está dentro lê, mas não publica.
+    if (community.hidden_at) return res.status(403).json(pausedBody());
+
     // 7 dias cumpridos numa missão da área (decisão de 30/11). Vem antes de
     // «ser membro»: quem não tem os 7 dias nem consegue entrar, então a
     // resposta útil é quanto falta. Antes da 013: 503 calmo, nada gravado.
@@ -1799,6 +1805,7 @@ router.post('/:slug/posts/:postId/comments', auth, async (req, res) => {
   try {
     const target = await commentPostTarget(req, res);
     if (!target) return;
+    if (target.community.hidden_at) return res.status(403).json(pausedBody());
     if (isReadOnlyCommunity(target.community.slug)) {
       return res.status(403).json({ error: COMMENT_READ_ONLY_MESSAGE, code: 'read_only' });
     }

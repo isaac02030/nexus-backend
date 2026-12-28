@@ -28,7 +28,7 @@ async function silently(fn) {
   try { return { result: await fn(), lines }; } finally { mocks.forEach((m) => m.mock.restore()); }
 }
 
-test('só muda os seis campos e só apaga linha do registro de avisos', () => {
+test('só muda os seis campos e só apaga linhas de quatro tabelas', () => {
   const changes = OLD_DATA_STEPS.map((s) => norm(s.sql).split(' ) ').pop());
   assert.deepEqual(changes, [
     'UPDATE checkins SET note = NULL FROM lote WHERE checkins.id = lote.id',
@@ -37,13 +37,17 @@ test('só muda os seis campos e só apaga linha do registro de avisos', () => {
     'UPDATE missions SET commitment_window = NULL FROM lote WHERE missions.id = lote.id',
     'UPDATE missions SET user_contact = NULL FROM lote WHERE missions.id = lote.id',
     'UPDATE missions SET partner_contact = NULL FROM lote WHERE missions.id = lote.id',
-    'DELETE FROM notification_log USING lote WHERE notification_log.id = lote.id'
+    'DELETE FROM notification_log USING lote WHERE notification_log.id = lote.id',
+    'DELETE FROM moderation_decisions USING lote WHERE moderation_decisions.id = lote.id',
+    'DELETE FROM report_outcomes USING lote WHERE report_outcomes.id = lote.id',
+    'DELETE FROM acceptance_proofs WHERE apagar_em <= NOW()'
   ]);
   for (const s of OLD_DATA_STEPS) {
     const sql = norm(s.sql);
     assert.equal((sql.match(/\b(UPDATE \w+ SET|DELETE FROM|INSERT|TRUNCATE)\b/g) || []).length, 1, s.name);
+    if (s.whole) { assert.equal(s.name, 'provas_vencidas'); continue; }
     assert.match(sql, /LIMIT \$1 FOR (NO KEY )?UPDATE OF \w+ SKIP LOCKED/, s.name);
-    if (s.name !== 'avisos') assert.match(sql, /m\.status IN \('completed', 'abandoned', 'active'\) AND m\.ends_at <= /, s.name);
+    if (!['avisos', 'decisoes', 'resultados_de_denuncias'].includes(s.name)) assert.match(sql, /m\.status IN \('completed', 'abandoned', 'active'\) AND m\.ends_at <= /, s.name);
   }
   assert.deepEqual([...KEPT_NOTICES], ['volta', 'direction_switch']);
 });
@@ -74,11 +78,13 @@ test('lotes: repete enquanto vem cheio e para no teto', async () => {
   const { result } = await silently(() => sweepOldData(d, { batchSize: 2 }));
   assert.equal(result.notas, 5);
   assert.equal(d.calls.filter((c) => c.name === 'notas').length, 3);
-  assert.ok(d.calls.every((c) => c.params[0] === 2));
+  assert.ok(d.calls.every((c) => c.name === 'provas_vencidas' || c.params[0] === 2));
 
   const endless = fakeDb(() => ({ rowCount: 2 }));
   await silently(() => sweepOldData(endless, { batchSize: 2, maxBatches: 3 }));
-  assert.equal(endless.calls.length, 3 * OLD_DATA_STEPS.length);
+  // O das provas não tem lote: uma vez só, sem parâmetro.
+  assert.equal(endless.calls.length, 3 * (OLD_DATA_STEPS.length - 1) + 1);
+  assert.deepEqual(endless.calls.filter((c) => c.name === 'provas_vencidas').map((c) => c.params), [[]]);
 });
 
 test('erro em qualquer passo: os outros rodam, nada sobe, e o log não tem o texto do erro', async () => {

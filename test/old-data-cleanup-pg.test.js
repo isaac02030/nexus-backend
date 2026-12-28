@@ -90,7 +90,8 @@ test('Postgres: limpeza dos dados antigos', {
   });
   const everything = async () => ({
     missions: await q('SELECT * FROM missions ORDER BY id'), checkins: await q('SELECT * FROM checkins ORDER BY id'),
-    notices: await q('SELECT * FROM notification_log ORDER BY id')
+    notices: await q('SELECT * FROM notification_log ORDER BY id'), decisions: await q('SELECT * FROM moderation_decisions ORDER BY id'),
+    outcomes: await q('SELECT * FROM report_outcomes ORDER BY id'), proofs: await q('SELECT * FROM acceptance_proofs ORDER BY terms_version')
   });
 
   const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
@@ -171,6 +172,30 @@ test('Postgres: limpeza dos dados antigos', {
   const KINDS = ['chat', 'weekdays_change', 'main', 'extra_midday', 'volta', 'direction_switch'];
   for (const kind of KINDS) for (const days of [0, 89, 90, 91, 400]) await notice(kind, days);
 
+  // ---------- Decisões, resultados e provas ----------
+  // [medida, decidida há, desfeita há, sai?]
+  const OLD = '12 months 1 day';
+  const DECISIONS = [
+    ['deleted', OLD, null, true], ['deleted', '11 months', null, false], ['deleted', '12 months -1 hours', null, false],
+    ['hidden', OLD, null, true], ['hidden', OLD, '1 day', true], ['hidden', '11 months', '1 month', false],
+    ['suspended', '3 years', null, false], ['suspended', '3 years', '11 months', false], ['suspended', '3 years', '12 months -1 hours', false],
+    ['suspended', '3 years', OLD, true]
+  ];
+  const decision = async (item, [measure, ago, undone]) => (await q(
+    `INSERT INTO moderation_decisions (user_id, measure, item_kind, item_id, rule, from_report, automatic, decided_at, reverted_at)
+     VALUES ($1, $2, 'post', $3, 1, true, false, NOW() - $4::interval, NOW() - $5::interval) RETURNING id`, [A, measure, item, ago, undone]))[0].id;
+  const outcome = async (item, ago) => (await q(
+    `INSERT INTO report_outcomes (reporter_id, item_kind, report_id, outcome, reported_at, decided_at)
+     VALUES ($1, 'post', $2, 'kept', NOW() - INTERVAL '3 years', NOW() - $3::interval) RETURNING id`, [A, item, ago]))[0].id;
+  const proof = (version, left) => q(`INSERT INTO acceptance_proofs (email_code, key_fingerprint, terms_version, terms_accepted_at, apagar_em)
+    VALUES (repeat('a', 64), repeat('a', 12), $1, NOW(), NOW() + $2::interval)`, [version, left]);
+  const stays = { decisions: [], outcomes: [] };
+  for (const [i, d] of DECISIONS.entries()) { const id = await decision(i + 1, d); if (!d[3]) stays.decisions.push(id); }
+  for (const [i, [ago, out]] of [[OLD, true], ['12 months -1 hours', false], ['1 day', false]].entries()) { const id = await outcome(i + 1, ago); if (!out) stays.outcomes.push(id); }
+  await proof('vencida', '-1 minutes');
+  await proof('falta 1 hora', '1 hours');
+  await proof('nova', '5 years');
+
   // Título, ranking e moedas: 3 missões antigas concluídas de 30 dias.
   await q(`INSERT INTO community_members (community_id, user_id) SELECT (SELECT MIN(id) FROM communities), u FROM unnest($1::int[]) u`, [[A, B, C, D, E]]);
   const slug = (await q('SELECT slug FROM communities ORDER BY id LIMIT 1'))[0].slug;
@@ -231,6 +256,25 @@ test('Postgres: limpeza dos dados antigos', {
     }
   });
 
+  await t.test('decisões, resultados e provas: só o que passou do prazo; suspensão em vigor fica', async () => {
+    const now = await everything();
+    assert.deepEqual(now.decisions.map((r) => r.id), stays.decisions);
+    assert.deepEqual(now.outcomes.map((r) => r.id), stays.outcomes);
+    assert.deepEqual(now.proofs.map((r) => r.terms_version).sort(), ['falta 1 hora', 'nova']);
+  });
+
+  await t.test('sem as tabelas da 036 e da 037: o resto roda, sem log e sem erro', async () => {
+    const names = ['moderation_decisions', 'report_outcomes', 'acceptance_proofs'];
+    for (const name of names) await q(`ALTER TABLE ${name} RENAME TO ${name}_fora`);
+    const id = await mission(await person());
+    const lines = logs.length;
+    const counts = await sweepOldData(db);
+    for (const name of names) await q(`ALTER TABLE ${name}_fora RENAME TO ${name}`);
+    assert.deepEqual([counts.decisoes, counts.resultados_de_denuncias, counts.provas_vencidas], [0, 0, 0]);
+    assert.ok(logs.slice(lines).every((l) => !l.includes('falhou')));
+    assert.deepEqual(await marks(id), EMPTY);
+  });
+
   await t.test('rodar de novo não muda nada', async () => {
     const before = await everything();
     const counts = await sweepOldData(db);
@@ -246,6 +290,9 @@ test('Postgres: limpeza dos dados antigos', {
     await q('COMMIT');
     const id = await mission(await person(), { partner: await person(), mode: 'parceiro' });
     await notice('chat', 200);
+    await decision(100, ['deleted', OLD, null]);
+    await outcome(100, OLD);
+    await proof('vencida', '-1 days');
     const counts = await sweepOldData(db).finally(() => q('DROP FUNCTION recusa() CASCADE'));
     assert.equal(counts.plano_de_vontade, 0);
     for (const [step, n] of Object.entries(counts)) if (step !== 'plano_de_vontade') assert.ok(n > 0, step);

@@ -506,7 +506,7 @@ async function runMissionContextSweep() {
     // então a limpeza também corre de hora em hora, sem depender de envios.
     await sweepFeedback(db);
     // ⚠️ Sem volta: textos de missões cuja data final passou há 12 meses e avisos com mais
-    // de 90 dias (lib/old-data-cleanup.js). Só com OLD_DATA_CLEANUP=on.
+    // de 90 dias, decisões da equipe e provas vencidas (lib/old-data-cleanup.js). Só com OLD_DATA_CLEANUP=on.
     await sweepOldData(db);
   } catch (err) {
     console.error('Erro na limpeza do contexto das missões:', err && err.code ? err.code : 'erro');

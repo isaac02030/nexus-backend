@@ -56,7 +56,7 @@ O banco tem dois usuários (papéis):
 | Usuário | Para quê | Pode |
 |---|---|---|
 | das migrações (dono) | rodar `migrations/*.sql` | tudo: criar, mudar e apagar tabelas |
-| `nexus_app` | o servidor no ar (`DATABASE_URL`) | só ler e gravar linhas: SELECT, INSERT, UPDATE, DELETE |
+| `nexus_app` | o servidor no ar (`DATABASE_URL`) | só ler e gravar linhas: SELECT, INSERT, UPDATE, DELETE (em `acceptance_proofs`, só inserir, apagar e ler `apagar_em`) |
 
 Assim, se alguém achar uma falha no servidor, não consegue apagar tabelas nem mudar a estrutura do banco.
 
@@ -64,7 +64,8 @@ O usuário das migrações precisa poder criar papéis (CREATEROLE). No Railway 
 
 ### Passo a passo (banco novo)
 
-1. Com o endereço do usuário das migrações, rode **todas** as migrações que existem em `migrations/`, em ordem: `001` a `015`, depois `017`, `018`, `019`, `020`, `021`, `022`, `023`, `024`, `025`, `026`, `027`, `028`, `029`, `030`, `031`, `032`, `034`, `035` e `036` (não existe `016`; a `033` está reservada). O `database.sql` aplica só `001` a `006`: é um começo, não um banco completo. Sem a `008`, cadastro e reaceite fecham com 503; sem a `019`, a IA fica sem a memória de 30 dias.
+1. Com o endereço do usuário das migrações, rode **todas** as migrações que existem em `migrations/`, em ordem: `001` a `015`, depois `017`, `018`, `019`, `020`, `021`, `022`, `023`, `024`, `025`, `026`, `027`, `028`, `029`, `030`, `031`, `032`, `034`, `035`, `036` e `037` (não existe `016`; a `033` está reservada). O `database.sql` aplica só `001` a `006`: é um começo, não um banco completo. Sem a `008`, cadastro e reaceite fecham com 503; sem a `019`, a IA fica sem a memória de 30 dias.
+   - ⚠️ A `037` acrescenta a prova do aceite dos Termos de quem excluiu a conta (28/12): uma tabela nova e vazia, `acceptance_proofs`. Ver a seção 5. Nenhuma linha muda. Precisa da `008`. Depois de aplicar, reaplicar `scripts/sql/papel-do-app.sql` (tira do app o que ele não precisa) e `papel-do-backup.sql`. **Não foi aplicada**; aplicar exige a Política de Privacidade corrigida no ar, backup antes, ensaio e sim escrito citando o número do PR. Ordem: a chave `ACCEPTANCE_PROOF_KEY` no provedor, a `037`, os papéis, depois o servidor. Servidor novo sem ela, ou sem a chave: a conta é apagada do mesmo jeito, sem guardar a prova. **Servidor antigo com ela: nada quebra e a tabela fica vazia.** Conferência só de leitura: `scripts/sql/037-antes.sql` e `037-depois.sql`. Volta: servidor antigo e tabela mantida; `037-volta-so-ensaio.sql` é só para o ensaio.
    - ⚠️ A `036` acrescenta o motivo das decisões da equipe e o resultado das denúncias (28/12): duas tabelas novas e vazias, `moderation_decisions` (medida, tipo, número e data do item, regra de 1 a 4, se veio de denúncia, se foi automático, quando e se foi desfeito; **nunca o texto, um nome ou quem denunciou**) e `report_outcomes` (para quem denunciou: só «removed» ou «kept»), mais um gatilho em `users` que apaga as duas junto com a conta. Nenhuma linha muda. Usa as denúncias da `011`, da `018` e da `035`. Depois de aplicar, reaplicar `scripts/sql/papel-do-app.sql` e `papel-do-backup.sql`. **Não foi aplicada**; aplicar exige backup antes, ensaio e sim escrito citando o número do PR. Ordem: a `036`, depois o servidor. Servidor novo sem ela: esconder sozinho por denúncias continua, sem registrar; esconder, apagar e suspender pela equipe respondem 503 e não mudam nada; restaurar, ignorar e reverter continuam. **Servidor antigo com ela: nada quebra, ele age sem registrar o motivo**, e excluir a conta limpa as tabelas do mesmo jeito. Conferência só de leitura: `scripts/sql/036-antes.sql` e `036-depois.sql`. Volta: servidor antigo e tabelas mantidas; `036-volta-so-ensaio.sql` é só para o ensaio.
    - A `035` acrescenta as denúncias de maratona, comunidade e pessoa (28/12): uma tabela nova e vazia, `content_reports` (1 por pessoa por item; sai com a conta; a de pessoa guarda de onde ela foi vista, sem copiar o texto), e `hidden_at` e `restored_at` vazias em `communities` e `community_missions` (NULL = visível, nunca restaurada). Nenhuma linha muda. Não depende da `033` nem da `034`. Depois de aplicar, reaplicar `scripts/sql/papel-do-app.sql` (o `nexus_app` precisa usar a tabela nova). **Não foi aplicada**; aplicar exige backup antes, ensaio e sim escrito citando o número do PR. Ordem: a `035`, depois o servidor. Se o servidor subir antes, nada quebra: nada fica escondido e denunciar esses itens responde 503. O SQL de volta está no começo do arquivo; um servidor antigo volta a mostrar o que estava escondido.
    - A `034` acrescenta a suspensão de conta (28/12): `users.suspended_at`, uma coluna vazia (quando a equipe suspendeu; NULL = não suspensa). Nenhuma linha muda. Não depende da `033`. Depois de aplicar, reaplicar `scripts/sql/papel-do-app.sql`. **Não foi aplicada**; aplicar exige backup antes, ensaio e sim escrito citando o número do PR. Ordem: a `034`, depois o servidor. Se o servidor subir antes, nada quebra: ninguém fica suspenso e as rotas da equipe respondem 503. O SQL de volta está no começo do arquivo.
@@ -105,3 +106,21 @@ As rotas criavam colunas e tabelas sozinhas ao rodar (`ALTER TABLE ... ADD COLUM
 ### Teste feito (Postgres descartável, dados falsos)
 
 Com o `nexus_app`: ler, gravar, mudar e apagar linhas funcionou; o servidor em modo produção fez cadastro, login, missão e check-in. Foram recusados: `CREATE TABLE`, tabela temporária, `DROP TABLE`, `TRUNCATE`, `ALTER TABLE`, gravar em `schema_migrations` e criar papel.
+
+## 5. Prova do aceite (contas excluídas)
+
+Quando a pessoa exclui a conta, na mesma transação fica uma linha em `acceptance_proofs`, por 5 anos: um código no lugar do e-mail, a impressão curta da chave usada, a versão dos Termos, a data do aceite e «18+ autodeclarado». Sem e-mail, número da conta, IP, aparelho ou data de nascimento. Conta sem aceite registrado não ganha prova, e contas apagadas antes da `037` ficam de fora.
+
+- **O código** é o HMAC-SHA256 do e-mail em minúsculas com `ACCEPTANCE_PROOF_KEY`. A chave fica só no provedor e no gerenciador de senhas, nunca no banco nem no backup.
+- **Trocar a chave:** guarde a antiga. **Perder a chave:** as provas feitas com ela não se conferem mais.
+- **O app não lê a prova.** Só insere, apaga as vencidas e lê `apagar_em`. Quem confere é o usuário das migrações.
+- **Se falhar**, a conta é apagada mesmo assim. O log diz só `Acceptance proof error:` e o código (`proof_key_missing` = falta a chave; `42P01` = falta a `037`). Ao subir sem a chave, o servidor também avisa.
+- **Apagar as vencidas** ainda não é automático.
+
+Conferir um e-mail (só lê):
+
+```bash
+npm run proof:check
+```
+
+Ele pede o e-mail e responde a versão e a data. Não escreva o e-mail no comando: ficaria no histórico do terminal. Precisa de `DATABASE_URL` (usuário das migrações) e `ACCEPTANCE_PROOF_KEY`.

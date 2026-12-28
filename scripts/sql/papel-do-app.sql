@@ -14,6 +14,7 @@
 --
 -- O que o nexus_app pode: ler e gravar linhas (SELECT, INSERT, UPDATE,
 -- DELETE) nas tabelas do esquema public e usar as sequências (ids).
+-- Em acceptance_proofs, só inserir, apagar e ler o prazo (passo 7).
 -- O que NÃO pode: criar, alterar ou apagar tabelas (DDL), criar tabela
 -- temporária, criar papéis ou bancos, escrever na tabela de migrações.
 -- Explicação: docs/banco-seguranca.md
@@ -84,6 +85,18 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO nexus_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
   GRANT USAGE, SELECT ON SEQUENCES TO nexus_app;
+
+-- 7. Prova do aceite (migração 037): o app só insere, apaga as vencidas e lê o
+--    prazo. O passo 4 dá tudo em todas as tabelas; aqui volta ao mínimo, na
+--    mesma transação, toda vez que este arquivo roda.
+DO $$
+BEGIN
+  IF to_regclass('public.acceptance_proofs') IS NOT NULL THEN
+    REVOKE ALL ON public.acceptance_proofs FROM nexus_app;
+    GRANT INSERT, DELETE, SELECT (apagar_em) ON public.acceptance_proofs TO nexus_app;
+  END IF;
+END
+$$;
 
 COMMIT;
 

@@ -15,12 +15,24 @@ const okProd = () => ({
   ANTHROPIC_API_KEY: 'chave-falsa-so-para-teste',
   VAPID_PUBLIC_KEY: 'publica-falsa-so-para-teste',
   VAPID_PRIVATE_KEY: 'privada-falsa-so-para-teste',
-  VAPID_EMAIL: 'mailto:teste@exemplo.invalid'
+  VAPID_EMAIL: 'mailto:teste@exemplo.invalid',
+  ACCEPTANCE_PROOF_KEY: strong()
 });
 
 describe('segredos em produção', () => {
   test('dois segredos fortes e distintos + TLS: sobe', () => {
     assert.deepEqual(checkStartupConfig(okProd()), { errors: [], warnings: [] });
+  });
+
+  test('chave da prova do aceite ausente, fraca ou repetida: avisa sem o valor, e sobe', () => {
+    for (const value of [undefined, ' ', 'curta-demais', 'troque-por-um-segredo-longo-e-aleatorio', 'JWT']) {
+      const env = okProd();
+      env.ACCEPTANCE_PROOF_KEY = value === 'JWT' ? env.JWT_SECRET : value;
+      const { errors, warnings } = checkStartupConfig(env);
+      assert.deepEqual([errors, warnings.length], [[], 1], String(value));
+      assert.match(warnings[0], /ACCEPTANCE_PROOF_KEY.*sem a prova do aceite/);
+      if (value && value.trim()) assert.ok(!warnings[0].includes(env.ACCEPTANCE_PROOF_KEY));
+    }
   });
 
   test('negado: JWT_SECRET igual ao VERTICE_SECRET', () => {

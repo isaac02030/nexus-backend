@@ -53,34 +53,32 @@ describe('troca dos dias: quando vale', () => {
     assert.equal(planejar(now, { timezones: {} }).fromDay, 15);
   });
 
-  test('sem fuso gravado (dono ou par): conta pelo fuso mais adiantado e adia no máximo uma semana', () => {
-    const domingo = '2026-12-13T16:00:00Z'; // segunda em Tóquio
-    const quarta = '2026-12-09T12:00:00Z';
-    for (const vazio of [null, undefined, '', 'Fuso/Inventado']) {
-      const par = { own: LISBOA, partners: [vazio] };
-      assert.equal(planejar(domingo, { timezones: par }).fromDay, 15);
-      assert.equal(planejar(quarta, { timezones: par }).fromDay, 8, 'longe da segunda, nada muda');
-      assert.equal(planejar(domingo, { timezones: { own: vazio, device: 'America/New_York' } }).fromDay, 15);
-      assert.equal(planejar(quarta, { timezones: { own: vazio, device: LISBOA } }).fromDay, 8);
+  test('domingo, a qualquer hora: vale na segunda do dia seguinte', () => {
+    const SP = 'America/Sao_Paulo';
+    const valeAmanha = (now, timezones) => assert.deepEqual(planejar(now, { timezones }),
+      { ok: true, fromDay: 8, startsOn: '2026-12-14' }, `${now} ${JSON.stringify(timezones)}`);
+    for (const now of ['2026-12-13T10:00:00Z', '2026-12-13T18:00:00Z', '2026-12-13T23:30:00Z']) { // Lisboa
+      for (const vazio of [null, undefined, '', 'Fuso/Inventado']) {
+        valeAmanha(now, { own: vazio });
+        valeAmanha(now, { own: vazio, device: LISBOA, partners: [vazio] });
+        valeAmanha(now, { own: LISBOA, device: LISBOA, partners: [vazio] });
+      }
     }
+    // São Paulo, 10h, 18h e 23h30 locais, com o fuso gravado.
+    for (const now of ['2026-12-13T13:00:00Z', '2026-12-13T21:00:00Z', '2026-12-14T02:30:00Z']) {
+      valeAmanha(now, { own: SP, device: SP });
+    }
+    // Sem fuso gravado, igual até às 21h locais. Depois já é segunda em Lisboa,
+    // e o fuso do pedido, sozinho, não basta: vai para a semana seguinte.
+    valeAmanha('2026-12-13T13:00:00Z', { device: SP });
+    valeAmanha('2026-12-13T21:00:00Z', { device: SP });
+    assert.equal(planejar('2026-12-14T02:30:00Z', { timezones: { device: SP } }).fromDay, 15);
   });
 
-  test('sem fuso gravado: em nenhum fuso real a troca vale para um dia já começado', () => {
-    const fusos = ['Pacific/Pago_Pago', 'America/New_York', 'America/St_Johns', LISBOA, 'Asia/Kolkata',
-      'Asia/Tokyo', 'Pacific/Auckland', 'Pacific/Chatham', 'Pacific/Kiritimati'];
-    for (const inicio of ['2026-12-07T00:20:00Z', '2026-12-07T10:00:00Z', '2026-12-07T23:40:00Z', '2027-03-22T10:00:00Z']) {
-      const mission = { ...MISSAO, started_at: inicio };
-      for (let h = 5 * 24; h < 8 * 24; h += 1) { // em volta da segunda seguinte
-        const now = new Date(Date.parse(inicio) + h * 3600000);
-        const certo = planejar(now, { mission });
-        const plan = planejar(now, { mission, timezones: { own: LISBOA, partners: [null] } });
-        const dono = planejar(now, { mission, timezones: { device: LISBOA } });
-        assert.ok(plan.fromDay - certo.fromDay === 0 || plan.fromDay - certo.fromDay === 7);
-        for (const zona of fusos) {
-          const { dayNumber } = missionDayContextFor(mission, null, zona, now);
-          assert.ok(plan.fromDay > dayNumber && dono.fromDay > dayNumber, `${inicio} +${h}h ${zona}`);
-        }
-      }
+  test('aparelho adiantado, com ou sem fuso gravado: não vale para o dia já começado nele', () => {
+    const now = '2026-12-13T16:00:00Z'; // segunda em Tóquio
+    for (const own of [LISBOA, null]) {
+      assert.equal(planejar(now, { timezones: { own, device: 'Asia/Tokyo' } }).fromDay, 15);
     }
   });
 
@@ -326,10 +324,11 @@ describe('troca dos dias: a rota', { concurrency: 1 }, () => {
     assert.equal((await trocar({ mission_weekdays: NOVOS }, { fuso: 'Pacific/Pago_Pago' })).body.from_day, 15);
   });
 
-  test('Duo por convite: parceiro sem fuso gravado não perde um dia já começado', async () => {
-    mock.timers.setTime(Date.parse('2026-12-13T16:00:00Z'));
-    delete st.fusos[2];
+  test('ninguém com fuso gravado: no domingo à noite em Lisboa, vale na segunda', async () => {
+    mock.timers.setTime(Date.parse('2026-12-13T23:30:00Z'));
+    st.fusos = {};
     Object.assign(st.missao, { mode: 'parceiro', partner_id: 2 });
-    assert.equal((await trocar({ mission_weekdays: NOVOS })).body.from_day, 15);
+    const r = await trocar({ mission_weekdays: NOVOS }, { fuso: LISBOA });
+    assert.deepEqual([r.body.from_day, r.body.starts_on], [8, '2026-12-14']);
   });
 });

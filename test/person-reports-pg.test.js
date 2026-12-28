@@ -324,6 +324,17 @@ test('Postgres: denunciar e bloquear pessoa', {
     assert.ok(all.every((r) => r.status < 500), JSON.stringify(all.map((r) => [r.status, r.body])));
     assert.deepEqual(await reports(), []);
   }
+  // Uma exclusão de conta em curso: ignorar espera a vez, e não disputa as linhas.
+  assert.equal((await report(A, { from: 'post', id: post })).status, 201);
+  await q('BEGIN');
+  await q(require('../lib/account-deletion').ACCOUNT_DELETION_LOCK_SQL);
+  let done = false;
+  const turn = restore((await people())[0].id).then((r) => { done = true; return r; });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(done, false);
+  await q('COMMIT');
+  assert.equal((await turn).status, 200);
+  await q('DELETE FROM content_reports');
   // Origem em post de outra pessoa que sai: sem impasse com a equipe ignorando.
   for (let i = 0; i < 10; i += 1) {
     const X = 4400 + i;

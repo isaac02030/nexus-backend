@@ -78,6 +78,7 @@ const { missionDayContext } = require('../lib/mission-today');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { clearEndedMissionContext } = require('../lib/mission-context-cleanup');
 const { awardDayCoin, previousDateKey } = require('../lib/coins');
+const { canSeeField } = require('../lib/mission-public');
 
 // Recaída na missão de parar (Parte 5, 18/12; migração 026): a pessoa
 // registra o dia dizendo que passou do limite. O dia conta e a sequência não
@@ -807,7 +808,12 @@ router.get('/:missionId/streak', auth, async (req, res) => {
     const mission = missionRes.rows[0];
     if (!mission) return res.status(404).json({ error: 'Missão não encontrada.' });
 
-    res.json(await streakSummary(mission, userId, deviceTimezoneFromRequest(req)));
+    // Os dias da semana são do contrato: o rival não os recebe.
+    const summary = await streakSummary(mission, userId, deviceTimezoneFromRequest(req));
+    for (const field of ['mission_weekdays', 'weekday_history']) {
+      if (!canSeeField(mission, userId, field)) delete summary[field];
+    }
+    res.json(summary);
   } catch (err) {
     res.status(500).json({ error: 'Erro ao calcular sequência.' });
   }

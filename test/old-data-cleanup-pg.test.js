@@ -191,7 +191,8 @@ test('Postgres: limpeza dos dados antigos', {
   await t.test('antes: tudo preenchido', async () => {
     for (const [name, [id]] of Object.entries(cases)) {
       const r = await marks(id);
-      assert.ok(r.plano && r.quando && r.dono && r.notas >= 2 && r.limites >= 1, name);
+      // Desfazer o par pode já ter levado o contato (regra do fim do par).
+      assert.ok(r.plano && r.quando && (r.dono || name.startsWith('par vencido')) && r.notas >= 2 && r.limites >= 1, name);
     }
   });
 

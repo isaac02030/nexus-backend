@@ -66,6 +66,7 @@ jobs:
           ACCOUNT_DELETION_TEST_DATABASE_URL nexus_account_deletion_test
           ALIGN_TEST_DATABASE_URL postgres
           CANTINHO_TEST_DATABASE_URL nexus_cantinho_test
+          CHAT_QUEUE_TEST_DATABASE_URL nexus_chat_queue_test
           CONNECTION_DROP_TEST_DATABASE_URL nexus_connection_drop_test
           DELETION_PAIRS_TEST_DATABASE_URL nexus_deletion_pairs_test
           DUO_ASSISTANT_TEST_DATABASE_URL nexus_duo_assistant_test

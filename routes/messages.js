@@ -12,6 +12,7 @@ const { NOTE_MAX_CHARS, noteLength, validateNoteLimit, tooLongToFilter } = requi
 const { messagesAllowedSql } = require('../lib/notification-preferences');
 const { sendNotification } = require('./notifications');
 const { endMatchInTransaction } = require('./missions');
+const { ACCOUNT_DELETION_LOCK_SQL, ACCOUNT_DELETION_TIMEOUT_SQL } = require('../lib/account-deletion');
 const { clearPairTexts } = require('../lib/duo-exit');
 const { ensureAdmin } = require('../lib/admin');
 const { REPORT_REASONS, isValidReason, reasonLabel } = require('../lib/post-reports');
@@ -38,6 +39,7 @@ const MREPORT_QUOTA_MESSAGE = `Você já fez ${MESSAGE_REPORTS_PER_DAY} denúnci
 const MREPORT_UNAVAILABLE_MESSAGE = 'A denúncia ainda não está disponível. Tente de novo mais tarde.';
 const MREPORT_SERVER_ERROR_MESSAGE = 'Não deu para enviar a denúncia agora. Tente de novo daqui a pouco.';
 const MOD_UNAVAILABLE_MESSAGE = 'A moderação do chat ainda não está disponível: falta aplicar a migração 011.';
+const MOD_REPORT_NOT_FOUND_MESSAGE = 'Esta denúncia não está mais na fila. Abra a lista de novo.';
 const MOD_SERVER_ERROR_MESSAGE = 'Não deu para concluir agora. Tente de novo daqui a pouco.';
 
 function isMissingSchema(err) {
@@ -482,6 +484,8 @@ router.post('/:messageId/report', auth, async (req, res) => {
       try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
     }
     // Sem log: nada do pedido (nem o comentário) vai para o console.
+    // 23503: a mensagem foi apagada (pela equipe ou com a conta) no meio da denúncia.
+    if (err && err.code === '23503') return refuse(404, { error: MREPORT_NOT_FOUND_MESSAGE });
     if (isMissingSchema(err)) return refuse(503, { error: MREPORT_UNAVAILABLE_MESSAGE });
     refuse(500, { error: MREPORT_SERVER_ERROR_MESSAGE });
   } finally {
@@ -523,6 +527,63 @@ router.get('/admin/reports', auth, async (req, res) => {
     res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
   }
 });
+
+// ============================================
+// AGIR NUMA DENÚNCIA DO CHAT (só admin). As duas não têm volta.
+// POST /api/messages/admin/reports/:id/dismiss        → apaga só esta denúncia;
+//      a mensagem fica. Outra denúncia da mesma mensagem continua na fila.
+// POST /api/messages/admin/reports/:id/delete-message → apaga a mensagem para
+//      os dois (ela some da conversa) e as denúncias dela (ON DELETE CASCADE).
+//
+// O id é o da DENÚNCIA: mensagem sem denúncia não tem como ser apagada aqui.
+// Par encerrado ou bloqueado não muda nada: a denúncia continua valendo.
+// Denúncia que já saiu (outra aba, conta excluída, mensagem apagada): 404.
+// Não precisa de seen_reports: a denúncia não muda depois de gravada, e uma nova
+// é outra linha. Uma que chegue durante o apagar sai junto com a mensagem.
+// A trava é a mesma da exclusão de conta (uma por vez): lá saem as denúncias e
+// depois as mensagens; aqui, o contrário. Sem ela, uma esperaria pela outra.
+// Cada DELETE vem depois da trava, para enxergar o que a espera deixou gravado.
+// ============================================
+async function deleteFromQueue(sql, reportId) {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(ACCOUNT_DELETION_TIMEOUT_SQL);
+    await client.query(ACCOUNT_DELETION_LOCK_SQL);
+    const result = await client.query(sql, [reportId]);
+    await client.query('COMMIT');
+    return result.rowCount === 1;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+function queueAction(sql, done) {
+  return async (req, res) => {
+    if (!ensureAdmin(req, res)) return;
+    const reportId = parseId(req.params.id);
+    if (!reportId) return res.status(404).json({ error: MOD_REPORT_NOT_FOUND_MESSAGE });
+    try {
+      if (!await deleteFromQueue(sql, reportId)) {
+        return res.status(404).json({ error: MOD_REPORT_NOT_FOUND_MESSAGE });
+      }
+      res.json({ [done]: true, report_id: reportId });
+    } catch (err) {
+      // Sem log: nada da conversa vai para o console.
+      if (isMissingSchema(err)) return res.status(503).json({ error: MOD_UNAVAILABLE_MESSAGE });
+      res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
+    }
+  };
+}
+
+router.post('/admin/reports/:id/dismiss', auth, queueAction(
+  'DELETE FROM message_reports WHERE id = $1', 'dismissed'));
+
+router.post('/admin/reports/:id/delete-message', auth, queueAction(
+  'DELETE FROM messages WHERE id = (SELECT message_id FROM message_reports WHERE id = $1)', 'deleted'));
 
 // ============================================
 // VER CONVERSA DE UMA MISSAO

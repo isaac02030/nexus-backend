@@ -66,7 +66,7 @@ test('Postgres: aviso de decisão por e-mail', {
   const app = require('../server');
   const { db } = require('../lib/db');
   const limits = require('../lib/email-limits');
-  const { sendDecisionNotices, MESSAGE } = require('../lib/decision-notice');
+  const { sendDecisionNotices, nightRetryMs, MESSAGE } = require('../lib/decision-notice');
   const { runMissionContextSweep } = require('../routes/notifications');
   t.after(async () => { try { await db.end(); } catch (_) { /* nada */ } });
 
@@ -120,6 +120,13 @@ test('Postgres: aviso de decisão por e-mail', {
   };
   // Meio-dia em Lisboa, no dia de hoje: a cota e a espera de 1 hora valem.
   const noon = () => Date.parse(`${new Date().toISOString().slice(0, 10)}T12:00:00Z`);
+  // A hora dita em Lisboa, no dia de hoje.
+  const lisbon = (time) => {
+    const day = new Date().toISOString().slice(0, 10);
+    const utc = Date.parse(`${day}T${time}Z`);
+    const there = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Lisbon', hour: '2-digit', hourCycle: 'h23' }).format(utc);
+    return utc - ((Number(there) - Number(time.slice(0, 2)) + 24) % 24) * 60 * 60 * 1000;
+  };
   const run = (options = {}) => sendDecisionNotices({ now: noon, ...options });
   const reset = async ({ rows = true } = {}) => {
     await pause(60);
@@ -242,19 +249,97 @@ test('Postgres: aviso de decisão por e-mail', {
     await reset();
   });
 
-  await t.test('várias pendentes viram um e-mail; a seguinte espera 1 hora, menos à noite', async () => {
+  await t.test('várias pendentes viram um e-mail; a seguinte espera 1 hora, e 15 minutos à noite', async () => {
     for (let i = 0; i < 4; i += 1) await decide(P);
     await run();
     assert.deepEqual([to(), await pending()], [[mailOf(P)], []]);
     const next = await decide(P);
     await run();
     assert.deepEqual([requests.length, await pending()], [1, [next]]);
-    await run({ now: () => Date.parse(`${new Date().toISOString().slice(0, 10)}T22:30:00Z`) });
+    // Dez decisões seguidas às 22h30: nenhum e-mail a mais antes de 15 minutos.
+    for (let i = 0; i < 10; i += 1) {
+      await decide(P);
+      await run({ now: () => lisbon('22:30:00') });
+    }
+    assert.equal(requests.length, 1);
+    await q(`UPDATE moderation_decisions SET notified_at = notified_at - INTERVAL '16 minutes'`);
+    await run();
+    assert.equal(requests.length, 1, 'de dia, 16 minutos não bastam');
+    await run({ now: () => lisbon('22:30:00') });
     assert.deepEqual([requests.length, await pending()], [2, []]);
     const later = await decide(P);
     await q(`UPDATE moderation_decisions SET notified_at = notified_at - INTERVAL '61 minutes' WHERE id <> $1`, [later]);
     await run();
     assert.equal(requests.length, 3);
+    await reset();
+  });
+
+  await t.test('à noite, o que ficou sai sozinho antes da meia-noite, uma vez, sem a rotina de hora em hora', async () => {
+    const minutes = (time) => { const ms = nightRetryMs(lisbon(time)); return ms === null ? null : Math.round(ms / 60000); };
+    assert.deepEqual(['12:00:00', '21:59:59', '22:00:00', '23:43:00', '23:50:00', '23:58:00', '23:59:30'].map(minutes),
+      [null, null, 15, 15, 8, null, null]);
+    // O relógio de mentira anda com o de verdade, a partir de 23h57m59s.
+    const start = Date.now();
+    const late = () => lisbon('23:57:57') + (Date.now() - start);
+    await decide(P);
+    await run({ now: late });
+    await decide(P);
+    await run({ now: late });
+    assert.equal(requests.length, 1);
+    await pause(3500);
+    await until(2);
+    assert.deepEqual([requests.length, await pending()], [2, []], 'a última rodada não espera');
+    // Depois dela, a espera volta: uma sequência não vira uma fila de e-mails.
+    for (let i = 0; i < 5; i += 1) { await decide(P); await run({ now: late }); }
+    assert.equal(requests.length, 2);
+    await reset();
+    // Com o Resend fora à noite, também tenta sozinho.
+    const again = Date.now();
+    const next = () => lisbon('23:57:57') + 24 * 60 * 60 * 1000 + (Date.now() - again);
+    answer = async () => ({ ok: requests.length > 1, status: 503 });
+    await decide(P);
+    await run({ now: next });
+    await pause(3500);
+    await until(2);
+    assert.deepEqual([requests.length, await pending()], [2, []]);
+    await reset();
+  });
+
+  await t.test('na pausa de crise o e-mail sai na mesma hora, e é igual para todos', async () => {
+    await q(`UPDATE users SET reminders_paused_until = NOW() + INTERVAL '20 hours' WHERE id = $1`, [P]);
+    await decide(P);
+    await decide(Q);
+    await run();
+    await q('UPDATE users SET reminders_paused_until = NULL');
+    assert.deepEqual(to(), [mailOf(P), mailOf(Q)]);
+    const [one, two] = requests.map(({ to: _to, key: _key, ...mail }) => mail);
+    assert.deepEqual(one, two);
+    await reset();
+  });
+
+  await t.test('aviso vencido: a contagem vai uma vez para o log, e não repete', async () => {
+    await decide(P, { ago: '73 hours' });
+    await decide(N, { ago: '80 hours' });
+    await decide(Q, { ago: '73 hours', reverted: true });
+    await decide(N, { ago: '71 hours' });
+    await run();
+    await run();
+    assert.deepEqual([requests, logs], [[], ['Aviso de decisão: {"enviados":0,"falhou":0,"vencidas":2,"vencidas_sem_email_confirmado":1}']]);
+    await reset();
+  });
+
+  await t.test('o servidor desliga no meio da rodada: termina o e-mail em curso e deixa o resto pendente', async () => {
+    await decide(P, { ago: '2 minutes' });
+    const left = await decide(Q, { ago: '1 minute' });
+    const out = execFileSync(process.execPath, ['-e', `
+      const { db, closeDb } = require('./lib/db');
+      let n = 0;
+      let closed;
+      globalThis.fetch = async () => { n += 1; closed = closeDb(); return { ok: true, status: 200 }; };
+      console.log = () => {};
+      require('./lib/decision-notice').sendDecisionNotices().then(() => closed).then(() => process.stdout.write(String(n)));
+    `], { cwd: repoRoot, encoding: 'utf8', timeout: 10000 });
+    assert.deepEqual([out, await pending()], ['1', [left]]);
     await reset();
   });
 
@@ -415,10 +500,11 @@ test('Postgres: aviso de decisão por e-mail', {
     assert.equal((await pending()).length, 1);
     answer = async () => ({ ok: true, status: 200 });
     // Agora a marca falha no banco.
-    await q('REVOKE UPDATE ON moderation_decisions FROM nexus_app');
+    await q(`CREATE FUNCTION falha() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'x'; END $f$`);
+    await q('CREATE TRIGGER falha BEFORE UPDATE ON moderation_decisions FOR EACH ROW EXECUTE FUNCTION falha()');
     await run();
-    await q('GRANT UPDATE ON moderation_decisions TO nexus_app');
-    assert.ok(logs.includes('Aviso de decisão não enviado: 42501'), logs.join('\n'));
+    await q('DROP FUNCTION falha() CASCADE');
+    assert.ok(logs.includes('Aviso de decisão não enviado: P0001'), logs.join('\n'));
     // A trava não ficou presa: a rodada seguinte funciona.
     await run();
     assert.deepEqual([requests.length, delivered.size, await pending()], [3, 1, []]);

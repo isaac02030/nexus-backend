@@ -10,7 +10,8 @@
 -- notified_at:
 --   vazia       falta avisar (toda decisão nova nasce assim);
 --   uma data    o e-mail que contou desta decisão saiu nessa hora;
---   -infinity   decisão de antes desta migração: nunca gera e-mail atrasado.
+--   -infinity   não gera e-mail: decisão de antes desta migração, ou que passou
+--               do prazo sem conseguir avisar (lib/decision-notice.js).
 --
 -- Precisa da 036. Ordem: esta migração, depois o servidor. Servidor novo sem
 -- ela: nenhum e-mail sai e as medidas funcionam igual. Servidor antigo com ela:
@@ -32,7 +33,7 @@ ALTER TABLE moderation_decisions ADD COLUMN IF NOT EXISTS notified_at TIMESTAMPT
 ALTER TABLE moderation_decisions ALTER COLUMN notified_at DROP DEFAULT;
 
 COMMENT ON COLUMN moderation_decisions.notified_at IS
-  'Quando saiu o e-mail avisando que há uma decisão. Vazia: falta avisar. -infinity: decisão anterior à migração 038.';
+  'Quando saiu o e-mail avisando que há uma decisão. Vazia: falta avisar. -infinity: não avisa mais (anterior à migração 038, ou prazo vencido).';
 
 INSERT INTO schema_migrations (version)
 VALUES ('038_decision_notified_at')

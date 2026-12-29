@@ -117,9 +117,18 @@ test('Postgres: aviso de decisão por e-mail', {
   };
   const pending = async () => (await q('SELECT id FROM moderation_decisions WHERE notified_at IS NULL ORDER BY id')).map((r) => r.id);
   const to = () => requests.map((r) => r.to[0]).sort();
-  const until = async (count) => {
-    for (let i = 0; i < 100 && requests.length < count; i += 1) await pause(20);
-    await pause(60);
+  // Espera o trabalho em curso acabar (nenhuma conexão ocupada, duas vezes
+  // seguidas), em vez de um tempo fixo: numa máquina lenta a marca demora.
+  const idle = async () => {
+    for (let i = 0, free = 0; i < 500 && free < 2; i += 1) {
+      await pause(20);
+      free = db.idleCount === db.totalCount && !db.waitingCount ? free + 1 : 0;
+    }
+  };
+  // sending: o envio ainda está no meio, não esperar por ele.
+  const until = async (count, { sending = false } = {}) => {
+    for (let i = 0; i < 250 && requests.length < count; i += 1) await pause(20);
+    if (!sending) await idle();
     assert.equal(requests.length, count, JSON.stringify(requests));
   };
   // O relógio do aviso nunca é o de verdade: um dia fixo de janeiro, em que Lisboa
@@ -128,7 +137,7 @@ test('Postgres: aviso de decisão por e-mail', {
   const noon = () => lisbon('12:00:00');
   const run = (options = {}) => sendDecisionNotices({ now: noon, ...options });
   const reset = async ({ rows = true } = {}) => {
-    await pause(60);
+    await idle();
     if (rows) await q('TRUNCATE moderation_decisions, report_outcomes, community_post_reports, community_comment_reports, message_reports, content_reports');
     await q('UPDATE users SET suspended_at = NULL');
     await q('UPDATE communities SET hidden_at = NULL, restored_at = NULL');
@@ -223,13 +232,13 @@ test('Postgres: aviso de decisão por e-mail', {
     const id = await post();
     await removePost(id);
     assert.equal(answered, false, 'a resposta saiu com o e-mail ainda no meio');
-    await until(1);
+    await until(1, { sending: true });
     // Com o envio no meio, a equipe e a pessoa continuam sem esperar por ele.
     await call('DELETE', `/communities/admin/posts/${await post(Q)}`, 1, { rule: 2 });
     free();
-    await until(2);
+    await until(2, { sending: true });
     free();
-    await pause(60);
+    await idle();
     assert.equal((await q('SELECT 1 FROM community_posts WHERE id = $1', [id])).length, 0);
     assert.equal((await pending()).length, 2);
     // A rotina de hora em hora manda o que ficou.
@@ -476,7 +485,7 @@ test('Postgres: aviso de decisão por e-mail', {
     await call('POST', '/users/admin/suspensions', 1, { kind: 'post', id, rule: 2 });
     await until(1);
     await call('DELETE', `/users/admin/suspensions/${require('../lib/suspension').suspensionReference(P)}`, 1);
-    await pause(60);
+    await idle();
     requests = [];
     answer = async () => ({ ok: true, status: 200 });
     await run();

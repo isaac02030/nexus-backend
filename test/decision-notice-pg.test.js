@@ -61,6 +61,10 @@ test('Postgres: aviso de decisão por e-mail', {
   for (const m of ['log', 'warn', 'error']) mock.method(console, m, (...a) => { logs.push(a.join(' ')); });
   t.after(() => mock.restoreAll());
 
+  // O que as rotas disparam usa Date.now: aqui é sempre meio-dia, a hora que for.
+  const startedAt = Date.now();
+  const realNow = Date.now;
+  mock.method(Date, 'now', () => Date.parse('2030-01-10T12:00:00Z') + (realNow() - startedAt));
   const jwt = require('jsonwebtoken');
   const bcrypt = require('bcryptjs');
   const app = require('../server');
@@ -118,15 +122,10 @@ test('Postgres: aviso de decisão por e-mail', {
     await pause(60);
     assert.equal(requests.length, count, JSON.stringify(requests));
   };
-  // Meio-dia em Lisboa, no dia de hoje: a cota e a espera de 1 hora valem.
-  const noon = () => Date.parse(`${new Date().toISOString().slice(0, 10)}T12:00:00Z`);
-  // A hora dita em Lisboa, no dia de hoje.
-  const lisbon = (time) => {
-    const day = new Date().toISOString().slice(0, 10);
-    const utc = Date.parse(`${day}T${time}Z`);
-    const there = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Lisbon', hour: '2-digit', hourCycle: 'h23' }).format(utc);
-    return utc - ((Number(there) - Number(time.slice(0, 2)) + 24) % 24) * 60 * 60 * 1000;
-  };
+  // O relógio do aviso nunca é o de verdade: um dia fixo de janeiro, em que Lisboa
+  // é igual a UTC. Cada teste da última rodada usa o seu dia.
+  const lisbon = (time, day = 15) => Date.parse(`2030-01-${day}T${time}Z`);
+  const noon = () => lisbon('12:00:00');
   const run = (options = {}) => sendDecisionNotices({ now: noon, ...options });
   const reset = async ({ rows = true } = {}) => {
     await pause(60);
@@ -277,8 +276,8 @@ test('Postgres: aviso de decisão por e-mail', {
   await t.test('à noite, o que ficou sai sozinho antes da meia-noite, uma vez, sem a rotina de hora em hora', async () => {
     const minutes = (time) => { const ms = nightRetryMs(lisbon(time)); return ms === null ? null : Math.round(ms / 60000); };
     assert.deepEqual(['12:00:00', '21:59:59', '22:00:00', '23:43:00', '23:50:00', '23:58:00', '23:59:30'].map(minutes),
-      [null, null, 15, 15, 8, null, null]);
-    // O relógio de mentira anda com o de verdade, a partir de 23h57m59s.
+      [null, null, 15, 15, 8, 0, 0]);
+    // O relógio de mentira anda com o de verdade, a partir de 23h57m57s.
     const start = Date.now();
     const late = () => lisbon('23:57:57') + (Date.now() - start);
     await decide(P);
@@ -292,10 +291,11 @@ test('Postgres: aviso de decisão por e-mail', {
     // Depois dela, a espera volta: uma sequência não vira uma fila de e-mails.
     for (let i = 0; i < 5; i += 1) { await decide(P); await run({ now: late }); }
     assert.equal(requests.length, 2);
+    assert.equal(nightRetryMs(late()), null, 'a última já foi');
     await reset();
     // Com o Resend fora à noite, também tenta sozinho.
     const again = Date.now();
-    const next = () => lisbon('23:57:57') + 24 * 60 * 60 * 1000 + (Date.now() - again);
+    const next = () => lisbon('23:57:57', 16) + (Date.now() - again);
     answer = async () => ({ ok: requests.length > 1, status: 503 });
     await decide(P);
     await run({ now: next });
@@ -305,6 +305,49 @@ test('Postgres: aviso de decisão por e-mail', {
     await reset();
   });
 
+  await t.test('a rodada que atravessa as 23h58 com alguém pendente ainda faz a última', async () => {
+    let at = lisbon('23:57:59', 17);
+    answer = async () => {
+      if (requests.length > 1) return { ok: true, status: 200 };
+      at = lisbon('23:58:01', 17);
+      return { ok: false, status: 503 };
+    };
+    await decide(P);
+    await run({ now: () => at });
+    assert.equal(requests.length, 1);
+    await until(2);
+    assert.deepEqual(await pending(), []);
+    await reset();
+  });
+
+  await t.test('um temporizador só, mesmo com várias rodadas à noite', async () => {
+    answer = async () => ({ ok: false, status: 503 });
+    await decide(P);
+    const start = Date.now();
+    const late = () => lisbon('23:57:58', 18) + (Date.now() - start);
+    for (let i = 0; i < 3; i += 1) await run({ now: late });
+    assert.equal(requests.length, 3);
+    await until(4).catch(() => {});
+    await pause(3000);
+    assert.equal(requests.length, 4, 'as três rodadas armaram uma tentativa só');
+    await reset();
+  });
+
+  await t.test('o temporizador da noite não segura o processo aberto', async () => {
+    await decide(P);
+    // Falha às 22h30: arma 15 minutos. O processo tem de sair sozinho bem antes.
+    const out = execFileSync(process.execPath, ['-e', `
+      globalThis.fetch = async () => ({ ok: false, status: 503 });
+      console.log = console.warn = () => {};
+      const { db } = require('./lib/db');
+      const now = () => Date.parse('2030-01-15T22:30:00Z');
+      require('./lib/decision-notice').sendDecisionNotices({ now }).then(() => db.end()).then(() => process.stdout.write('fim'));
+    `], { cwd: repoRoot, encoding: 'utf8', timeout: 10000 });
+    assert.equal(out, 'fim');
+    await reset();
+  });
+
+  // Decisão do dono do projeto em 29/12/2026.
   await t.test('na pausa de crise o e-mail sai na mesma hora, e é igual para todos', async () => {
     await q(`UPDATE users SET reminders_paused_until = NOW() + INTERVAL '20 hours' WHERE id = $1`, [P]);
     await decide(P);

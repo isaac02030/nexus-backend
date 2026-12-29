@@ -34,12 +34,16 @@ const { isReadOnlyCommunity, READ_ONLY_MESSAGE } = require('../lib/community-acc
 const { participationOf, participationLockedBody } = require('../lib/community-participation');
 const { deviceTimezoneFromRequest } = require('../lib/reminder-schedule');
 const { awardDayCoin } = require('../lib/coins');
+const { andCreatorNotBlocked } = require('../lib/community-blocks');
+const { denySuspended } = require('../lib/suspension');
+const { HIDDEN_MARATHON_MESSAGE, hiddenSql, isOfficial, pausedBody, hiddenCommunityGate } = require('../lib/hidden-content');
 const router   = express.Router();
 
 // Portão 18+ (lib/adult-gate.js): todas as rotas deste arquivo exigem login
 // e 18+ confirmado. Sem a confirmação: 403 com code adult_confirmation_required.
 const { gate: adultGate } = makeAdultGate(db);
 router.use(adultGate);
+router.param('slug', hiddenCommunityGate);
 
 const TIME_ZONE = 'Europe/Lisbon';
 const MIN_DAYS = 3;
@@ -119,7 +123,7 @@ async function onMarathonDayDone(client, event) {
 
 async function findCommunity(slug, userId) {
   const result = await db.query(
-    `SELECT c.id, c.slug, c.name, to_jsonb(c) ->> 'area' AS area,
+    `SELECT c.id, c.slug, c.name, to_jsonb(c) ->> 'area' AS area, ${hiddenSql('c')} AS hidden,
             EXISTS (
               SELECT 1 FROM community_members m
               WHERE m.community_id = c.id AND m.user_id = $2
@@ -150,6 +154,7 @@ async function findMarathon(missionId, communityId, userId, executor = db, lock 
             cm.start_day, (cm.start_day + cm.duration_days - 1) AS end_day,
             ${TODAY_SQL} AS today,
             (${TODAY_SQL} - cm.start_day + 1)::int AS day_number,
+            cm.created_by, ${hiddenSql('cm')} AS hidden,
             EXISTS (
               SELECT 1 FROM community_mission_participants p
               WHERE p.community_mission_id = cm.id AND p.user_id = $3
@@ -160,7 +165,19 @@ async function findMarathon(missionId, communityId, userId, executor = db, lock 
      ${lock ? 'FOR UPDATE OF cm' : ''}`,
     [missionId, communityId, userId]
   );
-  return result.rows[0] || null;
+  const m = result.rows[0];
+  // Escondida (migração 035): só existe para quem já entrou e para quem criou.
+  // Com a linha travada, quem esperou o «esconder» já lê escondida.
+  if (!m || (m.hidden && !m.is_participant && Number(m.created_by) !== Number(userId))) return null;
+  return m;
+}
+
+// Quem criou não sai na resposta: só se dá para denunciar e se está escondida.
+function reportFields(m, userId) {
+  return {
+    can_report: Number(m.created_by) !== Number(userId) && !isOfficial(m),
+    ...(m.hidden ? { hidden: true, hidden_message: HIDDEN_MARATHON_MESSAGE } : {})
+  };
 }
 
 function phase(m) {
@@ -183,6 +200,7 @@ router.get('/:slug', auth, async (req, res) => {
       `SELECT cm.id, cm.title, cm.description, cm.duration_days, cm.max_participants,
               to_char(cm.start_day, 'YYYY-MM-DD') AS start_day,
               (${TODAY_SQL} - cm.start_day + 1)::int AS day_number,
+              cm.created_by, ${hiddenSql('cm')} AS hidden,
               (SELECT COUNT(*)::int FROM community_mission_participants p
                WHERE p.community_mission_id = cm.id) AS participants,
               EXISTS (
@@ -193,15 +211,23 @@ router.get('/:slug', auth, async (req, res) => {
        WHERE cm.community_id = $1
          AND cm.mode = 'maratona' AND cm.start_day IS NOT NULL
          AND cm.start_day + cm.duration_days - 1 >= ${TODAY_SQL}
+         AND (NOT ${hiddenSql('cm')} OR cm.created_by = $2 OR EXISTS (
+           SELECT 1 FROM community_mission_participants p3
+           WHERE p3.community_mission_id = cm.id AND p3.user_id = $2
+         ))
+         ${await andCreatorNotBlocked(db, 'cm.created_by', '$2')}
        ORDER BY cm.start_day ASC, cm.id ASC`,
       [community.id, userId]
     );
     // Olhar é livre; criar e entrar pedem ser membro + 7 dias na área.
     const access = await participationAccess(userId, community, deviceTimezoneFromRequest(req));
     const canParticipate = community.is_member && access.ok;
+    const canCreate = canParticipate && !community.hidden;
     res.json({
-      marathons: result.rows.map((m) => ({ ...m, phase: phase(m) })),
-      can_create: canParticipate,
+      marathons: result.rows.map(({ created_by, hidden, ...m }) => ({
+        ...m, phase: phase(m), ...reportFields({ created_by, hidden }, userId)
+      })),
+      can_create: canCreate,
       can_join: canParticipate,
       participation: access.participation || null
     });
@@ -233,6 +259,7 @@ router.post('/:slug', auth, async (req, res) => {
       return res.status(200).json({ saved: false, crisis: true, crisis_level: level, message: T.crisis });
     }
   }
+  if (await denySuspended(req, res)) return;
   const title = cleanText(body.title);
   const minimum = cleanText(body.description);
   if (!title.ok || !minimum.ok) return res.status(400).json({ error: T.text, code: 'invalid_text' });
@@ -254,6 +281,8 @@ router.post('/:slug', auth, async (req, res) => {
   try {
     const community = await findCommunity(req.params.slug, userId);
     if (!community) return res.status(404).json({ error: T.communityNotFound });
+    // Escondida: nada novo. Entrar numa que já existe e registrar o dia continuam.
+    if (community.hidden) return res.status(403).json(pausedBody());
     if (!community.is_member) return res.status(403).json({ error: T.notMemberCreate, code: 'not_member' });
     const access = await participationAccess(userId, community, deviceTimezoneFromRequest(req));
     if (!access.ok) return res.status(403).json(access.body);
@@ -266,6 +295,7 @@ router.post('/:slug', auth, async (req, res) => {
     client = await db.connect();
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    if (await denySuspended(req, res, client)) return;
     const openRes = await client.query(
       `SELECT COUNT(*)::int AS total FROM community_missions
        WHERE community_id = $1 AND created_by = $2
@@ -375,7 +405,8 @@ router.get('/:slug/:missionId', auth, async (req, res) => {
         max_participants: Number(m.max_participants),
         phase: p,
         day: p === 'active' ? Number(m.day_number) : null,
-        starts_in_days: p === 'upcoming' ? 1 - Number(m.day_number) : null
+        starts_in_days: p === 'upcoming' ? 1 - Number(m.day_number) : null,
+        ...reportFields(m, userId)
       },
       group: {
         participants: Number(row.participants) || 0,
@@ -394,6 +425,7 @@ router.get('/:slug/:missionId', auth, async (req, res) => {
 // POST /api/community-missions/:slug/:missionId/join
 // ============================================
 router.post('/:slug/:missionId/join', auth, async (req, res) => {
+  if (await denySuspended(req, res)) return;
   const userId = req.user.userId;
   const missionId = parseId(req.params.missionId);
   if (!missionId) return res.status(404).json({ error: T.notFound });

@@ -146,9 +146,9 @@ describe('rotas de mérito e ranking', { concurrency: 1 }, () => {
   test('ranking: os 3 primeiros + a minha posição, só apelido, título, missões e dias', async () => {
     // Caso negado: a lista de membros tem user_id no banco, mas não na resposta.
     db.rankingRows = [
-      { position: 1, user_id: 11, username: 'ana', missions: 7, days_in_community: 40, is_me: false },
-      { position: 2, user_id: 12, username: 'beto', missions: 3, days_in_community: 9, is_me: false },
-      { position: 3, user_id: 13, username: 'caio', missions: 3, days_in_community: 2, is_me: false },
+      { position: 1, member_id: 901, user_id: 11, username: 'ana', missions: 7, days_in_community: 40, is_me: false },
+      { position: 2, member_id: 902, user_id: 12, username: 'beto', missions: 3, days_in_community: 9, is_me: false },
+      { position: 3, member_id: 903, user_id: 13, username: 'caio', missions: 3, days_in_community: 2, is_me: false },
       { position: 4, user_id: 5, username: 'eu', missions: 1, days_in_community: 0, is_me: true }
     ];
     const res = await call('/api/communities/foco/ranking');
@@ -156,9 +156,11 @@ describe('rotas de mérito e ranking', { concurrency: 1 }, () => {
     assert.equal(res.body.top.length, 3);
     assert.deepEqual(res.body.me, { position: 4, username: 'eu', avatar: null, title: { name: 'Iniciante', level: 1, marks: 5 }, missions: 1, days_in_community: 0, is_me: true });
     for (const row of [...res.body.top, res.body.me]) {
-      assert.deepEqual(Object.keys(row).sort(), ['avatar', 'days_in_community', 'is_me', 'missions', 'position', 'title', 'username']);
+      assert.deepEqual(Object.keys(row).sort(), ['avatar', 'days_in_community', 'is_me', 'missions',
+        ...(row.is_me ? [] : ['person_ref']), 'position', 'title', 'username']);
     }
-    assert.equal(JSON.stringify(res.body).includes('user_id'), false);
+    assert.ok(res.body.top.every((row) => /^[0-9a-f]{24}$/.test(row.person_ref)));
+    assert.doesNotMatch(JSON.stringify(res.body), /user_id|member_id|:90\d/);
     assert.equal(res.body.rule, 'Vale o número de missões. No empate, o tempo na comunidade.');
   });
 
@@ -180,16 +182,16 @@ describe('rotas de mérito e ranking', { concurrency: 1 }, () => {
   test('o SQL do ranking: só membros, só quem tem missão que conta, desempate pela entrada e pelo id', async () => {
     await call('/api/communities/foco/ranking');
     const q = db.queries.find((item) => /^WITH members AS/.test(item.text));
-    assert.match(q.text, /FROM community_members cm JOIN users u ON u\.id = cm\.user_id LEFT JOIN missions mm ON \(mm\.user_id = cm\.user_id OR \(mm\.partner_id = cm\.user_id AND COALESCE\(mm\.mode, ''\) <> 'rival'/);
+    assert.match(q.text, /FROM community_members cm JOIN users u ON u\.id = cm\.user_id AND NOT \(\(to_jsonb\(u\) ->> 'suspended_at'\) IS NOT NULL\) LEFT JOIN missions mm ON \(mm\.user_id = cm\.user_id OR \(mm\.partner_id = cm\.user_id AND COALESCE\(mm\.mode, ''\) <> 'rival'/);
     assert.match(q.text, /WHERE cm\.community_id = \$1 GROUP BY cm\.id, cm\.user_id, cm\.created_at, u\.username/);
     assert.doesNotMatch(q.text, /SELECT COUNT\(\*\)::int FROM missions mm/);
     assert.match(q.text, /WHERE missions > 0/);
     assert.match(q.text, /ROW_NUMBER\(\) OVER \(ORDER BY missions DESC, joined_at ASC, member_id ASC\)/);
     assert.match(q.text, /WHERE position <= \$3 OR user_id = \$2 ORDER BY position$/);
     assert.deepEqual(q.params, [3, 5, 3]);
-    // Nunca devolve id, e-mail nem a data exata de entrada.
+    // Nunca lê e-mail nem a data exata de entrada; member_id só vira o código.
     const select = q.text.slice(q.text.lastIndexOf('SELECT position'));
-    assert.doesNotMatch(select, /email|u\.id|member_id,|joined_at AS|user_id AS/);
+    assert.doesNotMatch(select, /email|u\.id|joined_at AS|user_id AS/);
   });
 
   test('quem não está no ranking: me null', async () => {

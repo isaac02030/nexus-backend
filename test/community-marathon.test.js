@@ -371,7 +371,7 @@ describe('Maratona da comunidade', { concurrency: 1 }, () => {
       const res = await call('GET', p);
       assert.equal(res.status, 410, p);
       assert.equal(res.body.code, 'gone');
-      assert.ok(st.queries.every((q) => /adult_confirmed|SELECT 1 FROM users|FROM users WHERE id/.test(q.text)), p);
+      assert.ok(st.queries.every((q) => / AS closed FROM communities |adult_confirmed|SELECT 1 FROM users|FROM users WHERE id/.test(q.text)), p);
     }
   });
 

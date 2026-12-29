@@ -12,9 +12,15 @@ const { NOTE_MAX_CHARS, noteLength, validateNoteLimit, tooLongToFilter } = requi
 const { messagesAllowedSql } = require('../lib/notification-preferences');
 const { sendNotification } = require('./notifications');
 const { endMatchInTransaction } = require('./missions');
+const {
+  RULE_REQUIRED, DECISIONS_UNAVAILABLE, parseRule, decisionsReady, teamTransaction, recordDecision, recordOutcomes
+} = require('../lib/moderation-decisions');
 const { clearPairTexts } = require('../lib/duo-exit');
 const { ensureAdmin } = require('../lib/admin');
 const { REPORT_REASONS, isValidReason, reasonLabel } = require('../lib/post-reports');
+const { inPairWindowSql } = require('../lib/pair-window');
+const { noticeReportAfterResponse } = require('../lib/report-notice');
+const { denySuspended } = require('../lib/suspension');
 const router = express.Router();
 
 // ---------- PR D: bloquear e denunciar (migração 011, decisão de 23/11) ----------
@@ -38,6 +44,7 @@ const MREPORT_QUOTA_MESSAGE = `Você já fez ${MESSAGE_REPORTS_PER_DAY} denúnci
 const MREPORT_UNAVAILABLE_MESSAGE = 'A denúncia ainda não está disponível. Tente de novo mais tarde.';
 const MREPORT_SERVER_ERROR_MESSAGE = 'Não deu para enviar a denúncia agora. Tente de novo daqui a pouco.';
 const MOD_UNAVAILABLE_MESSAGE = 'A moderação do chat ainda não está disponível: falta aplicar a migração 011.';
+const MOD_REPORT_NOT_FOUND_MESSAGE = 'Esta denúncia não está mais na fila. Abra a lista de novo.';
 const MOD_SERVER_ERROR_MESSAGE = 'Não deu para concluir agora. Tente de novo daqui a pouco.';
 
 function isMissingSchema(err) {
@@ -183,6 +190,7 @@ router.post('/', auth, async (req, res) => {
       message: MESSAGE_CRISIS_MESSAGE
     });
   }
+  if (await denySuspended(req, res)) return;
   if (tooBig) {
     return res.status(400).json({ error: MESSAGE_TOO_LONG_MESSAGE });
   }
@@ -224,6 +232,7 @@ router.post('/', auth, async (req, res) => {
     client = await db.connect();
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    if (await denySuspended(req, res, client)) return;
 
     const duplicateRes = await client.query(
       `SELECT m.*, u.username AS sender_name
@@ -341,7 +350,8 @@ router.post('/:missionId/block', auth, async (req, res) => {
       // Duo na mesma missão: a missão fica com o dono, em Solo.
       await client.query(
         `UPDATE missions
-         SET mode = 'solo', partner_id = NULL, partner_contact = NULL, match_preference = NULL, pair_started_at = NULL
+         SET mode = 'solo', partner_id = NULL, match_preference = NULL, pair_started_at = NULL,
+             user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE user_contact END, partner_contact = NULL
          WHERE id = $1`,
         [mission.id]
       );
@@ -414,23 +424,15 @@ router.post('/:messageId/report', auth, async (req, res) => {
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
 
-    // A mensagem tem de estar numa conversa de quem denuncia: na missão dela
-    // (dona ou parceira) ou na missão do par ativo dela.
+    // Só mensagem do tempo em que quem denuncia ERA o par de quem escreveu
+    // (lib/pair-window.js). Sair ou bloquear não livra da denúncia; a conversa
+    // com outro par, de antes ou de depois, não existe para esta pessoa.
     const msgRes = await client.query(
       `SELECT msg.id, msg.sender_id
        FROM messages msg
        JOIN missions mi ON mi.id = msg.mission_id
        WHERE msg.id = $1
-         AND (
-           mi.user_id = $2 OR mi.partner_id = $2
-           OR EXISTS (
-             SELECT 1 FROM mission_matches mm
-             JOIN missions mine ON mine.id IN (mm.mission_a_id, mm.mission_b_id)
-             WHERE mm.status = 'active'
-               AND mi.id IN (mm.mission_a_id, mm.mission_b_id)
-               AND mine.user_id = $2
-           )
-         )`,
+         AND ${inPairWindowSql('msg', '$2::int')}`,
       [messageId, userId]
     );
     const message = msgRes.rows[0];
@@ -467,6 +469,7 @@ router.post('/:messageId/report', auth, async (req, res) => {
       return refuse(409, { error: MREPORT_DUPLICATE_MESSAGE, already_reported: true });
     }
     await client.query('COMMIT');
+    noticeReportAfterResponse(reason);
 
     if (crisisLevel) {
       return res.status(201).json({
@@ -482,6 +485,8 @@ router.post('/:messageId/report', auth, async (req, res) => {
       try { await client.query('ROLLBACK'); } catch (_) { /* nada a desfazer */ }
     }
     // Sem log: nada do pedido (nem o comentário) vai para o console.
+    // 23503: a mensagem foi apagada (pela equipe ou com a conta) no meio da denúncia.
+    if (err && err.code === '23503') return refuse(404, { error: MREPORT_NOT_FOUND_MESSAGE });
     if (isMissingSchema(err)) return refuse(503, { error: MREPORT_UNAVAILABLE_MESSAGE });
     refuse(500, { error: MREPORT_SERVER_ERROR_MESSAGE });
   } finally {
@@ -523,6 +528,67 @@ router.get('/admin/reports', auth, async (req, res) => {
     res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
   }
 });
+
+// ============================================
+// AGIR NUMA DENÚNCIA DO CHAT (só admin). As duas não têm volta.
+// POST /api/messages/admin/reports/:id/dismiss        → apaga só esta denúncia;
+//      a mensagem fica. Outra denúncia da mesma mensagem continua na fila.
+// POST /api/messages/admin/reports/:id/delete-message { rule } → apaga a mensagem
+//      para os dois (ela some da conversa) e as denúncias dela (ON DELETE CASCADE).
+//      rule: a regra quebrada, 1 a 4 (lib/moderation-decisions.js).
+//
+// O id é o da DENÚNCIA: mensagem sem denúncia não tem como ser apagada aqui.
+// Par encerrado ou bloqueado não muda nada: a denúncia continua valendo.
+// Denúncia que já saiu (outra aba, conta excluída, mensagem apagada): 404.
+// Não precisa de seen_reports: a denúncia não muda depois de gravada, e uma nova
+// é outra linha. Uma que chegue durante o apagar sai junto com a mensagem.
+// A trava é a mesma da exclusão de conta (uma por vez): lá saem as denúncias e
+// depois as mensagens; aqui, o contrário. Sem ela, uma esperaria pela outra.
+// Cada DELETE vem depois da trava, para enxergar o que a espera deixou gravado.
+// ============================================
+const REPORTED_MESSAGE_SQL = `
+  SELECT m.id, m.sender_id, m.created_at FROM message_reports r
+  JOIN messages m ON m.id = r.message_id WHERE r.id = $1 FOR UPDATE OF m`;
+
+async function dismissReport(client, reportId) {
+  if (await decisionsReady(client)) await recordOutcomes(client, 'message', 'kept', { reportId });
+  const gone = await client.query('DELETE FROM message_reports WHERE id = $1', [reportId]);
+  return gone.rowCount === 1 ? {} : { undo: true, status: 404, body: { error: MOD_REPORT_NOT_FOUND_MESSAGE } };
+}
+
+async function deleteReportedMessage(client, reportId, rule) {
+  if (!await decisionsReady(client)) return { undo: true, status: 503, body: DECISIONS_UNAVAILABLE };
+  const message = (await client.query(REPORTED_MESSAGE_SQL, [reportId])).rows[0];
+  if (!message) return { undo: true, status: 404, body: { error: MOD_REPORT_NOT_FOUND_MESSAGE } };
+  await recordDecision(client, {
+    userId: message.sender_id, measure: 'deleted', kind: 'message', itemId: message.id, itemDate: message.created_at, rule, fromReport: true
+  });
+  await recordOutcomes(client, 'message', 'removed', { itemId: message.id });
+  await client.query('DELETE FROM messages WHERE id = $1', [message.id]);
+  return {};
+}
+
+function queueAction(action, done, { needsRule = false } = {}) {
+  return async (req, res) => {
+    if (!ensureAdmin(req, res)) return;
+    const reportId = parseId(req.params.id);
+    if (!reportId) return res.status(404).json({ error: MOD_REPORT_NOT_FOUND_MESSAGE });
+    const rule = parseRule(req.body);
+    if (needsRule && !rule) return res.status(400).json(RULE_REQUIRED);
+    try {
+      const out = await teamTransaction((client) => action(client, reportId, rule));
+      if (out.undo) return res.status(out.status).json(out.body);
+      res.json({ [done]: true, report_id: reportId });
+    } catch (err) {
+      // Sem log: nada da conversa vai para o console.
+      if (isMissingSchema(err)) return res.status(503).json({ error: MOD_UNAVAILABLE_MESSAGE });
+      res.status(500).json({ error: MOD_SERVER_ERROR_MESSAGE });
+    }
+  };
+}
+
+router.post('/admin/reports/:id/dismiss', auth, queueAction(dismissReport, 'dismissed'));
+router.post('/admin/reports/:id/delete-message', auth, queueAction(deleteReportedMessage, 'deleted', { needsRule: true }));
 
 // ============================================
 // VER CONVERSA DE UMA MISSAO

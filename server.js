@@ -71,6 +71,10 @@ app.get('/', (req, res) => {
 // --- UTILIZADORES ---
 const userRoutes    = require('./routes/users');
 app.use('/api/users', userRoutes);
+// Suspender conta (só a equipe, migração 034).
+app.use('/api/users/admin/suspensions', require('./routes/suspensions'));
+// Decisões sobre a própria conta e resultado das próprias denúncias (036).
+app.use('/api/users/me', require('./routes/decisions'));
 // POST /api/users/register  → criar conta
 // POST /api/users/login     → entrar
 
@@ -119,6 +123,9 @@ app.use('/api/porta-aberta', portaRoutes);
 // --- COMUNIDADES ---
 const communityRoutes = require('./routes/communities');
 app.use('/api/communities', communityRoutes);
+
+// Denunciar maratona, comunidade e pessoa, e a fila da equipe (migração 035).
+app.use('/api/content-reports', require('./routes/content-reports'));
 
 // --- NOTIFICAÇÕES ---
 const { router: notifRoutes } = require('./routes/notifications');

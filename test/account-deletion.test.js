@@ -192,7 +192,7 @@ describe('excluir a conta', { concurrency: 1 }, () => {
     assert.match(texts[2], /^SELECT pg_advisory_xact_lock\(/);
     assert.match(texts[3], /^SELECT id, password FROM users .* FOR UPDATE$/);
     assert.equal(texts[texts.length - 1], 'COMMIT');
-    const steps = state.queries.filter(item => /^(DELETE|UPDATE|SELECT id FROM community_)/.test(item.text));
+    const steps = state.queries.filter(item => /^(DELETE|UPDATE|INSERT INTO mission_invites|SELECT id FROM community_)/.test(item.text));
     assert.deepEqual(steps.map(item => item.text), ACCOUNT_DELETION_STEPS.map(step => normalize(step.sql)));
     for (const step of steps) assert.deepEqual(step.params, [2]);
     // Os posts e comentários são travados antes das denúncias e dos apoios.
@@ -395,7 +395,9 @@ describe('lista de exclusão cobre o banco', () => {
     assert.equal(at('contexto_das_missoes_passadas'), 3);
     // e o «quando der vontade» da missão de parar (026).
     assert.equal(at('plano_da_vontade_das_missoes_passadas'), 4);
-    assert.equal(transfer, 5);
+    // O contato num par encerrado também acha a missão pelo dono.
+    assert.equal(at('contato_deixado_em_par_encerrado'), 5);
+    assert.equal(transfer, 6);
     assert.ok(transfer < at('pares_das_missoes'));
     assert.ok(at('missao_do_outro_lado_do_par') < at('pares_das_missoes'));
     for (const later of ['fusoes_apontando_para_as_missoes', 'checkins', 'mensagens', 'registro_de_avisos', 'missoes', 'conta']) {
@@ -450,7 +452,7 @@ describe('lista de exclusão cobre o banco', () => {
     }
     assert.match(transfer, /user_id = partner_id/);
     assert.match(transfer, /user_score = partner_score/);
-    assert.match(transfer, /user_contact = partner_contact/);
+    assert.match(transfer, /user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE partner_contact END/);
     assert.match(transfer, /mode = 'solo'/);
     assert.ok(transfer.includes(`title = '${TRANSFERRED_MISSION_TITLE}'`));
     assert.doesNotMatch(transfer, /started_at = (?!NULL)/);

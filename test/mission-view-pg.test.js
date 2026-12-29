@@ -98,6 +98,29 @@ test('Postgres: o que a outra pessoa do par recebe da missão', {
   const linhasDoPar = async (id) => (await q(
     'SELECT COUNT(*)::int AS n FROM mission_matches WHERE mission_a_id = $1 OR mission_b_id = $1', [id]))[0].n === 0 ? 1 : 2;
 
+  // «Ninguém vê a hora exata» (Privacidade): o registro de cada pessoa ganha
+  // minuto e segundo só dela, e a outra pede tudo, pelas missões dos dois.
+  async function semHoraDoOutro([a, idA], [b, idB]) {
+    const marcas = [[a, '17:29'], [b, '41:53']];
+    for (const [quem, marca] of marcas) {
+      await q(`UPDATE checkins SET created_at = date_trunc('hour', created_at) + $2::interval WHERE user_id = $1`, [quem, `00:${marca}.123`]);
+    }
+    for (const [quem, , doOutro] of [[a, idA, '41:53'], [b, idB, '17:29']]) {
+      for (const id of new Set([idA, idB])) {
+        const r = { ...await tudo(id, quem), 'POST registro': await call('POST', '/api/checkins', quem, { mission_id: id }) };
+        for (const [rota, resposta] of Object.entries(r)) {
+          assert.ok(!JSON.stringify(resposta).includes(doOutro), `${rota}: hora do registro do outro`);
+        }
+      }
+      const linhas = (await call('GET', '/api/missions', quem)).body;
+      assert.ok(linhas.length);
+      for (const m of linhas) {
+        assert.ok(!('partner_last_checkin_at' in m));
+        assert.equal(m.partner_last_checkin_day, 1, 'o dia do outro continua');
+      }
+    }
+  }
+
   // Tudo o que alguém consegue pedir sobre a missão, leitura e escrita.
   async function tudo(id, quem) {
     const out = {};
@@ -195,6 +218,7 @@ test('Postgres: o que a outra pessoa do par recebe da missão', {
     await donoRecebeTudo(minhaB, 'B', b);
     assert.equal((await call('GET', `/api/missions/${minhaA}`, estranho)).status, 404);
     assert.equal((await call('GET', `/api/missions/${minhaA}`)).status, 401);
+    await semHoraDoOutro([a, minhaA], [b, minhaB]);
     // Depois de concluída, o par continua: a regra também.
     await q("UPDATE missions SET status = 'completed' WHERE id = $1", [minhaA]);
     await negadoAoRival(minhaA, 'A', b);
@@ -285,5 +309,9 @@ test('Postgres: o que a outra pessoa do par recebe da missão', {
       await donoRecebeTudo(id, letra, dono);
     }
     await registrar(b, porConvite);
+    await semHoraDoOutro([a, porConvite], [b, porConvite]);
+    const doPar = (await q(`SELECT id FROM missions WHERE user_id = $1`, [d]))[0].id;
+    await registrar(d, doPar);
+    await semHoraDoOutro([c, porBusca], [d, doPar]);
   });
 });

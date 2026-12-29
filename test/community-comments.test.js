@@ -155,7 +155,7 @@ function handle(sql, params = []) {
   }
 
   // Comentário travado para denúncia.
-  if (/^SELECT cc\.id, cc\.user_id, cc\.hidden_at, cc\.restored_at/i.test(text) && /FOR UPDATE OF cc$/i.test(text)) {
+  if (/^SELECT cc\.id, cc\.user_id, cc\.created_at, cc\.hidden_at, cc\.restored_at/i.test(text) && /FOR UPDATE OF cc$/i.test(text)) {
     maybeMissing(text);
     const c = db.comments.find((item) => item.id === Number(params[0])
       && item.post_id === Number(params[1]));

@@ -13,7 +13,9 @@ const { avatarSql, cleanAvatar, parseAvatarBody } = require('../lib/avatars');
 const PAUSA_UNAVAILABLE_MESSAGE = 'Ainda não dá para pausar os avisos. Tente de novo mais tarde.';
 const { checkAdult } = require('../lib/adult-age');
 const { ACCOUNT_DELETION_LOCK_SQL, ACCOUNT_DELETION_TIMEOUT_SQL, deleteAccountData } = require('../lib/account-deletion');
+const { saveAcceptanceProof } = require('../lib/acceptance-proof');
 const { isAdmin } = require('../lib/admin');
+const { denySuspended, suspendedSql, suspendedBody } = require('../lib/suspension');
 const { recordLogin } = require('../lib/last-login');
 const { lockedForSeconds, recordWrong, clearAttempts } = require('../lib/password-attempts');
 const { consumeBlockListRead, consumeBlockListDelete } = require('../lib/block-list-limit');
@@ -284,6 +286,8 @@ router.get('/me', auth, async (req, res) => {
     user.avatar = cleanAvatar(row.avatar);
     // Só sim ou não; a hora da confirmação não sai (028; sem ela, false).
     user.email_verified = row.email_verified === true;
+    // Só quando está suspensa: o texto e o código para o contato.
+    if (req.suspended) user.suspension = suspendedBody(req.user.userId);
     res.json({ user });
   } catch (err) {
     res.status(500).json({ error: 'Erro ao carregar sessao.' });
@@ -367,6 +371,7 @@ const AVATAR_SAVE_ERROR = 'Não deu para salvar. O desenho anterior continua.';
 router.put('/me/avatar', auth, async (req, res) => {
   const parsed = parseAvatarBody(req.body);
   if (!parsed.ok) return res.status(400).json({ error: AVATAR_INVALID_MESSAGE, code: 'invalid_avatar' });
+  if (await denySuspended(req, res)) return;
   try {
     const r = await db.query(
       `UPDATE users SET avatar_key = $1, updated_at = NOW()
@@ -747,6 +752,10 @@ router.put('/profile', auth, async (req, res) => {
       return res.status(400).json({ error: 'Username não pode estar vazio.' });
     }
 
+    // Suspensa não muda o nome (os outros veem). Confirmar a idade continua.
+    const trocaNome = usernameFinal !== linha.username;
+    if (trocaNome && await denySuspended(req, res, null, { texts: [username] })) return;
+
     // Verificar se username já está em uso por outro utilizador
     const existing = await db.query(
       'SELECT id FROM users WHERE username = $1 AND id != $2',
@@ -785,13 +794,15 @@ router.put('/profile', auth, async (req, res) => {
                           THEN COALESCE(adult_confirmed_at, NOW())
                           ELSE adult_confirmed_at END,
                         updated_at = NOW()
-       WHERE id = $5
+       WHERE id = $5${trocaNome ? ` AND NOT ${suspendedSql('users')}` : ''}
        RETURNING id, username, email, bio, avatar_url, created_at, updated_at,
                  adult_confirmed_at IS NOT NULL AS adult_confirmed`,
       [usernameFinal, bioFinal, avatarFinal, adultConfirmed, userId]
     );
 
     const user = result.rows[0];
+    // Suspensa no meio do pedido: o próprio UPDATE recusou.
+    if (!user && await denySuspended(req, res, db, { texts: [username] })) return;
 
     // Gerar novo token com username atualizado. Mantém a versão da senha
     // que o auth conferiu neste pedido: troca no meio não deixa sessão viva.
@@ -993,6 +1004,8 @@ router.delete('/me', auth, async (req, res) => {
       return res.status(403).json({ error: ACCOUNT_DELETE_WRONG_PASSWORD_MESSAGE, code: 'wrong_password' });
     }
 
+    // Antes de apagar: depois não há mais e-mail nem aceite. Nunca impede.
+    await saveAcceptanceProof(client, userId);
     await deleteAccountData(client, userId);
     await client.query('COMMIT');
     clearAttempts(userId);

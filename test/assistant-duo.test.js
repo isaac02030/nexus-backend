@@ -225,16 +225,16 @@ async function query(sql, params = []) {
   if (/^SELECT mm\.\*, ma\.user_id AS user_a/.test(text) || /^SELECT mm\.id, ma\.user_id AS user_a/.test(text)) {
     return { rows: [] };
   }
-  if (/^UPDATE missions SET partner_id = NULL, mode = 'solo', partner_contact = NULL WHERE id = \$1$/.test(text)) {
+  if (/^UPDATE missions SET partner_id = NULL, mode = 'solo', user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE user_contact END, partner_contact = NULL WHERE id = \$1$/.test(text)) {
     Object.assign(mission(params[0]), { partner_id: null, mode: 'solo' });
     return { rows: [], rowCount: 1 };
   }
-  if (/^UPDATE missions SET user_id = partner_id, partner_id = NULL, mode = 'solo', commitment_window = NULL, description = NULL, user_contact = partner_contact, partner_contact = NULL WHERE id = \$1$/.test(text)) {
+  if (/^UPDATE missions SET user_id = partner_id, partner_id = NULL, mode = 'solo', commitment_window = NULL, description = NULL, user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE partner_contact END, partner_contact = NULL WHERE id = \$1$/.test(text)) {
     const m = mission(params[0]);
     Object.assign(m, { user_id: m.partner_id, partner_id: null, mode: 'solo' });
     return { rows: [], rowCount: 1 };
   }
-  if (/^UPDATE missions SET mode = 'solo', partner_id = NULL, partner_contact = NULL, match_preference = NULL, pair_started_at = NULL WHERE id = \$1$/.test(text)) {
+  if (/^UPDATE missions SET mode = 'solo', partner_id = NULL, match_preference = NULL, pair_started_at = NULL, user_contact = CASE WHEN mode = 'rival' THEN NULL ELSE user_contact END, partner_contact = NULL WHERE id = \$1$/.test(text)) {
     Object.assign(mission(params[0]), { mode: 'solo', partner_id: null, match_preference: null, pair_started_at: null });
     return { rows: [], rowCount: 1 };
   }

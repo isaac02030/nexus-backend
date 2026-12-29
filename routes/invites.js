@@ -34,6 +34,7 @@ const auth = require('../middleware/auth');
 const { makeAdultGate, ADULT_REQUIRED_CODE } = require('../lib/adult-gate');
 const { turnOnMessageNoticeForPair } = require('../lib/message-notice-default');
 const { RIVAL_NO_STOP_MESSAGE, RIVAL_NO_STOP_CODE, isStopMission } = require('../lib/stop-mission');
+const { denySuspended, suspendedSql } = require('../lib/suspension');
 
 const router = express.Router();
 const { hasAdultConfirmation } = makeAdultGate(db);
@@ -101,6 +102,7 @@ async function adultOr403(userId, res) {
 
 // ---------- Criar ----------
 router.post('/', auth, async (req, res) => {
+  if (await denySuspended(req, res)) return;
   const userId = req.user.userId;
   const { mission_id: rawMission, kind } = req.body || {};
   if (!Object.prototype.hasOwnProperty.call(KIND_TO_MODE, kind)) {
@@ -212,7 +214,9 @@ router.delete('/:inviteId', auth, async (req, res) => {
 // Estado de um convite já lido: null se vale, ou { status, error }.
 function inviteProblem(invite, userId) {
   if (!invite) return { status: 404, error: MSG.notFound };
-  if (invite.canceled_at) return { status: 410, error: MSG.wasCanceled };
+  // Convite de conta suspensa: igual a cancelado, sem dizer o motivo. Volta a
+  // valer se a suspensão for revertida dentro do prazo.
+  if (invite.canceled_at || invite.owner_suspended === true) return { status: 410, error: MSG.wasCanceled };
   if (invite.used_at) return { status: 409, error: MSG.alreadyUsed };
   if (invite.expired === true) return { status: 410, error: MSG.expired };
   if (Number(invite.created_by) === Number(userId)) return { status: 400, error: MSG.own };
@@ -228,7 +232,7 @@ router.post('/preview', auth, async (req, res) => {
     const result = await db.query(
       `SELECT i.kind, i.created_by, i.used_at, i.canceled_at, i.expires_at,
               (i.expires_at <= NOW()) AS expired,
-              m.title, m.category, u.username AS owner_name
+              m.title, m.category, u.username AS owner_name, ${suspendedSql('u')} AS owner_suspended
        FROM mission_invites i
        JOIN missions m ON m.id = i.mission_id
        JOIN users u ON u.id = i.created_by
@@ -269,6 +273,7 @@ async function blockedBetween(client, a, b) {
 
 // ---------- Aceitar ----------
 router.post('/accept', auth, async (req, res) => {
+  if (await denySuspended(req, res)) return;
   const userId = req.user.userId;
   const token = parseToken(req.body && req.body.token);
   if (!token) return res.status(404).json({ error: MSG.notFound });
@@ -287,9 +292,11 @@ router.post('/accept', auth, async (req, res) => {
     await client.query('BEGIN');
     // Trava a pessoa (um aceite por vez dela) e o convite (só um aceite passa).
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    if (await denySuspended(req, res, client)) return;
     const inviteRes = await client.query(
       `SELECT id, mission_id, created_by, kind, used_at, canceled_at,
-              (expires_at <= NOW()) AS expired
+              (expires_at <= NOW()) AS expired,
+              (SELECT ${suspendedSql('u')} FROM users u WHERE u.id = created_by) AS owner_suspended
        FROM mission_invites
        WHERE token_hash = $1
        FOR UPDATE`,

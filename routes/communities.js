@@ -14,6 +14,7 @@ const { checkCommunityText, crisisResponseFields, noticeResponseFields } = requi
 const { NOTE_MAX_CHARS, noteLength, tooLongToFilter } = require('../lib/note-limit');
 const { ensureAdmin } = require('../lib/admin');
 const { noticeReportAfterResponse } = require('../lib/report-notice');
+const { noticeDecisionsAfterResponse } = require('../lib/decision-notice');
 const { makeAdultGate, adultRequiredBody } = require('../lib/adult-gate');
 const {
   rankBySubject, areaLabel, isValidArea, AREA_INVALID_MESSAGE,
@@ -1686,6 +1687,7 @@ router.post('/:slug/posts/:postId/report', auth, async (req, res) => {
 
     await client.query('COMMIT');
     noticeReportAfterResponse(reason);
+    noticeDecisionsAfterResponse();
 
     if (crisisLevel) {
       return res.status(201).json({
@@ -2052,6 +2054,7 @@ router.post('/:slug/posts/:postId/comments/:commentId/report', auth, async (req,
 
     await client.query('COMMIT');
     noticeReportAfterResponse(reason);
+    noticeDecisionsAfterResponse();
 
     if (crisisLevel) {
       return res.status(201).json({

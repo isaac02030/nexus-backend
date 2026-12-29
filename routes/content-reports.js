@@ -52,6 +52,7 @@ const {
 const { resolvePerson } = require('../lib/reported-person');
 const { blockAuthor, blockFailed } = require('../lib/community-blocks');
 const { noticeReportAfterResponse } = require('../lib/report-notice');
+const { noticeDecisionsAfterResponse } = require('../lib/decision-notice');
 
 const router = express.Router();
 const REPORTS_PER_DAY = 10;
@@ -334,7 +335,10 @@ router.post('/', auth, async (req, res) => {
       }
       return { status: 201, body: { reported: true, message: MSG.done } };
     });
-    if (out.status === 201) noticeReportAfterResponse(reason);
+    if (out.status === 201) {
+      noticeReportAfterResponse(reason);
+      noticeDecisionsAfterResponse();
+    }
     return answer(out.status, out.body);
   } catch (err) {
     // Sem log: nada do pedido vai para o console.

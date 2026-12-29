@@ -33,6 +33,7 @@ const {
 const { missionDayContextFor, splitDoneDays } = require('../lib/mission-days');
 const { allowedSqlFor, remindersAllowedSql } = require('../lib/notification-preferences');
 const { sweepMissionContexts } = require('../lib/mission-context-cleanup');
+const { sendDecisionNotices } = require('../lib/decision-notice');
 const { cleanupStatus, sweepOldData } = require('../lib/old-data-cleanup');
 const { avisosEmSilencio } = require('../lib/reminder-pause');
 const { sweepFeedback } = require('./feedback');
@@ -501,6 +502,8 @@ async function runMissionContextSweep() {
   if (contextSweepRunning) return;
   contextSweepRunning = true;
   try {
+    // Primeiro, o aviso de decisão que ficou pendente (nunca lança): tem prazo.
+    await sendDecisionNotices();
     await sweepMissionContexts(db);
     // O prazo de 180 dias das opiniões (Parte 8, 14/12): a Política promete,
     // então a limpeza também corre de hora em hora, sem depender de envios.

@@ -696,12 +696,7 @@ router.get('/', auth, async (req, res) => {
           WHERE c.mission_id = COALESCE(counterpart.id, m.id)
             AND c.completed = true
             AND c.user_id = COALESCE(counterpart.user_id, m.partner_id)
-       ) AS partner_last_checkin_day,
-       (SELECT MAX(c.created_at)
-        FROM checkins c
-        WHERE c.mission_id = COALESCE(counterpart.id, m.id)
-          AND c.user_id = COALESCE(counterpart.user_id, m.partner_id)
-          AND c.completed = true) AS partner_last_checkin_at
+       ) AS partner_last_checkin_day
        FROM missions m
        LEFT JOIN mission_matches pair
          ON pair.status = 'active' AND (pair.mission_a_id = m.id OR pair.mission_b_id = m.id)

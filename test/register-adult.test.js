@@ -88,8 +88,8 @@ function register(birthDate, extra = {}) {
     username: 'pessoa_teste',
     email: 'pessoa@exemplo.test',
     password: 'senha-de-teste',
-    terms_version: 'beta-4',
-    privacy_version: 'beta-4',
+    terms_version: 'beta-5',
+    privacy_version: 'beta-5',
     ...extra
   };
   if (birthDate !== undefined) body.birth_date = birthDate;
@@ -173,7 +173,7 @@ describe('cadastro com idade', { concurrency: 1 }, () => {
     assert.match(insert.text, /adult_confirmed_at/);
     assert.match(insert.text, /NOW\(\)/);
     assert.equal(insert.params.length, 5, 'só usuário, e-mail, hash e as duas versões aceitas');
-    assert.deepEqual(insert.params.slice(3), ['beta-4', 'beta-4']);
+    assert.deepEqual(insert.params.slice(3), ['beta-5', 'beta-5']);
     assert.equal(birthReachedDb(birth), false, 'a data de nascimento não chega ao banco');
     assert.equal(JSON.stringify(res.body).includes(birth), false);
     assert.equal(consoleCalls.length, 0);
